@@ -16,10 +16,11 @@ use bytes::Bytes;
 use prost::Message;
 use tilr_bus::bus::{MethodInfo, MethodsReply, MethodsRequest};
 use tilr_bus::exec::{ExecExit, RunChunk, RunRequest, run_chunk};
-use tilr_bus::{Bus, BusError, CallOptions, ChunkStream, StreamOptions};
+use tilr_bus::{Bus, BusError, ChunkStream, StreamOptions};
 use tokio::sync::oneshot;
 
-use super::bus_streams::within;
+pub use super::bus_panes::call;
+use super::bus_streams::bounded;
 
 /// What a stream gave: its chunks' payloads, then its `End` payload or error.
 pub struct Streamed {
@@ -29,35 +30,41 @@ pub struct Streamed {
 
 /// Read a stream to its end.
 pub async fn read_all(mut stream: ChunkStream) -> Streamed {
-    let mut chunks = Vec::new();
-    loop {
-        match within(stream.next()).await {
-            Some(Ok(chunk)) => chunks.push(chunk.bytes().expect("chunk payload")),
-            Some(Err(err)) => {
-                return Streamed {
-                    chunks,
-                    end: Err(err),
-                };
-            }
-            None => {
-                let end = stream.end_payload().cloned().unwrap_or_default();
-                return Streamed {
-                    chunks,
-                    end: Ok(end),
-                };
+    bounded("waiting for the bus stream to end", async {
+        let mut chunks = Vec::new();
+        loop {
+            match stream.next().await {
+                Some(Ok(chunk)) => chunks.push(chunk.bytes().expect("chunk payload")),
+                Some(Err(err)) => {
+                    return Streamed {
+                        chunks,
+                        end: Err(err),
+                    };
+                }
+                None => {
+                    let end = stream.end_payload().cloned().unwrap_or_default();
+                    return Streamed {
+                        chunks,
+                        end: Ok(end),
+                    };
+                }
             }
         }
-    }
+    })
+    .await
 }
 
 /// Open the stream `method` with `request` and a `window` (0: the default),
 /// and read it to its end.
 pub async fn stream_all(bus: &Bus, method: &str, request: &impl Message, window: u32) -> Streamed {
-    let stream = within(bus.stream(
+    let stream = bounded(
         method,
-        request.encode_to_vec(),
-        StreamOptions::default().window(window),
-    ))
+        bus.stream(
+            method,
+            request.encode_to_vec(),
+            StreamOptions::default().window(window),
+        ),
+    )
     .await;
     match stream {
         Ok(stream) => read_all(stream).await,
@@ -70,23 +77,10 @@ pub async fn stream_all(bus: &Bus, method: &str, request: &impl Message, window:
 
 /// `bus.methods` as the owner.
 pub async fn methods(bus: &Bus) -> Vec<MethodInfo> {
-    within(bus.call_typed::<_, MethodsReply>(
-        "bus.methods",
-        &MethodsRequest {},
-        CallOptions::default(),
-    ))
-    .await
-    .expect("bus.methods")
-    .methods
-}
-
-/// [`super::bus_panes::call`], bounded.
-pub async fn call<Req: Message, Resp: Message + Default>(
-    bus: &Bus,
-    method: &str,
-    request: &Req,
-) -> Result<Resp, BusError> {
-    within(super::bus_panes::call(bus, method, request)).await
+    call::<_, MethodsReply>(bus, "bus.methods", &MethodsRequest {})
+        .await
+        .expect("bus.methods")
+        .methods
 }
 
 /// A FIFO at `path` a program is to hold open: the first receiver hears once
@@ -181,7 +175,7 @@ pub async fn run(bus: &Bus, argv: &[&str]) -> Ran {
 
 /// The first chunk of an `exec.run` stream: its `started`.
 pub async fn started(stream: &mut ChunkStream) -> (u64, u32) {
-    let chunk = within(stream.next())
+    let chunk = bounded("waiting for the first exec.run chunk", stream.next())
         .await
         .expect("the stream ended before started")
         .expect("exec.run did not start");

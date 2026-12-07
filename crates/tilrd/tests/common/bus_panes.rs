@@ -22,7 +22,7 @@ use tilr_bus::{Bus, BusError, CallOptions, ChunkStream, StreamOptions, Subscript
 use tokio::sync::watch;
 
 use super::TIMEOUT;
-use super::bus_streams::within;
+use super::bus_streams::bounded;
 
 /// The command of a test pane: a plain `sh` with the prompt `$ `.
 pub fn shell() -> Vec<String> {
@@ -37,8 +37,11 @@ pub async fn call<Req: Message, Resp: Message + Default>(
     method: &str,
     request: &Req,
 ) -> Result<Resp, BusError> {
-    bus.call_typed(method, request, CallOptions::default())
-        .await
+    bounded(
+        method,
+        bus.call_typed(method, request, CallOptions::default()),
+    )
+    .await
 }
 
 /// `pane.create` of a pane running `command`.
@@ -192,13 +195,15 @@ impl Watching {
             pane_id: pane_id.into(),
             ..Default::default()
         };
-        let stream = bus
-            .stream(
+        let stream = bounded(
+            "opening pane.output",
+            bus.stream(
                 "pane.output",
                 request.encode_to_vec(),
                 StreamOptions::default().window(4 << 20),
-            )
-            .await?;
+            ),
+        )
+        .await?;
         Ok(Self {
             stream,
             screen: Screen::default(),
@@ -207,33 +212,40 @@ impl Watching {
 
     /// The next frame; `None` at the end of the stream.
     pub async fn next_frame(&mut self) -> Option<Result<Frame, BusError>> {
-        loop {
-            let chunk = tokio::time::timeout(TIMEOUT, self.stream.next())
-                .await
-                .expect("nothing on pane.output in time")?;
-            match chunk {
-                Ok(chunk) => {
-                    let payload = chunk.bytes().expect("chunk payload");
-                    if let Some(frame) = self.screen.apply_chunk(&payload) {
-                        return Some(Ok(frame));
+        bounded("waiting for a pane.output frame", async {
+            loop {
+                let chunk = self.stream.next().await?;
+                match chunk {
+                    Ok(chunk) => {
+                        let payload = chunk.bytes().expect("chunk payload");
+                        if let Some(frame) = self.screen.apply_chunk(&payload) {
+                            return Some(Ok(frame));
+                        }
                     }
+                    Err(err) => return Some(Err(err)),
                 }
-                Err(err) => return Some(Err(err)),
             }
-        }
+        })
+        .await
     }
 
     /// Wait until the screen shows `text`.
     pub async fn wait_screen(&mut self, text: &str) {
-        while !self.screen.text().contains(text) {
-            match self.next_frame().await {
-                Some(Ok(_)) => {}
-                other => panic!(
-                    "pane.output ended ({other:?}); screen:\n{}",
-                    self.screen.text()
-                ),
-            }
-        }
+        bounded(
+            &format!("waiting for the pane screen to show {text:?}"),
+            async {
+                while !self.screen.text().contains(text) {
+                    match self.next_frame().await {
+                        Some(Ok(_)) => {}
+                        other => panic!(
+                            "pane.output ended ({other:?}); screen:\n{}",
+                            self.screen.text()
+                        ),
+                    }
+                }
+            },
+        )
+        .await
     }
 }
 
@@ -271,7 +283,8 @@ impl Sink {
     /// Wait until the program wrote `expected`, all it wrote so far.
     pub async fn holds(&mut self, expected: impl AsRef<[u8]>) {
         let expected = expected.as_ref();
-        let done = within(
+        let done = bounded(
+            &format!("waiting for output in {}", self.path.display()),
             self.seen
                 .wait_for(|seen| seen.len() >= expected.len() || !expected.starts_with(seen)),
         )
@@ -293,16 +306,22 @@ pub async fn changed_until(
     pane_id: &str,
     done: impl Fn(&PaneInfo) -> bool,
 ) -> PaneInfo {
-    loop {
-        let event = within(events.next()).await.expect("the subscription ended");
-        if event.subject != "pane.changed" {
-            continue;
-        }
-        let info = PaneInfo::decode(event.payload).expect("a PaneInfo");
-        if info.pane_id == pane_id && done(&info) {
-            return info;
-        }
-    }
+    bounded(
+        &format!("waiting for a matching pane.changed event for {pane_id}"),
+        async {
+            loop {
+                let event = events.next().await.expect("the subscription ended");
+                if event.subject != "pane.changed" {
+                    continue;
+                }
+                let info = PaneInfo::decode(event.payload).expect("a PaneInfo");
+                if info.pane_id == pane_id && done(&info) {
+                    return info;
+                }
+            }
+        },
+    )
+    .await
 }
 
 /// A raw client greeted as the owner with a `client_id`: its calls go out in
@@ -321,7 +340,10 @@ pub async fn raw_with_client_id(
         ..Hello::default()
     }))
     .await;
-    match raw.recv().await {
+    match raw
+        .recv_expecting(&format!("HelloAck for {client_name}"))
+        .await
+    {
         Some(Msg::HelloAck(ack)) => raw.ack = Some(ack),
         other => panic!("{client_name}: expected HelloAck, got {other:?}"),
     }

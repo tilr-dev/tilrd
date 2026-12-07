@@ -14,7 +14,8 @@ use tilr_bus::pane::PaneInfo;
 use tokio::sync::watch;
 
 use super::bus_profiles::{ProfileServer, create, start_full, write_profile};
-use super::bus_streams::within;
+#[cfg(target_os = "linux")]
+use super::bus_streams::bounded;
 
 /// A profile server and a tree in its scratch directory: `w` to grant `read_write`,
 /// `r` to grant `read_only`, `o` (another directory of the user) granted nothing.
@@ -193,7 +194,9 @@ impl Exit {
             // SAFETY: one valid pollfd.
             unsafe { libc::poll(&mut poll, 1, limit) }
         });
-        let ready = within(waited).await.unwrap();
+        let ready = bounded("waiting for the process to exit", waited)
+            .await
+            .unwrap();
         assert_eq!(ready, 1, "the process did not end in time");
     }
 }
