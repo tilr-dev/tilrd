@@ -259,11 +259,7 @@ pub struct Sink {
 
 impl Sink {
     pub fn new(path: PathBuf) -> Self {
-        let made = std::process::Command::new("mkfifo")
-            .arg(&path)
-            .status()
-            .expect("mkfifo");
-        assert!(made.success(), "mkfifo {}", path.display());
+        super::bus_services::make_fifo(&path);
         let (tx, seen) = watch::channel(Vec::new());
         let fifo = path.clone();
         // A thread of its own: the open waits for the writer, the reads for its

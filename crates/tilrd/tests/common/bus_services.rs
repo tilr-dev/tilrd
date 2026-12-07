@@ -83,15 +83,27 @@ pub async fn methods(bus: &Bus) -> Vec<MethodInfo> {
         .methods
 }
 
+pub(super) fn make_fifo(path: &Path) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let name = CString::new(path.as_os_str().as_bytes()).expect("FIFO path contains a NUL");
+    // SAFETY: name is a valid NUL-terminated path that stays alive during the call.
+    let result = unsafe { libc::mkfifo(name.as_ptr(), 0o666) };
+    assert_eq!(
+        result,
+        0,
+        "mkfifo {}: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+}
+
 /// A FIFO at `path` a program is to hold open: the first receiver hears once
 /// a writer opened it (the program holds it), the second once every writer
 /// closed it (the program and whatever it left are gone).
 pub fn fifo_held(path: &Path) -> (oneshot::Receiver<()>, oneshot::Receiver<()>) {
-    let made = std::process::Command::new("mkfifo")
-        .arg(path)
-        .status()
-        .expect("mkfifo");
-    assert!(made.success(), "mkfifo {}", path.display());
+    make_fifo(path);
     let (opened_tx, opened) = oneshot::channel();
     let (closed_tx, closed) = oneshot::channel();
     let fifo = path.to_owned();

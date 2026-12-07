@@ -263,8 +263,7 @@ impl BusServer {
 
     /// Kill the server outright.
     pub fn kill(&mut self) {
-        let _ = self.server.child.kill();
-        let _ = self.server.child.wait();
+        kill_and_reap(&mut self.server.child, "bus server");
     }
 
     /// A raw client on the Unix socket that offered `tilr.bus.v1` and has said
@@ -302,8 +301,37 @@ pub struct TestRuntime {
 
 impl Drop for TestRuntime {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        kill_and_reap(&mut self.child, &self.name);
+    }
+}
+
+/// Kill a test child, then wait for its exit event before reaping it.
+fn kill_and_reap(child: &mut Child, name: &str) {
+    let pid = child.id();
+    let result = (|| {
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        let watcher = super::server_owner::watch(pid);
+        child.kill()?;
+        if watcher
+            .as_ref()
+            .is_some_and(|watcher| !super::server_owner::wait(watcher))
+            || child.try_wait()?.is_none()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "child did not exit",
+            ));
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        assert!(
+            std::thread::panicking(),
+            "waiting for {name} (PID {pid}) to exit after kill: {error}"
+        );
+        eprintln!("waiting for {name} (PID {pid}) to exit after kill: {error}");
     }
 }
 
