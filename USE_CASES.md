@@ -1063,6 +1063,9 @@ server minted for it.
 | A revocation file that does not read is never overwritten, by a revocation or a rotation; a restart still refuses | `supervisor::bus::acl::tests::a_broken_revocation_file_is_never_overwritten` |
 | A call whose target is longer than any participant's name is denied unread and not cached; cache keys are length-prefixed hashes | `supervisor::bus::acl::tests::a_target_longer_than_a_name_is_denied_unread` |
 | A revocation drops the cached decisions of the tokens it ends only | `supervisor::bus::acl::tests::a_revocation_keeps_the_decisions_of_other_tokens` |
+| A block a holder signed with a P-256 key has both forms of its ECDSA signature as revocation ids; the other form verifies too | `supervisor::bus::acl::tests::an_ecdsa_block_has_both_forms_of_its_revocation_id` |
+| Revoking a token whose last block is ECDSA-signed keeps both forms of its id and refuses the token in either form; the token it was attenuated from still works | `supervisor::bus::acl::tests::revoking_an_ecdsa_block_refuses_either_form_of_its_signature` |
+| An Ed25519-only token has one revocation id per block; revoking an attenuated one ends it and what is attenuated from it only | `supervisor::bus::acl::tests::an_ed25519_token_has_one_revocation_id_per_block` |
 | `bus.revoke` (and the other file methods) do nothing on the envelope path; the reply comes once it is revoked in memory and on disk | `supervisor::bus::acl::tests::the_file_methods_run_off_the_envelope_path` |
 | The sweeper closes an outside participant, and renews an instance, whose token is of an earlier key | `supervisor::bus::acl::tests::the_sweeper_ends_tokens_of_an_earlier_key` |
 | A request from an instance's own connection marks its seat open | `supervisor::bus::acl::tests::an_instance_acting_on_its_connection_is_seen` |
