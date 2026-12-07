@@ -7,6 +7,7 @@ forced timeout cannot leave supervisors, panes or shells running after the test.
 ## Requirements
 
 ### Requirement: Test-owned server lifetime
+**ID**: test-server-lifetime-test-owned-server-lifetime
 Integration test harnesses SHALL establish server ownership before readiness.
 An owned server SHALL shut down when its ownership connection closes, including
 when a panic, termination signal or forced timeout prevents test destructors.

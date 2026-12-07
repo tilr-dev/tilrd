@@ -8,6 +8,7 @@ executed children.
 ## Requirements
 
 ### Requirement: Test-owned client lifetime
+**ID**: test-client-lifetime-test-owned-client-lifetime
 Integration-test terminal clients SHALL exit and be reaped when their owning
 terminal is dropped, including during panic unwind. Executed child processes
 SHALL NOT inherit PTY descriptors except their assigned standard streams.
