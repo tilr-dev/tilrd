@@ -63,7 +63,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use biscuit_auth::builder::{self as datalog, Fact, Term};
 use biscuit_auth::error::{Logic, Token as TokenError};
 use biscuit_auth::{
-    Algorithm, AuthorizerBuilder, AuthorizerLimits, Biscuit, KeyPair, PrivateKey, UnverifiedBiscuit,
+    Algorithm, AuthorizerBuilder, AuthorizerLimits, Biscuit, PrivateKey, UnverifiedBiscuit,
 };
 use bytes::Bytes;
 use prost::Message as _;
@@ -190,6 +190,9 @@ fn run_limits() -> AuthorizerLimits {
         max_facts: 1000,
         max_iterations: 100,
         max_time: MAX_TIME,
+        // biscuit-auth 7 adds a step budget (default 1000 per authorizer); the facts,
+        // iterations and time above bound a decision, as before it existed.
+        max_steps: u64::MAX,
     }
 }
 
@@ -292,6 +295,18 @@ struct Parsed {
     rids: Vec<String>,
     /// The key epoch it verified under.
     epoch: u64,
+}
+
+/// The revocation id of each block of `biscuit`, hex, the authority block's first.
+/// biscuit-auth 7 lists after them the other form of each ECDSA (P-256) signature;
+/// they are left out: one id per block, as revocation and `bus.revoke` read them.
+fn block_rids(biscuit: &Biscuit) -> Vec<String> {
+    biscuit
+        .revocation_identifiers()
+        .iter()
+        .take(biscuit.block_count())
+        .map(|id| hex(id))
+        .collect()
 }
 
 impl Parsed {
@@ -521,21 +536,20 @@ pub const REQUEST_FACTS: &[&str] = &[
 /// from printed source: Biscuit prints symbols unescaped, so a name can carry
 /// source text that reads as something else.
 fn check_appended_blocks(biscuit: &Biscuit) -> Result<(), String> {
+    use biscuit_auth::datalog::SymbolTable;
+    use biscuit_auth::format::schema;
+    use prost::Message as _;
     // The token's symbol table as Biscuit makes it (third-party blocks are refused
-    // before): the default symbols, then each block's, in order.
-    let mut names = Vec::new();
-    for index in 0..biscuit.block_count() {
-        names.extend(
-            biscuit
-                .block_symbols(index)
-                .map_err(|_| UNREADABLE.to_owned())?,
-        );
-    }
-    let symbols =
-        biscuit_auth::datalog::SymbolTable::from(names).map_err(|_| UNREADABLE.to_owned())?;
-    let container = biscuit.container().to_proto();
+    // before): the default symbols, then each block's, in order. Each appended block
+    // reads the table of the blocks before it and its own.
+    let read = || {
+        let symbols = SymbolTable::from(biscuit.block_symbols(0).ok()?).ok()?;
+        let container = schema::Biscuit::decode(biscuit.to_vec().ok()?.as_slice()).ok()?;
+        Some((symbols, container))
+    };
+    let (mut symbols, container) = read().ok_or_else(|| UNREADABLE.to_owned())?;
     for signed in &container.blocks {
-        check_appended_block(&signed.block, &symbols)?;
+        check_appended_block(&signed.block, &mut symbols)?;
     }
     Ok(())
 }
@@ -551,13 +565,15 @@ const UNREADABLE: &str = "an appended block does not read";
 /// with one binding per check and a bounded expression it never is. Anything it does
 /// not know is refused: a field the schema does not have, a schema version above
 /// biscuit-auth's, an unknown kind or operation.
+/// `symbols`: the token's symbol table up to the block before; the block's own are
+/// added to it.
 fn check_appended_block(
     data: &[u8],
-    symbols: &biscuit_auth::datalog::SymbolTable,
+    symbols: &mut biscuit_auth::datalog::SymbolTable,
 ) -> Result<(), String> {
     use biscuit_auth::builder::{Binary, Check, CheckKind, Convert as _, Op, Unary};
     use biscuit_auth::format::{convert, schema};
-    use biscuit_prost::Message as _;
+    use prost::Message as _;
     let unreadable = || UNREADABLE.to_owned();
     let block = schema::Block::decode(data).map_err(|_| unreadable())?;
     // Decoding drops what the schema does not know and fills a missing required
@@ -588,7 +604,13 @@ fn check_appended_block(
         return Err(unreadable());
     }
     // The version range, check kinds, terms and operations as the authorizer reads them.
-    let block = convert::proto_block_to_token_block(&block, None).map_err(|_| unreadable())?;
+    let block = convert::proto_block_to_token_block(
+        &block,
+        None::<&biscuit_auth::PublicKey>,
+        Some(&mut *symbols),
+        None,
+    )
+    .map_err(|_| unreadable())?;
     let checks = block
         .checks
         .iter()
@@ -598,6 +620,8 @@ fn check_appended_block(
     for check in &checks {
         match check.kind {
             CheckKind::One | CheckKind::All | CheckKind::Reject => {}
+            // A kind biscuit-auth adds later (the enum is non-exhaustive).
+            _ => return Err(unreadable()),
         }
     }
     let queries: Vec<_> = checks.iter().flat_map(|c| &c.queries).collect();
@@ -837,7 +861,7 @@ fn child_lineage(minter: &Parsed, name: &str, origin: &mut String) -> Result<Lin
 struct Keys {
     /// `None`: no usable key (no state directory, or the file is bad): every token
     /// is refused and none is minted.
-    pair: Option<KeyPair>,
+    key: Option<PrivateKey>,
     /// Why there is none.
     missing: String,
     epoch: u64,
@@ -1220,21 +1244,21 @@ impl Acl {
             None => {
                 tracing::warn!(target: "tilrd::bus", "no state directory: bus tokens end when the server stops");
                 Keys {
-                    pair: Some(KeyPair::new()),
+                    key: Some(PrivateKey::new()),
                     missing: String::new(),
                     epoch: 0,
                 }
             }
             Some(dir) => match load_or_make_key(dir) {
-                Ok(pair) => Keys {
-                    pair: Some(pair),
+                Ok(key) => Keys {
+                    key: Some(key),
                     missing: String::new(),
                     epoch: 0,
                 },
                 Err(err) => {
                     tracing::error!(target: "tilrd::bus", "bus tokens are refused: {err:#}");
                     Keys {
-                        pair: None,
+                        key: None,
                         missing: format!("{err:#}"),
                         epoch: 0,
                     }
@@ -1303,7 +1327,7 @@ impl Acl {
         family: &str,
     ) -> Result<Token, String> {
         let keys = self.keys();
-        let pair = keys.pair.as_ref().ok_or_else(|| keys.missing.clone())?;
+        let key = keys.key.as_ref().ok_or_else(|| keys.missing.clone())?;
         let now = self.now_ms();
         let ttl_ms = u64::try_from(ttl.min(MAX_TTL).as_millis()).unwrap_or(u64::MAX);
         let mut expires_ms = now.saturating_add(ttl_ms);
@@ -1348,7 +1372,7 @@ impl Acl {
                 checks.push_str("check if origin({origin});\n");
             }
             builder = builder.code_with_params(checks, params, HashMap::new())?;
-            builder.build(pair)
+            builder.build(key)
         };
         let biscuit = build().map_err(|err| format!("cannot mint: {err}"))?;
         let bytes = Bytes::from(biscuit.to_vec().map_err(|err| err.to_string())?);
@@ -1360,11 +1384,7 @@ impl Acl {
         }
         let parsed = Arc::new(Parsed {
             hash: Sha256::digest(&bytes).into(),
-            rids: biscuit
-                .revocation_identifiers()
-                .iter()
-                .map(|id| hex(id))
-                .collect(),
+            rids: block_rids(&biscuit),
             identity: participant.clone(),
             meta,
             biscuit,
@@ -1410,7 +1430,7 @@ impl Acl {
         }
         let hash: [u8; 32] = Sha256::digest(bytes).into();
         let keys = self.keys();
-        let Some(pair) = keys.pair.as_ref() else {
+        let Some(key) = keys.key.as_ref() else {
             return Err(Denied::new(format!(
                 "this server cannot verify tokens: {}",
                 keys.missing
@@ -1443,7 +1463,7 @@ impl Acl {
             return Err(Denied::new("third-party blocks are not accepted"));
         }
         let biscuit = unverified
-            .verify(pair.public())
+            .verify(key.public())
             .map_err(|_| Denied::new("not a token of this server"))?;
         check_appended_blocks(&biscuit).map_err(Denied::new)?;
         let meta: Meta = biscuit
@@ -1458,11 +1478,7 @@ impl Acl {
             .ok_or_else(|| Denied::new("not a token of this server"))?;
         let parsed = Arc::new(Parsed {
             hash,
-            rids: biscuit
-                .revocation_identifiers()
-                .iter()
-                .map(|id| hex(id))
-                .collect(),
+            rids: block_rids(&biscuit),
             identity,
             meta,
             biscuit,
@@ -1864,16 +1880,16 @@ impl Acl {
     /// the envelope path.
     fn rotate(&self) -> Result<(), String> {
         let _files = lock(&self.store.files);
-        let pair = KeyPair::new();
+        let key = PrivateKey::new();
         let epoch = {
             let mut keys = self
                 .keys
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(dir) = &self.state_dir {
-                write_key(&dir.join(ROOT_KEY_FILE), &pair).map_err(|err| format!("{err:#}"))?;
+                write_key(&dir.join(ROOT_KEY_FILE), &key).map_err(|err| format!("{err:#}"))?;
             }
-            keys.pair = Some(pair);
+            keys.key = Some(key);
             keys.missing.clear();
             keys.epoch += 1;
             keys.epoch
@@ -2464,16 +2480,16 @@ impl Authorizer for Acl {
 /// The root key in `dir`, made (0600) if there is none. An existing file is never
 /// replaced here: one that does not read, is not the user's or is open to others is
 /// an error (every token is refused then).
-fn load_or_make_key(dir: &Path) -> anyhow::Result<KeyPair> {
+fn load_or_make_key(dir: &Path) -> anyhow::Result<PrivateKey> {
     use anyhow::Context;
     crate::identity::create_private_dir(dir)?;
     let path = dir.join(ROOT_KEY_FILE);
     if !path.exists() {
-        let pair = KeyPair::new();
+        let key = PrivateKey::new();
         // Written aside and linked into place: the file appears whole, and a
         // server starting at the same moment reads the key of the other.
         let staged = staged_path(&path);
-        write_private(&staged, &key_text(&pair))?;
+        write_private(&staged, &key_text(&key))?;
         let linked = std::fs::hard_link(&staged, &path);
         let _ = std::fs::remove_file(&staged);
         match linked {
@@ -2487,8 +2503,8 @@ fn load_or_make_key(dir: &Path) -> anyhow::Result<KeyPair> {
 }
 
 /// The key file's text; wiped from memory when dropped.
-fn key_text(pair: &KeyPair) -> Zeroizing<String> {
-    let hex = Zeroizing::new(pair.private().to_bytes_hex());
+fn key_text(key: &PrivateKey) -> Zeroizing<String> {
+    let hex = Zeroizing::new(key.to_bytes_hex());
     let mut text = Zeroizing::new(String::with_capacity(hex.len() + 9));
     text.push_str("ed25519/");
     text.push_str(&hex);
@@ -2496,7 +2512,7 @@ fn key_text(pair: &KeyPair) -> Zeroizing<String> {
     text
 }
 
-fn read_key(path: &Path) -> anyhow::Result<KeyPair> {
+fn read_key(path: &Path) -> anyhow::Result<PrivateKey> {
     use anyhow::Context;
     use std::os::unix::fs::MetadataExt;
     let meta =
@@ -2515,13 +2531,11 @@ fn read_key(path: &Path) -> anyhow::Result<KeyPair> {
     let text = Zeroizing::new(
         std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?,
     );
-    let key = text
-        .trim()
+    text.trim()
         .strip_prefix("ed25519/")
         .and_then(unhex)
         .and_then(|bytes| PrivateKey::from_bytes(&bytes, Algorithm::Ed25519).ok())
-        .with_context(|| format!("{} does not hold an Ed25519 key", path.display()))?;
-    Ok(KeyPair::from(&key))
+        .with_context(|| format!("{} does not hold an Ed25519 key", path.display()))
 }
 
 /// The bytes of lowercase or uppercase hex, wiped from memory when dropped (the
@@ -2540,8 +2554,8 @@ fn unhex(text: &str) -> Option<Zeroizing<Vec<u8>>> {
 }
 
 /// Replace the key file whole (rotation).
-fn write_key(path: &Path, pair: &KeyPair) -> anyhow::Result<()> {
-    replace_private(path, &key_text(pair))
+fn write_key(path: &Path, key: &PrivateKey) -> anyhow::Result<()> {
+    replace_private(path, &key_text(key))
 }
 
 /// A name beside `path` no other writer uses: the process, a counter and the
@@ -2831,7 +2845,7 @@ mod tests {
             now,
         );
         assert_eq!(std::fs::read(&path).unwrap(), first);
-        assert!(again.keys().pair.is_some());
+        assert!(again.keys().key.is_some());
         // Open to others: refused, not replaced.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let refused = Acl::new(
@@ -2841,7 +2855,7 @@ mod tests {
             },
             now,
         );
-        assert!(refused.keys().pair.is_none());
+        assert!(refused.keys().key.is_none());
         assert_eq!(std::fs::read(&path).unwrap(), first);
         let error = refused
             .verify(&minted(&f, &RightsText::default()).bytes)
@@ -2859,8 +2873,8 @@ mod tests {
         assert!(unhex("zz").is_none());
         let f = fixture("s");
         let read = read_key(&f.dir.join(ROOT_KEY_FILE)).unwrap();
-        let pair = f.acl.keys().pair.as_ref().unwrap().public();
-        assert_eq!(read.public(), pair);
+        let key = f.acl.keys().key.as_ref().unwrap().public();
+        assert_eq!(read.public(), key);
     }
 
     #[test]
@@ -3226,6 +3240,28 @@ mod tests {
             .unwrap()
     }
 
+    #[test]
+    fn a_token_has_one_revocation_id_per_block_with_a_p256_block() {
+        let f = fixture("s");
+        let token = minted(&f, &rights(|r| r.call = strings(&["test.*"])));
+        // The holder picks a P-256 key for the next block: the third block is signed
+        // with ECDSA, whose signature biscuit-auth 7 also lists in its other form.
+        let p256 = PrivateKey::new_with_algorithm(Algorithm::Secp256r1);
+        let bytes = UnverifiedBiscuit::from(token.bytes.as_ref())
+            .unwrap()
+            .append_with_key(&p256, biscuit_auth::BlockBuilder::new())
+            .unwrap()
+            .append(biscuit_auth::BlockBuilder::new())
+            .unwrap()
+            .to_vec()
+            .unwrap();
+        let parsed = f.acl.verify(&bytes).unwrap();
+        assert_eq!(parsed.biscuit.block_count(), 3);
+        assert!(parsed.biscuit.revocation_identifiers().len() > 3);
+        assert_eq!(parsed.rids.len(), 3);
+        assert_eq!(parsed.rids[0], token.revocation_id());
+    }
+
     /// The block whose symbol names carry source text: printed, it reads as two
     /// checks on `kind`; what it holds is `n` facts of its own, a rule with a 5-way
     /// join over them, and a check reading a predicate no request has.
@@ -3447,8 +3483,8 @@ mod tests {
     #[test]
     fn an_appended_block_that_is_not_its_own_encoding_is_refused() {
         use biscuit_auth::format::schema;
-        use biscuit_prost::Message as _;
-        let symbols = biscuit_auth::datalog::SymbolTable::from(vec![
+        use prost::Message as _;
+        let mut symbols = biscuit_auth::datalog::SymbolTable::from(vec![
             "method".to_owned(),
             "pane.list".to_owned(),
         ])
@@ -3474,7 +3510,7 @@ mod tests {
             ..schema::Block::default()
         };
         let data = block.encode_to_vec();
-        assert_eq!(check_appended_block(&data, &symbols), Ok(()));
+        assert_eq!(check_appended_block(&data, &mut symbols.clone()), Ok(()));
         // The head's required `name` (field 1, `08 00`) left out, an unknown field 15
         // of the same size (`78 00`) in its place: it decodes to the same block, and
         // its re-encoding has the same length but other bytes.
@@ -3494,7 +3530,7 @@ mod tests {
         assert_eq!(decoded, block);
         assert_eq!(decoded.encoded_len(), crafted.len());
         assert_eq!(
-            check_appended_block(&crafted, &symbols),
+            check_appended_block(&crafted, &mut symbols),
             Err(UNREADABLE.to_owned())
         );
     }
@@ -4617,6 +4653,7 @@ mod tests {
         assert_eq!(run_limits().max_time, Duration::from_millis(50));
         assert_eq!(run_limits().max_facts, 1000);
         assert_eq!(run_limits().max_iterations, 100);
+        assert_eq!(run_limits().max_steps, u64::MAX);
         let p = holder(minted(&f, &rights(|r| r.call = strings(&["test.*"]))));
         let echo = call("test.echo", "");
         // A machine so loaded that the backstop ends the run: denied this once.
