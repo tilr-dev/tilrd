@@ -7,7 +7,6 @@ Covers forwarding the SSH agent of the user's computer (the client's side) to pr
 ## Requirements
 
 ### Requirement: Forwarding is on unless turned off
-**ID**: ssh-agent-forwarding-forwarding-is-on-unless-turned-off
 The server SHALL forward the agent unless it runs with `--no-agent` or its configuration file says `agent = false` (unset means on; the flag wins over `agent = true`). While on, it MUST list `"agent"` in `HelloAck.features`. While off, `HelloAck.features` MUST NOT contain `"agent"`, no pane gets `SSH_AUTH_SOCK`, no runtime `agent/` directory is made, and stream messages from clients are ignored.
 
 **Verified by**: `agent::the_agent_is_forwarded_unless_turned_off`.
@@ -22,7 +21,6 @@ The server SHALL forward the agent unless it runs with `--no-agent` or its confi
 - **AND** `printenv SSH_AUTH_SOCK` in a new pane prints nothing and `<runtime>/agent` does not exist
 
 ### Requirement: Every pane has its own agent socket
-**ID**: ssh-agent-forwarding-every-pane-has-its-own-agent-socket
 While forwarding is on, every pane SHALL get a Unix socket of its own at `agent/<pid>/<pane id>.sock` in the runtime directory (`$XDG_RUNTIME_DIR/tilr`, on macOS `~/Library/Application Support/tilr`, `/tmp/tilr-<uid>` where that path is too long for a socket), `<pid>` being the server's, and `SSH_AUTH_SOCK` in the pane's environment MUST point at it. The socket MUST have mode 0600 and the `agent/<pid>/` and `agent/` directories (and the runtime directory above them) mode 0700.
 
 **Verified by**: `agent::a_pane_has_ssh_auth_sock_pointing_at_its_own_socket`.
@@ -32,7 +30,6 @@ While forwarding is on, every pane SHALL get a Unix socket of its own at `agent/
 - **THEN** each pane's `SSH_AUTH_SOCK` ends in `agent/<the server's pid>/<its pane id>.sock`, a socket of mode 0600 in a directory of mode 0700, and the two paths differ
 
 ### Requirement: The socket goes with its pane
-**ID**: ssh-agent-forwarding-the-socket-goes-with-its-pane
 A pane's agent socket SHALL be removed when the pane goes and when the server stops for good; streams already open through it go on after the pane is gone. If the socket cannot be made, the pane MUST still start, without `SSH_AUTH_SOCK`.
 
 **Verified by**: `agent::a_pane_has_ssh_auth_sock_pointing_at_its_own_socket`.
@@ -42,7 +39,6 @@ A pane's agent socket SHALL be removed when the pane goes and when the server st
 - **THEN** its socket is removed and the second pane's socket stays
 
 ### Requirement: Only the user's own programs may use the socket
-**ID**: ssh-agent-forwarding-only-the-user-s-own-programs-may-use-the-socket
 The server SHALL check the uid of every program that connects to an agent socket and MUST refuse (close) a connection from another uid, even where the socket's and directory's permissions were opened by hand, logging `agent socket: refused a connection`.
 
 **Verified by**: itests `UC-035` (`uc_035.py::another_user_cannot_send_tilr_edit_to_the_pane`, which opens the agent socket's permissions and connects as uid 65534).
@@ -52,7 +48,6 @@ The server SHALL check the uid of every program that connects to an agent socket
 - **THEN** the server refuses the connection and logs `agent socket: refused a connection`
 
 ### Requirement: Sockets a killed server left are swept at start
-**ID**: ssh-agent-forwarding-sockets-a-killed-server-left-are-swept-at-start
 A server that starts fresh (not resuming after a reload) SHALL remove the `agent/<pid>/` directories in the runtime directory whose pid is not running, logging `removed N agent socket(s) a server that is gone left`, and MUST leave the directory of every running server of the same user alone: it MUST NOT connect to their sockets (no stream is opened to their clients, nothing is logged by them) nor remove one, even while it is being made and does not accept yet.
 
 **Verified by**: `agent::the_sockets_a_killed_server_left_are_removed_when_the_next_starts`, `agent::a_server_starting_leaves_the_agent_sockets_of_a_live_one_alone` and itests `UC-036` (`uc_036.py::agent_sockets_left_by_a_killed_server_are_removed_at_the_next_start`).
@@ -66,7 +61,6 @@ A server that starts fresh (not resuming after a reload) SHALL remove the `agent
 - **THEN** the first server's client receives no `StreamOpen`, the first server does not log `agent socket: refused a connection`, and the pane's socket is the same file and still serves the agent
 
 ### Requirement: The client that subscribed last serves the agent
-**ID**: ssh-agent-forwarding-the-client-that-subscribed-last-serves-the-agent
 A client SHALL say it can serve the agent by listing `"agent"` in `Hello.features`. When a program connects to a pane's socket, the server MUST open the stream to the client that subscribed to that pane last among the clients currently subscribed to it with `"agent"`; clients without the feature do not count, and when that client unsubscribes the next most recent one serves.
 
 **Verified by**: `agent::the_client_that_subscribed_last_serves_the_agent`.
@@ -80,7 +74,6 @@ A client SHALL say it can serve the agent by listing `"agent"` in `Hello.feature
 - **THEN** A gets `StreamOpen` with a new `stream_id`
 
 ### Requirement: With no agent client the program finds no agent
-**ID**: ssh-agent-forwarding-with-no-agent-client-the-program-finds-no-agent
 When no client with `"agent"` is subscribed to the pane (none attached, only clients without the feature, or the agent client does not watch the pane or has unsubscribed), the server SHALL close the program's connection at once and send no client anything, so that `ssh` takes it for an agent without keys.
 
 **Verified by**: `agent::with_no_agent_client_attached_the_program_finds_no_agent` and itests `UC-078` (`uc_078.py::without_the_clients_agent_the_clone_is_refused`).
@@ -90,7 +83,6 @@ When no client with `"agent"` is subscribed to the pane (none attached, only cli
 - **THEN** the program reads end of file at once and the client receives no `StreamOpen`
 
 ### Requirement: A connection opens a stream to the client
-**ID**: ssh-agent-forwarding-a-connection-opens-a-stream-to-the-client
 For every accepted connection that has a serving client, the server SHALL send that client `StreamOpen` with a `stream_id` chosen by the server and never reused while it runs, `kind` `"ssh-agent"` and `pane_id` the pane whose socket was connected to. Each new connection MUST be a new stream. If the client's queue cannot take the `StreamOpen`, the program's connection is closed.
 
 **Verified by**: `agent::a_program_talks_to_the_agent_of_the_client_through_the_panes_socket`.
@@ -101,7 +93,6 @@ For every accepted connection that has a serving client, the server SHALL send t
 - **AND** a second connection gets a `StreamOpen` with a different `stream_id`
 
 ### Requirement: Bytes go both ways unchanged and in order
-**ID**: ssh-agent-forwarding-bytes-go-both-ways-unchanged-and-in-order
 The server SHALL carry a stream's bytes unread and unchanged: what the program writes reaches the client in order as `StreamData` of at most 64 KiB each; the client's `StreamData` (at most 64 KiB each) is written to the program in order.
 
 **Verified by**: `agent::a_program_talks_to_the_agent_of_the_client_through_the_panes_socket` and itests `UC-073` (`uc_073.py::a_stream_echoed_by_the_client_comes_back_whole_in_order`, `uc_073.py::a_big_stream_to_the_client_arrives_whole_and_in_order`).
@@ -115,7 +106,6 @@ The server SHALL carry a stream's bytes unread and unchanged: what the program w
 - **THEN** they arrive whole and in order, split into several `StreamData`
 
 ### Requirement: Messages for another stream are ignored
-**ID**: ssh-agent-forwarding-messages-for-another-stream-are-ignored
 `StreamData` or `StreamClose` from a client for a stream that is closed, was never opened, or belongs to another client SHALL be ignored, with no answer.
 
 **Verified by**: `agent::a_program_talks_to_the_agent_of_the_client_through_the_panes_socket`.
@@ -125,7 +115,6 @@ The server SHALL carry a stream's bytes unread and unchanged: what the program w
 - **THEN** nothing happens and no stream message comes back
 
 ### Requirement: Either side ends a stream with StreamClose
-**ID**: ssh-agent-forwarding-either-side-ends-a-stream-with-streamclose
 When the program closes its connection, the server SHALL send the client `StreamClose` after the stream's last `StreamData`. When the client sends `StreamClose`, the program MUST read what was sent before it and then end of file. `StreamClose` is not answered.
 
 **Verified by**: `agent::a_program_talks_to_the_agent_of_the_client_through_the_panes_socket`.
@@ -139,7 +128,6 @@ When the program closes its connection, the server SHALL send the client `Stream
 - **THEN** the program reads "last words" and then end of file
 
 ### Requirement: A client that goes takes its streams with it
-**ID**: ssh-agent-forwarding-a-client-that-goes-takes-its-streams-with-it
 When a client disconnects or its connection is cut (reset, or silent past the client timeout), its streams SHALL end (the program reads end of file); the socket stays for the next client.
 
 **Verified by**: `agent::the_program_reads_the_end_when_the_agent_client_disconnects` and itests `UC-047` (`uc_047.py::an_agent_stream_cut_by_a_reset_ends_for_the_program_and_the_next_one_works`, `uc_047.py::an_agent_stream_on_a_silent_connection_ends_for_the_program_and_the_next_one_works`).
@@ -150,7 +138,6 @@ When a client disconnects or its connection is cut (reset, or silent past the cl
 - **AND** a new agent client that watches the pane gets `StreamOpen` for the next connection
 
 ### Requirement: At most 64 streams per client
-**ID**: ssh-agent-forwarding-at-most-64-streams-per-client
 A client SHALL have at most 64 streams open at once; a program that connects while the serving client has 64 open MUST have its connection closed at once, and no `StreamOpen` is sent.
 
 **Verified by**: `agent::a_65th_stream_is_refused`.
@@ -160,7 +147,6 @@ A client SHALL have at most 64 streams open at once; a program that connects whi
 - **THEN** the program's connection is closed and the client gets no `StreamOpen`
 
 ### Requirement: A slow client holds the program back
-**ID**: ssh-agent-forwarding-a-slow-client-holds-the-program-back
 Stream data to the client and the `StreamClose` after it SHALL go by the client's bulk lane (see the `protocol` spec), at most 4 MiB per client for all its streams and file reads; the server MUST read from the program only as that lane has room, so a slow client holds the program up, the server's memory stays flat, and the client is not dropped.
 
 **Verified by**: itests `UC-073` (`uc_073.py::a_slow_client_holds_the_program_back_and_is_neither_dropped_nor_buffered_for`).
@@ -171,7 +157,6 @@ Stream data to the client and the `StreamClose` after it SHALL go by the client'
 - **AND** once the client is fast again all 64 MiB arrive in order
 
 ### Requirement: A client running ahead of the program loses the stream
-**ID**: ssh-agent-forwarding-a-client-running-ahead-of-the-program-loses-the-stream
 The server SHALL queue at most 64 `StreamData` messages (about 4 MiB) from the client for one program; when the client sends more while the queue is full, the server MUST end the stream: it sends the client `StreamClose`, and the program reads end of file. The client stays connected.
 
 **Verified by**: itests `UC-073` (`uc_073.py::a_client_running_ahead_of_a_slow_program_is_held_to_the_queue_and_then_loses_the_stream`).
@@ -185,7 +170,6 @@ The server SHALL queue at most 64 `StreamData` messages (about 4 MiB) from the c
 - **THEN** the client gets `StreamClose`, the program reads end of file having got at most 8 MiB, and the server's RSS grows by at most 16 MB
 
 ### Requirement: A reload ends open streams and keeps the socket path
-**ID**: ssh-agent-forwarding-a-reload-ends-open-streams-and-keeps-the-socket-path
 A reload or update SHALL end every open agent stream (the program reads end of file) and make each pane's socket again at the same path, so the shell's `SSH_AUTH_SOCK` stays valid and the next connection reaches a client that reconnects and watches the pane. The path is the one the pane got: `agent/<pid>/<pane id>.sock` (the pid survives the exec), or `agent/<pane id>.sock` for a pane a server from before the per-server directories started, while that socket file is there.
 
 **Verified by**: `agent::the_panes_socket_works_after_a_reload` and itests `UC-064` (`uc_064.py::an_agent_stream_open_during_an_update_ends_for_the_program_and_the_next_one_works`).
@@ -196,7 +180,6 @@ A reload or update SHALL end every open agent stream (the program reads end of f
 - **AND** after the client reconnects and watches the pane, `SSH_AUTH_SOCK` is the same path and a new connection gets `StreamOpen` and carries bytes both ways
 
 ### Requirement: Real ssh and git use the forwarded agent
-**ID**: ssh-agent-forwarding-real-ssh-and-git-use-the-forwarded-agent
 The forwarding SHALL serve the SSH agent protocol unchanged, so that `ssh-add -l` in a pane lists the keys of the client's agent, `git clone` over ssh in a pane authenticates with them, and `ssh -A` from the pane forwards the same agent one hop further; the private key never leaves the client's machine.
 
 **Verified by**: itests `UC-078` (`uc_078.py::ssh_add_in_a_pane_lists_the_keys_of_the_clients_agent`, `uc_078.py::git_clone_over_ssh_uses_the_forwarded_agent_and_ssh_a_forwards_it_further`).

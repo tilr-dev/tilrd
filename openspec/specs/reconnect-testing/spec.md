@@ -7,7 +7,6 @@ integration tests can reproduce reconnect ordering and lag recovery explicitly.
 ## Requirements
 
 ### Requirement: Tests control reconnect stages explicitly
-**ID**: reconnect-testing-tests-control-reconnect-stages-explicitly
 
 With the `failpoints` feature, tests SHALL be able to pause output produced with
 no viewer, client acceptance, subscription, full-frame delivery and the decision
@@ -26,7 +25,6 @@ hooks SHALL have no effect.
 - **THEN** it observes the frame-skipping decision and explicitly resumes reads
 
 ### Requirement: Tests explicitly resume socket reading
-**ID**: reconnect-testing-tests-explicitly-resume-socket-reading
 
 The test client SHALL provide an acknowledged pause of socket reads. Once the
 pause is acknowledged it SHALL consume no further socket messages until the
@@ -43,7 +41,6 @@ test explicitly resumes reading. Sending client messages SHALL remain possible.
 - **THEN** the connection remains open, the client can send messages and reads resume only when requested
 
 ### Requirement: Fresh test shells are ready before input
-**ID**: reconnect-testing-fresh-test-shells-are-ready-before-input
 
 Shared test helpers that open and subscribe to an interactive shell SHALL wait
 for its first prompt before returning. Tests that deliberately send input before

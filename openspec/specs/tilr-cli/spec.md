@@ -7,7 +7,6 @@ Defines the terminal client `tilr` (crate `crates/tilr`): its subcommands, which
 ## Requirements
 
 ### Requirement: Command set
-**ID**: tilr-cli-command-set
 `tilr` SHALL offer the subcommands `new`, `attach` (alias `a`), `ls` (alias `list`), `kill`, `kill-server`, `ps`, `version`, `token`, `cloud login|status|logout`, `update`, `deploy`, `service install|uninstall`, `edit` and `open`, and the global options `--socket PATH`, `--connect URL` and `--token TOKEN` (also `TILR_SOCKET`, `TILR_CONNECT`, `TILR_TOKEN`). With no subcommand it SHALL behave as `attach` with no pane. `edit` and `open` SHALL make no server connection (see `clipboard-host-events`).
 
 **Verified by**: `client::the_first_tilr_starts_a_detached_server_and_the_next_one_uses_it`, `client::tilr_edit_in_a_pane_asks_the_server_of_the_pane`.
@@ -25,7 +24,6 @@ Defines the terminal client `tilr` (crate `crates/tilr`): its subcommands, which
 - **THEN** the request goes over `$TILR_SOCK` as the `clipboard-host-events` spec says, and no WebSocket connection to tilrd is made
 
 ### Requirement: Target selection
-**ID**: tilr-cli-target-selection
 The client SHALL pick one server: `--socket` / `TILR_SOCKET` (the local tilrd at that socket), else `--connect` / `TILR_CONNECT` (a tilrd's TCP port), else the configuration file, else the default socket of the `daemon-lifecycle` spec. Giving both `--socket` and `--connect` SHALL fail with `--socket and --connect name two servers: give one`.
 
 **Verified by**: unit tests `target::tests::the_command_line_beats_the_file`, `target::tests::both_a_socket_and_an_address_is_an_error` (crates/tilr/src/target.rs).
@@ -39,7 +37,6 @@ The client SHALL pick one server: `--socket` / `TILR_SOCKET` (the local tilrd at
 - **THEN** the command fails with `--socket and --connect name two servers: give one`
 
 ### Requirement: Client configuration file
-**ID**: tilr-cli-client-configuration-file
 The configuration file SHALL be `$TILR_CONFIG_DIR/client.toml`, else `$XDG_CONFIG_HOME/tilr/client.toml`, else `~/.config/tilr/client.toml`, with only the keys `socket`, `connect` and `token`. A missing file SHALL say nothing; a file with another key or bad TOML SHALL fail the command, naming the file. In the file, `socket` SHALL win over `connect`.
 
 **Verified by**: unit tests `target::tests::the_file_names_a_server_and_its_token`, `target::tests::both_a_socket_and_an_address_is_an_error`.
@@ -53,7 +50,6 @@ The configuration file SHALL be `$TILR_CONFIG_DIR/client.toml`, else `$XDG_CONFI
 - **THEN** every command that connects fails, naming the file
 
 ### Requirement: Token for a remote target
-**ID**: tilr-cli-token-for-a-remote-target
 For a `connect` target the token SHALL be `--token` / `TILR_TOKEN`, else the file's `token`; when the target's host is on the loopback (`localhost`, an address in `127.0.0.0/8`, `::1`), else the `token` file in the state directory (`$TILR_STATE_DIR`, else `$XDG_STATE_HOME/tilr`, else `~/.local/state/tilr`), trimmed; else empty. The token from the state directory MUST NOT be sent to any other host, a name that resolves to the loopback included.
 
 **Verified by**: unit tests `target::tests::the_command_line_beats_the_file`, `target::tests::the_stored_token_goes_to_loopback_targets_only` (crates/tilr/src/target.rs).
@@ -71,7 +67,6 @@ For a `connect` target the token SHALL be `--token` / `TILR_TOKEN`, else the fil
 - **THEN** the `Hello` sent carries `T`
 
 ### Requirement: Which commands start the local server
-**ID**: tilr-cli-which-commands-start-the-local-server
 For a local target, `new`, `attach` with no pane (and bare `tilr`), `token`, `cloud …` and `update` SHALL start tilrd when none serves the socket, as the `daemon-lifecycle` spec says. `ls`, `ps`, `kill`, `attach PANE`, `kill-server` and `version` SHALL start nothing. A `--connect` target SHALL never be started.
 
 **Verified by**: `client::the_first_tilr_starts_a_detached_server_and_the_next_one_uses_it`, `client::a_socket_left_by_a_killed_server_is_replaced_by_the_next_tilr`, itests `UC-014` (`uc_014.py::after_a_sigkill_the_next_tilr_replaces_the_socket_and_starts_a_new_daemon`), `UC-017` (`uc_017.py::kill_server_leaves_no_process_and_no_socket`).
@@ -89,7 +84,6 @@ For a local target, `new`, `attach` with no pane (and bare `tilr`), `token`, `cl
 - **THEN** the command fails with `no tilrd answers at <url> (<error>)`
 
 ### Requirement: Connecting and saying hello
-**ID**: tilr-cli-connecting-and-saying-hello
 Every connection SHALL be a WebSocket (to `ws://localhost/` over the Unix socket, or to the URL over TCP with `TCP_NODELAY`) that begins with `Hello` carrying `protocol_version` = `PROTOCOL_VERSION`, `client_name` `tilr`, the token (empty on the socket) and the `client_id`. Connecting and the `HelloAck` SHALL take at most 5 s (`<target> did not answer`), and each request (`ListPanes`, `CreatePane`) at most 10 s (`the server did not answer`).
 
 **Verified by**: itests `UC-015` (`uc_015.py::another_programs_listener_at_the_socket_is_left_alone`) for the foreign listener; the timeouts and the version mismatch are untested.
@@ -103,7 +97,6 @@ Every connection SHALL be a WebSocket (to `ws://localhost/` over the Unix socket
 - **THEN** `tilr` fails with `something that is not tilrd listens on <socket> (nothing was removed): …` and the socket is left as it was
 
 ### Requirement: One client id per run
-**ID**: tilr-cli-one-client-id-per-run
 The client SHALL make one `client_id` (a UUID v4) when it starts and SHALL send the same `client_id` in the `Hello` of every connection it makes while it runs, reconnects included. What the server does with it is in the `client-liveness` spec.
 
 **Verified by**: `client::reconnects_say_the_same_client_id`.
@@ -113,7 +106,6 @@ The client SHALL make one `client_id` (a UUID v4) when it starts and SHALL send 
 - **THEN** the new `Hello.client_id` equals the one of the first connection
 
 ### Requirement: Default pane
-**ID**: tilr-cli-default-pane
 The pane used last SHALL be the one with the greatest `max(PaneInfo.used_at_ms, created_at_ms)` (ties by `created_at_ms`), leaving out the pane `tilr` runs in (`$TILR_PANE`). `attach` with no pane SHALL attach to it, or, with no such pane, SHALL make one (`CreatePane` with the terminal size and the current directory) and attach to it. `attach` of the pane `tilr` runs in SHALL fail with `<id> is the pane this runs in: it cannot show itself`.
 
 **Verified by**: unit test `tests::the_pane_used_last_is_attached_to` (crates/tilr/src/main.rs), itests `UC-011` (`uc_011.py::a_second_tilr_attaches_to_the_same_daemon_and_pane`).
@@ -127,7 +119,6 @@ The pane used last SHALL be the one with the greatest `max(PaneInfo.used_at_ms, 
 - **THEN** `tilr` attaches to the pane used last among the others
 
 ### Requirement: Pane names
-**ID**: tilr-cli-pane-names
 A pane SHALL be named by its full id or by a prefix that exactly one pane id starts with. An unknown or empty name SHALL fail with `no pane NAME (tilr ls lists them)`; a prefix several ids start with SHALL fail with `NAME names N panes: give more of the id`.
 
 **Verified by**: unit test `tests::a_pane_is_named_by_the_start_of_its_id` (crates/tilr/src/main.rs).
@@ -141,7 +132,6 @@ A pane SHALL be named by its full id or by a prefix that exactly one pane id sta
 - **THEN** it attaches to `cd56`
 
 ### Requirement: new
-**ID**: tilr-cli-new
 `tilr new [-d] [--cwd DIR] [-- CMD…]` SHALL send `CreatePane` with the terminal's size (80x24 without one), `cwd` = `--cwd` made absolute or the current directory, and `command` = the words after `--` (empty: the login shell), then attach to the new pane. With `-d` it SHALL print the pane's full id on one line, exit 0 and not attach.
 
 **Verified by**: `client::the_first_tilr_starts_a_detached_server_and_the_next_one_uses_it`, `client::kill_server_ends_the_shells_and_removes_the_socket`.
@@ -151,7 +141,6 @@ A pane SHALL be named by its full id or by a prefix that exactly one pane id sta
 - **THEN** stdout is the pane id and a newline, and `tilr ps` lists that pane with command `sleep 1000`
 
 ### Requirement: ls and ps output
-**ID**: tilr-cli-ls-and-ps-output
 `tilr ls` SHALL print a header and one line per pane, oldest first: `*` for the pane used last (else a space), the first 8 characters of the id, `COLSxROWS`, the viewer count, the directory and the command (`(shell)` when empty). `tilr ls -q` SHALL print only the full ids, one per line. `tilr ps` SHALL print a header `PANE  PID  SIZE  VIEWERS  CWD  COMMAND` (padded) and per pane its full id, `PaneInfo.pid`, size, viewers, directory and command. Both SHALL exit 0.
 
 **Verified by**: `client::the_first_tilr_starts_a_detached_server_and_the_next_one_uses_it`.
@@ -165,7 +154,6 @@ A pane SHALL be named by its full id or by a prefix that exactly one pane id sta
 - **THEN** the output has a `PID` header and a line starting with the pane's full id
 
 ### Requirement: kill
-**ID**: tilr-cli-kill
 `tilr kill [PANE]` SHALL close the named pane, else the pane it runs in (`$TILR_PANE`), else the pane used last, by sending `ClosePane` and polling `ListPanes` every 50 ms until the pane is gone. It SHALL fail with `pane <id> is still there` after 10 s and with `no panes` when there is none to choose.
 
 **Verified by**: `client::kill_closes_the_named_pane_and_the_current_one`.
@@ -175,7 +163,6 @@ A pane SHALL be named by its full id or by a prefix that exactly one pane id sta
 - **THEN** it exits non-zero with `no panes`
 
 ### Requirement: kill-server
-**ID**: tilr-cli-kill-server
 `tilr kill-server` SHALL work on the local tilrd only. It SHALL take the server's pid from the socket's peer credentials and the pane processes' pids from `ListPanes`, send the server SIGTERM, and wait until the socket's lock is free or gone, the server is gone and every pane process is gone, failing with `tilrd (pid N) did not stop within 10s` after 10 s.
 
 **Verified by**: `client::kill_server_ends_the_shells_and_removes_the_socket`, itests `UC-017` (`uc_017.py::kill_server_leaves_no_process_and_no_socket`).
@@ -190,7 +177,6 @@ A pane SHALL be named by its full id or by a prefix that exactly one pane id sta
 - **THEN** it fails with `kill-server stops the local tilrd; a server at --connect is stopped where it runs`
 
 ### Requirement: version
-**ID**: tilr-cli-version
 `tilr version` SHALL print `tilr <version> (<platform>)`, then exactly `tilrd <HelloAck.server_version> at <target>` followed by a separate `tilrd update channel: <HelloAck.update_channel>` line when that field is non-empty. An older server's empty field SHALL omit the channel line. With nothing listening it SHALL instead print `tilrd is not running at <target>`. It SHALL exit 0 in both cases and start nothing.
 
 **Verified by**: `client::the_first_tilr_starts_a_detached_server_and_the_next_one_uses_it`, `client::version_reports_the_configured_update_channel` and `client::version_omits_the_channel_for_an_older_server`.
@@ -208,7 +194,6 @@ A pane SHALL be named by its full id or by a prefix that exactly one pane id sta
 - **THEN** it prints the server version line without a channel line
 
 ### Requirement: Server commands
-**ID**: tilr-cli-server-commands
 `tilr token`, `tilr cloud login [--url URL] [--name NAME]|status|logout` and `tilr update [--cdn URL]` SHALL run in the local tilrd (started if needed) as `ExecStart` with `server_command = true` and `argv` = the subcommand and its options. Output SHALL be shown as it arrives (`ExecOutput.stream` 2 on stderr, others on stdout); Ctrl+C SHALL send `ExecCancel` once. With a `--connect` target they SHALL fail with `server commands run in the local tilrd; on another machine, run tilr there`.
 
 **Verified by**: `client::server_commands_run_in_the_server` (token, cloud status, the `--connect` refusal).
@@ -226,7 +211,6 @@ A pane SHALL be named by its full id or by a prefix that exactly one pane id sta
 - **THEN** the command fails with that text
 
 ### Requirement: Server command exit status
-**ID**: tilr-cli-server-command-exit-status
 On `ExecExit` the exit status SHALL be `code` when `signal` is 0 and `code` fits 0..255 (else 1), and 1 when `signal` is set. A non-empty `reason` SHALL fail with `the server ended the command: REASON`, except for `update`. What the commands do in the server is in the `access-control`, `cloud-tunnels` and `update` specs; which connections may run them in `exec`.
 
 **Verified by**: `client::server_commands_run_in_the_server` (status 0 only).
@@ -240,7 +224,6 @@ On `ExecExit` the exit status SHALL be `code` when `signal` is 0 and `code` fits
 - **THEN** it fails with `the server ended the command: shutdown`
 
 ### Requirement: Attached terminal
-**ID**: tilr-cli-attached-terminal
 Attaching SHALL need stdin to be a terminal, else fail with ``attaching needs a terminal (`tilr ls`, `tilr new -d` do not)``. Attached, the terminal SHALL be in raw mode on the alternate screen with line wrap off and bracketed paste on, restored on every way out. On each (re)connection the client SHALL send `Resize` with the terminal's size and then `Subscribe` for the pane, draw every `Frame` of that pane, and send `Resize` when the terminal is resized.
 
 **Verified by**: `client::attached_in_a_terminal_it_types_reconnects_after_a_reload_and_detaches`, itests `UC-010` (`uc_010.py::tilr_without_a_running_daemon_starts_tilrd_detached_and_connects`).
@@ -250,7 +233,6 @@ Attaching SHALL need stdin to be a terminal, else fail with ``attaching needs a 
 - **THEN** the terminal shows the shell prompt of a new pane, and typed input reaches it
 
 ### Requirement: Signals while attached
-**ID**: tilr-cli-signals-while-attached
 When an attached `tilr` gets SIGTERM, SIGHUP or SIGINT it SHALL restore the terminal (cooked mode, cursor shown, main screen, mouse capture and bracketed paste off) and then end by that signal, printing nothing; the pane goes on.
 
 **Verified by**: `client::a_terminated_attach_restores_the_terminal`.
@@ -260,7 +242,6 @@ When an attached `tilr` gets SIGTERM, SIGHUP or SIGINT it SHALL restore the term
 - **THEN** `tilr` ends by SIGTERM, `stty -a` on its terminal shows `icanon` and `echo`, the cursor is shown, and the pane is still listed by `tilr ls`
 
 ### Requirement: How an attach ends
-**ID**: tilr-cli-how-an-attach-ends
 An attach SHALL end with one line on stdout and exit status 0: `[detached from pane XXXXXXXX]` (the first 8 characters of the id) on Ctrl+] d or end of input, `[pane XXXXXXXX exited with code N]` on `PaneExited`, `[pane XXXXXXXX is gone]` when a `PaneList` lacks the pane or it is gone after a reconnect, `[tilrd stopped]` when the local server stopped, and `[superseded by another connection of this client]` when the server closed the connection as superseded (4000).
 
 **Verified by**: `client::attached_in_a_terminal_it_types_reconnects_after_a_reload_and_detaches`, itests `UC-016` (`uc_016.py::tilr_attaches_to_a_tilrd_running_in_the_foreground`), `UC-017` (`uc_017.py::kill_server_leaves_no_process_and_no_socket`), `client::an_attach_superseded_by_its_own_client_id_ends`.
@@ -274,7 +255,6 @@ An attach SHALL end with one line on stdout and exit status 0: `[detached from p
 - **THEN** `tilr` prints `[tilrd stopped]` and exits 0
 
 ### Requirement: Prefix key
-**ID**: tilr-cli-prefix-key
 Ctrl+] (also read as the control code 0x1D) SHALL be the prefix: prefix then `d` (Shift allowed) SHALL detach, prefix twice SHALL send Ctrl+] itself, and prefix then any other key SHALL send that key to the pane.
 
 **Verified by**: unit test `tests::ctrl_bracket_d_detaches_and_twice_sends_it` (crates/tilr/src/attach.rs).
@@ -284,7 +264,6 @@ Ctrl+] (also read as the control code 0x1D) SHALL be the prefix: prefix then `d`
 - **THEN** one `KeyInput` for Ctrl+] goes to the pane and the client stays attached
 
 ### Requirement: Keys, paste and mouse
-**ID**: tilr-cli-keys-paste-and-mouse
 Keys SHALL go as `KeyInput` (press or repeat; releases dropped). Enter, Tab, Backspace, Escape, the arrows, Home, End, PageUp, PageDown, Insert, Delete, Space and F1…F12 SHALL carry `named` and `code` (`Enter`, `ArrowUp`, `F1`, …). A character key SHALL carry `codepoint` (lowercase for letters, Shift added for uppercase) and `text`, `code` empty, `text` empty with Ctrl. A paste SHALL go as `Paste`. Mouse input SHALL go as `MouseInput` only while the latest `Frame.mouse_tracking` is true.
 
 **Verified by**: unit test `tests::named_keys_carry_their_physical_key` (crates/tilr/src/attach.rs).
@@ -302,7 +281,6 @@ Keys SHALL go as `KeyInput` (press or repeat; releases dropped). Enter, Tab, Bac
 - **THEN** the client turns the terminal's mouse capture on, then off again
 
 ### Requirement: Reconnect while attached
-**ID**: tilr-cli-reconnect-while-attached
 An attached client SHALL detect lost connections and reconnect with the same `client_id`, retaining admitted input until acknowledged. It SHALL reconcile `HelloAck` counters and replay unacknowledged input in order. The delivery queue SHALL hold at most 4 MiB or 4096 messages; overflow SHALL visibly reject new input without discarding admitted input or advancing its sequence.
 
 **Verified by**: `client::attach_replays_a_key_when_the_connection_ends_without_an_ack`, `client::attached_in_a_terminal_it_types_reconnects_after_a_reload_and_detaches`, itests `UC-014` (`uc_014.py::after_a_sigkill_the_next_tilr_replaces_the_socket_and_starts_a_new_daemon`).
@@ -330,7 +308,6 @@ An attached client SHALL detect lost connections and reconnect with the same `cl
 - **THEN** the status line shows the error and the attempt number, and the next attempt waits twice as long, at most 2 s
 
 ### Requirement: Reconnect attempts
-**ID**: tilr-cli-reconnect-attempts
 A reconnect attempt that connects but then fails to list the panes or to subscribe SHALL count as a failed attempt (status line, backoff), not end the attach. Keys SHALL be read while an attempt runs, so Ctrl+] d MUST detach at once also then.
 
 **Verified by**: `client::an_error_right_after_a_reconnect_is_retried`, `client::detach_works_while_a_reconnect_attempt_hangs`.
@@ -344,7 +321,6 @@ A reconnect attempt that connects but then fails to list the panes or to subscri
 - **THEN** `tilr` prints `[detached from pane …]` and exits 0 at once, not after the 5 s connect timeout (the test allows 1 s)
 
 ### Requirement: Errors and exit status
-**ID**: tilr-cli-errors-and-exit-status
 Every failure SHALL print one message `tilr: <error with its causes>` on stderr and exit with status 1, except server commands, whose status comes from `ExecExit`, and usage errors, which are clap's (status 2). Successful commands SHALL exit 0.
 
 **Verified by**: `client::a_file_in_the_way_is_left_alone_with_a_clear_error`, `client::a_socket_path_too_long_is_a_clear_error`.
@@ -354,7 +330,6 @@ Every failure SHALL print one message `tilr: <error with its causes>` on stderr 
 - **THEN** it exits non-zero, stderr says `not a socket (nothing was removed)` and the file is unchanged
 
 ### Requirement: Service install with systemd
-**ID**: tilr-cli-service-install-with-systemd
 On Linux, when `systemctl --user show-environment` succeeds and lingering is on (`loginctl show-user USER --property=Linger --value` says `yes`) or `loginctl enable-linger USER` succeeds, `tilr service install` SHALL write the user unit `tilr.service` in `$XDG_CONFIG_HOME/systemd/user` (else `~/.config/systemd/user`), run `systemctl --user daemon-reload` and `systemctl --user enable --now tilr.service` (without `--now` when a tilrd already serves the socket), say which way was chosen and exit 0.
 
 **Verified by**: unit test `service::tests::the_unit_runs_tilrd_from_a_login_shell_and_tells_systemd_when_ready` (crates/tilr/src/service.rs), itests `UC-020` (`uc_020.py::service_install_writes_a_notify_user_unit_and_enables_it`, `uc_020.py::with_lingering_off_install_turns_it_on_and_notes_it`, `uc_020.py::a_running_tilrd_is_left_alone`).
@@ -374,7 +349,6 @@ On Linux, when `systemctl --user show-environment` succeeds and lingering is on 
 - **THEN** the unit is enabled without `--now` and the running tilrd keeps its pid and panes
 
 ### Requirement: Service paths
-**ID**: tilr-cli-service-paths
 `tilr service install` SHALL use the tilrd found as the `daemon-lifecycle` spec says, resolved to its real path, and the socket `--socket` / `TILR_SOCKET`, else the default one. A tilrd or socket path containing `'`, `"`, `$`, `` ` ``, `\`, `%` or a newline, or not UTF-8, SHALL be refused, with nothing written.
 
 **Verified by**: unit test `service::tests::paths_a_command_line_cannot_carry_are_refused`.
@@ -384,7 +358,6 @@ On Linux, when `systemctl --user show-environment` succeeds and lingering is on 
 - **THEN** install fails saying the path has `'` in it, which a service's command line cannot carry
 
 ### Requirement: Service install with cron
-**ID**: tilr-cli-service-install-with-cron
 On Linux without a systemd user manager, or when lingering can be neither found on nor turned on, `tilr service install` SHALL say why and put into the user's crontab, keeping every other line and replacing an earlier line of its own, `@reboot /bin/sh -lc 'mkdir -p -m 700 "<dir>" && exec "<tilrd>" --socket "<socket>" >>"<dir>/tilrd.log" 2>&1' # tilr service` (`<dir>` the socket's), print it, and start tilrd now when none runs (`tilrd started`).
 
 **Verified by**: unit test `service::tests::the_cron_line_is_recognized_as_ours_and_others_are_not`, itests `UC-021` (`uc_021.py::without_lingering_a_crontab_reboot_line_is_written`, `uc_021.py::without_systemd_a_crontab_reboot_line_is_written_next_to_the_users_own`, `uc_021.py::with_neither_systemd_nor_crontab_install_fails_and_writes_nothing`).
@@ -402,7 +375,6 @@ On Linux without a systemd user manager, or when lingering can be neither found 
 - **THEN** install exits non-zero with `no way to start tilrd at boot here: no systemd user service with lingering, and no crontab (…)`, writes nothing in the home and starts nothing
 
 ### Requirement: Service install on macOS
-**ID**: tilr-cli-service-install-on-macos
 On macOS, `tilr service install` SHALL write `~/Library/LaunchAgents/sh.tilr.tilrd.plist` and, unless a tilrd already serves the socket, run `launchctl bootout gui/<uid>/sh.tilr.tilrd` and then `launchctl bootstrap gui/<uid> <plist>`, failing on a bootstrap error.
 
 **Verified by**: unit test `service::tests::the_plist_names_the_socket_and_keeps_tilrd_alive_on_failure`.
@@ -412,7 +384,6 @@ On macOS, `tilr service install` SHALL write `~/Library/LaunchAgents/sh.tilr.til
 - **THEN** the plist has label `sh.tilr.tilrd`, `ProgramArguments` `/bin/sh -lc 'exec "<tilrd>" --socket "/tmp/s &amp; t/tilrd.sock"'`, `RunAtLoad` true, `KeepAlive` with `SuccessfulExit` false, and stdout and stderr in `~/Library/Logs/tilrd.log`
 
 ### Requirement: Service uninstall removes only its own
-**ID**: tilr-cli-service-uninstall-removes-only-its-own
 `tilr service uninstall` SHALL remove the unit (after `systemctl --user disable tilr.service`, then `daemon-reload`) or, on macOS, the plist, only when the file contains `tilr service`, else leave it with a message. It SHALL remove its `# tilr service` `@reboot` crontab line and keep the others, or the whole crontab (`crontab -r`) when nothing else is left. It SHALL stop nothing and exit 0.
 
 **Verified by**: itests `UC-022` (`uc_022.py::uninstall_removes_the_unit_it_wrote_and_nothing_else`, `uc_022.py::uninstall_leaves_lingering_it_did_not_turn_on`, `uc_022.py::uninstall_removes_its_crontab_line_and_keeps_the_users`, `uc_022.py::uninstall_removes_the_crontab_it_made`, `uc_022.py::uninstall_leaves_what_it_did_not_write`).
@@ -430,7 +401,6 @@ On macOS, `tilr service install` SHALL write `~/Library/LaunchAgents/sh.tilr.til
 - **THEN** after uninstall the same tilrd and its panes are alive, and it says the tilrd goes on until `tilr kill-server`; with nothing of its own found it says `no service was installed: nothing to remove`
 
 ### Requirement: Nothing starts tilrd at boot unless asked
-**ID**: tilr-cli-nothing-starts-tilrd-at-boot-unless-asked
 No `tilr` command other than `tilr service install` SHALL write a systemd unit, crontab line, launchd agent, autostart entry, shell profile change or anything under `/etc`.
 
 **Verified by**: itests `UC-023` (`uc_023.py::nothing_starts_tilrd_at_boot_unless_asked`).
@@ -440,7 +410,6 @@ No `tilr` command other than `tilr service install` SHALL write a systemd unit, 
 - **THEN** no unit, crontab or autostart entry exists afterwards and the profiles are unchanged
 
 ### Requirement: tilr checks who serves the socket
-**ID**: tilr-cli-tilr-checks-who-serves-the-socket
 Before it connects to the default socket or starts a server for it, `tilr` SHALL refuse a runtime directory that is a symbolic link, is not a directory, is not owned by its effective uid or has permission bits for group or others, and connect to and start nothing. For any socket, before sending a byte, `tilr` MUST compare the peer's uid with its effective uid and, on a mismatch, close and fail with `socket <path> is served by another user (uid <N>)`.
 
 **Verified by**: unit test `local::tests::a_runtime_directory_of_this_user_alone_is_trusted` (crates/tilr-proto/src/local.rs), `client::a_runtime_directory_open_to_others_or_a_link_is_refused_and_nothing_started`, itests `UC-03A` (`uc_03a.py::a_runtime_directory_another_user_made_in_tmp_is_not_entered`, `uc_03a.py::a_socket_another_user_serves_at_a_named_path_is_refused_before_a_byte`), `UC-034` (`uc_034.py::another_user_cannot_use_the_socket`).
@@ -458,7 +427,6 @@ Before it connects to the default socket or starts a server for it, `tilr` SHALL
 - **THEN** `tilr` prints `socket <path> is served by another user (uid <N>)` and exits non-zero without sending a byte (no WebSocket handshake, no `Hello`)
 
 ### Requirement: Service install leaves a unit or plist it did not write
-**ID**: tilr-cli-service-install-leaves-a-unit-or-plist-it-did-not-write
 `tilr service install` MUST NOT replace a `tilr.service` (Linux, systemd) or `sh.tilr.tilrd.plist` (macOS) without the marker `tilr service`: it SHALL exit non-zero with `<path> was not written by `tilr service install`: move it away to install`, leave the file as it is and tell the service manager nothing (only `systemctl --user show-environment` runs, to find the manager).
 
 **Verified by**: unit test `service::tests::a_file_without_the_mark_is_not_replaced` (crates/tilr/src/service.rs), itests `UC-020` (`uc_020.py::install_leaves_a_unit_it_did_not_write`).
@@ -472,7 +440,6 @@ Before it connects to the default socket or starts a server for it, `tilr` SHALL
 - **THEN** install exits non-zero naming it and the file is unchanged
 
 ### Requirement: A missing crontab is recognized whatever the cron
-**ID**: tilr-cli-a-missing-crontab-is-recognized-whatever-the-cron
 `tilr service install` and `uninstall` SHALL run `crontab` with `LC_ALL=C` and take a `crontab -l` that fails saying `no crontab for` (cronie, Vixie cron) or `No such file or directory` (busybox) as an empty crontab; any other failure SHALL still stop install.
 
 **Verified by**: unit test `service::tests::a_missing_crontab_is_recognized_from_cron_and_busybox` (crates/tilr/src/service.rs).
@@ -482,7 +449,6 @@ Before it connects to the default socket or starts a server for it, `tilr` SHALL
 - **THEN** install takes the crontab as empty and writes its line
 
 ### Requirement: A superseded attach ends
-**ID**: tilr-cli-a-superseded-attach-ends
 When the server closes an attached `tilr`'s connection with close code 4000 (`superseded`), `tilr` SHALL NOT reconnect: it SHALL restore the terminal, print `[superseded by another connection of this client]` on stdout and exit with status 0.
 
 **Verified by**: `client::an_attach_superseded_by_its_own_client_id_ends`.
@@ -493,7 +459,6 @@ When the server closes an attached `tilr`'s connection with close code 4000 (`su
 - **AND** the pane goes on
 
 ### Requirement: tilr deploy installs and starts tilrd over SSH
-**ID**: tilr-cli-tilr-deploy-installs-and-starts-tilrd-over-ssh
 `tilr deploy [--service] [--archive FILE] [--cdn URL] <dest>` SHALL use SSH to install a locally checked platform release in remote `~/.local/bin`, optionally install its service, start tilrd, and print attach/forward commands and token. Failures SHALL exit non-zero and restore remote files, except reload request failure after installation: retain both new programs, report installation succeeded but reload could not be requested, and omit success output.
 
 **Verified by**: `client::deploy_requests_reload_without_a_default_server_and_keeps_a_refused_installation`, itests `UC-07C` (`uc_07c.py::deploy_installs_and_starts_tilrd_on_a_host_reached_over_ssh`, `uc_07c.py::a_failed_deploy_leaves_the_remote_as_it_was`) and `client::deploy_names_a_platform_without_a_release`, `client::deploy_through_a_stub_ssh_installs_both_and_prints_how_to_connect`, `client::deploy_rolls_back_both_programs_when_remote_start_or_service_fails`, `client::deploy_gets_the_token_before_replacing_an_old_protocol_client`, `client::deploy_restores_service_configuration_when_the_manager_refuses_it`, `client::deploy_restores_the_crontab_after_a_service_failure`, `client::deploy_does_not_start_a_daemon_before_a_failing_service_install` (crates/tilr/tests/client.rs).
@@ -551,7 +516,6 @@ When the server closes an attached `tilr`'s connection with close code 4000 (`su
 - **THEN** deploy exits non-zero with an installed-but-reload-failed error, keeps both new programs and prints no success instructions or token
 
 ### Requirement: Internal release fetching for deploy
-**ID**: tilr-cli-internal-release-fetching-for-deploy
 `tilrd fetch-release --platform P --out DIR [--cdn URL] [--archive FILE]` SHALL validate a release's checksum and both regular program members using the updater's checks, write its archive into DIR, and exit non-zero on failure. It SHALL remain hidden from help and SHALL NOT execute the programs. With `--archive`, it SHALL validate the local archive and adjacent `.sha256` without HTTP.
 
 **Verified by**: `update::fetch_release_writes_a_checked_archive`, `update::fetch_release_refuses_a_bad_checksum` and `client::deploy_refuses_a_damaged_archive_before_sending_it`.

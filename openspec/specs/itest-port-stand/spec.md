@@ -9,7 +9,6 @@ UC-033 entry point, and paired dt runs with and without the stand.
 ## Requirements
 
 ### Requirement: Explicit case-local occupied port
-**ID**: itest-port-stand-explicit-case-local-occupied-port
 The integration runner SHALL accept `dt --occupy-port-for MODULE:FUNCTION` for one exact
 selected scenario id. Before invoking that case it SHALL bind and listen on
 127.0.0.1:7890 in the case process, keep the socket open throughout the case and close
@@ -36,7 +35,6 @@ or increased timeouts to establish readiness, or change the case's result.
 - **THEN** setup fails visibly rather than treating an unrelated listener as its holder
 
 ### Requirement: Shared Cargo target source freshness
-**ID**: itest-port-stand-shared-cargo-target-source-freshness
 The stand SHALL serialize access to each shared Cargo target directory and make
 content-changed source files, including protocol generator inputs, newer than the
 cached build outputs before invoking the wrapped command. Source digest records
@@ -61,7 +59,6 @@ command's exit status.
 - **THEN** all current source files are refreshed before the command runs
 
 ### Requirement: Repository fixtures for Rust tests
-**ID**: itest-port-stand-repository-fixtures-for-rust-tests
 The dt stand SHALL include the repository fixtures needed by its enabled release
 and Linux script Rust tests in both build and runtime source snapshots at the
 compiled workspace path. The runtime SHALL provide Python, Git and `shasum` so
@@ -82,7 +79,6 @@ these tests run without Docker or release credentials.
 - **AND** its controlled Docker substitute verifies isolated worktree build outputs
 
 ### Requirement: Build-script output for Rust tests
-**ID**: itest-port-stand-build-script-output-for-rust-tests
 The dt stand SHALL export the Rust test build's Cargo build-script stdout and
 restore it at compile-time paths in each Rust runtime, independently of the
 shared Cargo target cache, at the stdout path of the Cargo version that built it.
@@ -102,7 +98,6 @@ and `itests/tests/test_build.py` via `./itests/dt --only rust --filter build_scr
 - **AND** the Rust runtime reads it without mounting the build cache
 
 ### Requirement: Complete release regression runtime dependencies
-**ID**: itest-port-stand-complete-release-regression-runtime-dependencies
 The dt stand SHALL include `.github/workflows/release-upstream.yml`,
 `.github/workflows/spec-change.yml` and `.config/nextest.toml` in its filtered
 source snapshot. Rust test runtimes SHALL provide the compiler from the pinned
@@ -123,7 +118,6 @@ Rust build image and a native linker so release-key validation runs in dt.
 `tilrd/build_script::release_builds_cannot_trust_the_debug_fixture_key` via dt.
 
 ### Requirement: Complete integration report export
-**ID**: itest-port-stand-complete-integration-report-export
 The integration stand SHALL export the report after all selected cases finish,
 including complete captured logs, report JSON, JUnit XML, a text summary and the
 aggregate status, when the combined case logs are large. Report construction SHALL
@@ -139,7 +133,6 @@ source files are removed.
 - **AND** the summary counts and aggregate status match the case results
 
 ### Requirement: Visible report export failures
-**ID**: itest-port-stand-visible-report-export-failures
 The dt test wrapper SHALL preserve Dagger's diagnostic output and return a nonzero
 exit status when Dagger fails to export a report.
 
@@ -149,7 +142,6 @@ exit status when Dagger fails to export a report.
 - **AND** dt exits nonzero without claiming a completed report
 
 ### Requirement: Vendored crates in the source snapshot
-**ID**: itest-port-stand-vendored-crates-in-the-source-snapshot
 The dt stand SHALL include `vendor/` in its filtered source snapshot at the
 compiled workspace path. That directory holds the patched crates that
 `[patch.crates-io]` in `Cargo.toml` builds from, so the dt build compiles the same

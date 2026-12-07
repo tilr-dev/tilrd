@@ -10,7 +10,6 @@ events, drives panes, and carries the bus schemas as code generated from
 ## Requirements
 
 ### Requirement: The libraries connect on every transport
-**ID**: bus-sdks-the-libraries-connect-on-every-transport
 `Bus.connect()` in the Deno library (`sdk/deno`, also used in browser pages) and the Python library (`sdk/python`) SHALL connect over an inherited descriptor, an instance socket with its token, or a WebSocket URL with a credential or the access token, as the next requirement picks one. It SHALL send `Hello` with every method provided before it and expose `HelloAck.identity` as `identity`; with no transport named it SHALL fail with `unavailable` naming the variables.
 
 **Verified by**: `sdk/deno/test/bus_test.ts::connects_over_fd_socket_and_websocket`, `sdk/python/tests/test_bus.py::test_connects_over_fd_socket_and_websocket` (scenario "Each transport"); `sdk/deno/test/bus_test.ts::instances_and_a_token_participant_connect_over_fd_socket_and_websocket`, `sdk/python/tests/test_bus.py::test_instances_and_a_token_participant_connect_over_fd_socket_and_websocket` (scenario "Three transports").
@@ -24,7 +23,6 @@ events, drives panes, and carries the bus schemas as code generated from
 - **THEN** `tilr bus call test.whoami --target instance:d-fd` prints `instance:d-fd`, and the same for `instance:d-sock` and `token:d-ws`
 
 ### Requirement: The arguments pick the transport before the environment
-**ID**: bus-sdks-the-arguments-pick-the-transport-before-the-environment
 The transport the arguments of `Bus` name SHALL beat the environment; without one, the libraries SHALL take the environment's in this order: `TILR_BUS_FD` when set, else `TILR_BUS_SOCK` with `TILR_BUS_TOKEN`, else `TILR_BUS_URL` with `TILR_BUS_CREDENTIAL`, an empty variable counting as unset. A connect that failed SHALL leave the library ready to connect again.
 
 **Verified by**: `sdk/deno/test/bus_test.ts::connects_over_fd_socket_and_websocket`, `sdk/python/tests/test_bus.py::test_connects_over_fd_socket_and_websocket`.
@@ -38,7 +36,6 @@ The transport the arguments of `Bus` name SHALL beat the environment; without on
 - **THEN** the second connect succeeds
 
 ### Requirement: Calls and replies carry bytes unchanged
-**ID**: bus-sdks-calls-and-replies-carry-bytes-unchanged
 `call` SHALL send its payload and `content_type` as given and return the reply's bytes unchanged; a handler's returned bytes (or `{payload, contentType}`) SHALL be the reply. A 64-bit field of a generated message SHALL keep every bit (Deno: `bigint`; Python: `int`).
 
 **Verified by**: `sdk/deno/test/bus_test.ts::bytes_pass_unchanged`, `sdk/python/tests/test_bus.py::test_bytes_pass_unchanged`.
@@ -52,7 +49,6 @@ The transport the arguments of `Bus` name SHALL beat the environment; without on
 - **THEN** the reply's nonce is 2^64 - 3
 
 ### Requirement: Errors keep their codes
-**ID**: bus-sdks-errors-keep-their-codes
 A handler that throws `BusError(code, message)` SHALL make the reply that error; any other exception SHALL reply `handler_error` with the exception's type and message and no traceback; a broker error SHALL be raised to the caller as `BusError` with the broker's code and message; an incoming call for a method not provided SHALL be answered `not_supported`.
 
 **Verified by**: `sdk/deno/test/bus_test.ts::errors_keep_their_codes`, `sdk/python/tests/test_bus.py::test_errors_keep_their_codes`.
@@ -62,7 +58,6 @@ A handler that throws `BusError(code, message)` SHALL make the reply that error;
 - **THEN** the callers get `bad_request: x`, `handler_error: <type>: <message>`, and `BusError` with `not_found`
 
 ### Requirement: A waiting handler does not stop the others
-**ID**: bus-sdks-a-waiting-handler-does-not-stop-the-others
 Each incoming call SHALL run as its own task, so a handler awaiting a nested call SHALL NOT delay other calls, and a chain back into the same participant SHALL complete.
 
 **Verified by**: `sdk/deno/test/bus_test.ts::nested_and_crossing_calls_complete`, `sdk/python/tests/test_bus.py::test_nested_and_crossing_calls_complete`, `sdk/python/tests/test_bus.py::test_python_calls_deno_and_back`.
@@ -72,7 +67,6 @@ Each incoming call SHALL run as its own task, so a handler awaiting a nested cal
 - **THEN** the outer call is answered and `py-1` served another call meanwhile
 
 ### Requirement: Events can be emitted and received
-**ID**: bus-sdks-events-can-be-emitted-and-received
 `emit(subject, payload)` SHALL send an `Event`; `on(pattern, handler)` SHALL subscribe, call the handler for each event with its subject, payload and `from`, one event at a time and in order, and return a way to unsubscribe; a denied subscription SHALL fail with `BusError` `denied`.
 
 **Verified by**: `sdk/deno/test/bus_test.ts::events_are_emitted_and_received`, `sdk/python/tests/test_bus.py::test_events_are_emitted_and_received`.
@@ -82,7 +76,6 @@ Each incoming call SHALL run as its own task, so a handler awaiting a nested cal
 - **THEN** `py-1`'s handler receives subject `test.ping`, payload `1` and `from` `instance:d-1`
 
 ### Requirement: A subscriber that is behind drops events
-**ID**: bus-sdks-a-subscriber-that-is-behind-drops-events
 While a subscription's handler is busy, the library SHALL hold at most 1024 events for it (`SUBSCRIPTION_QUEUE`); an event that arrives when 1024 wait SHALL be dropped and counted in the subscription's `dropped`, and the connection and the subscription SHALL stay, the events held handed to the handler in order, as the broker drops events for a subscriber that does not read.
 
 **Verified by**: `sdk/deno/test/bus_test.ts::a_subscriber_that_is_behind_drops_events`, `sdk/python/tests/test_bus.py::test_a_subscriber_that_is_behind_drops_events`.
@@ -92,7 +85,6 @@ While a subscription's handler is busy, the library SHALL hold at most 1024 even
 - **THEN** `dropped` is 5, the handler gets the first event and the next 1024 in order, and an event sent after it is delivered too
 
 ### Requirement: Streams can be read and served with credit
-**ID**: bus-sdks-streams-can-be-read-and-served-with-credit
 `stream(method, payload, {window})` SHALL return an async iterator of chunk payloads whose `Call` is sent when the iteration begins (in both libraries), that returns credit as each chunk is consumed, and that cancels the stream when it is left early (next requirement); a `Cancel` of a stream SHALL never be sent before its `Call`. A provided stream handler SHALL get a writer whose `write` waits until credit allows the bytes, and whose return ends the stream with `End`.
 
 **Verified by**: `sdk/deno/test/bus_test.ts::streams_are_read_and_served_with_credit`, `sdk/python/tests/test_bus.py::test_streams_are_read_and_served_with_credit`.
@@ -106,7 +98,6 @@ While a subscription's handler is busy, the library SHALL hold at most 1024 even
 - **THEN** the provider's handler sees the cancellation
 
 ### Requirement: Leaving a stream early cancels it
-**ID**: bus-sdks-leaving-a-stream-early-cancels-it
 In Deno, a `for await` loop over a stream left by `break`, `return` or an exception SHALL cancel the stream. In Python, leaving an `async with` block around the iteration (`async with bus.stream(...) as chunks:`) SHALL cancel it at once; a plain `async for` left early cancels only when the stream object is collected, as best effort.
 
 **Verified by**: `sdk/deno/test/bus_test.ts::streams_are_read_and_served_with_credit`, `sdk/python/tests/test_bus.py::test_streams_are_read_and_served_with_credit`, `sdk/python/tests/test_bus.py::test_leaving_async_with_cancels_the_stream`.
@@ -116,7 +107,6 @@ In Deno, a `for await` loop over a stream left by `break`, `return` or an except
 - **THEN** the broker gets the stream's `Cancel` and then the call, within 2 s
 
 ### Requirement: The core's methods have typed helpers
-**ID**: bus-sdks-the-core-s-methods-have-typed-helpers
 The libraries SHALL include the generated types of `crates/tilr-bus/proto/tilr/` and helpers for the core's methods and events (`pane.create`, `pane.input`, `pane.read`, `pane.output`, `pane.*` events), so a script can create a pane, type into it and read its screen without encoding protobuf by hand.
 
 **Verified by**: `sdk/deno/test/bus_test.ts::pane_helpers_speak_the_pane_schema`, `sdk/python/tests/test_bus.py::test_pane_helpers_speak_the_pane_schema` (the helpers' requests and decoded replies and events against a fake broker); `sdk/deno/test/bus_test.ts::a_script_drives_a_terminal`, `sdk/python/tests/test_bus.py::test_a_script_drives_a_terminal` (scenario "Python drives a terminal").
@@ -130,7 +120,6 @@ The libraries SHALL include the generated types of `crates/tilr-bus/proto/tilr/`
 - **THEN** it finds that line and `pane.exited` arrives after it closes the pane
 
 ### Requirement: Deadlines and cancellation reach the handler
-**ID**: bus-sdks-deadlines-and-cancellation-reach-the-handler
 A handler SHALL see the time its caller has left (`ctx.deadline`), `ctx.call` SHALL pass the trace id and the remaining time on, and a `Cancel` for its call SHALL abort the handler (Deno `ctx.signal`, Python task cancellation) without a reply.
 
 **Verified by**: `sdk/deno/test/bus_test.ts::a_cancel_aborts_the_handler`, `sdk/python/tests/test_bus.py::test_a_cancel_aborts_the_handler`, `sdk/deno/test/bus_test.ts::a_cancelled_call_gets_no_reply`, `sdk/python/tests/test_bus.py::test_a_cancelled_call_gets_no_reply`.
@@ -144,7 +133,6 @@ A handler SHALL see the time its caller has left (`ctx.deadline`), `ctx.call` SH
 - **THEN** the next envelope the library sends is the third call's reply
 
 ### Requirement: The libraries respect the broker's limits
-**ID**: bus-sdks-the-libraries-respect-the-broker-s-limits
 A library SHALL wait for the socket to drain before writing more (in Deno with one wait for all writes that wait, adding no listener per write), keep at most `HelloAck.max_in_flight` own calls pending (later calls wait), and refuse a call larger than `HelloAck.max_frame` with `too_large` without sending it.
 
 **Verified by**: `sdk/deno/test/bus_test.ts::limits_are_respected`, `sdk/python/tests/test_bus.py::test_limits_are_respected` (against a real tilrd, which answers `busy` past 256 pending calls of a connection, and a fake broker with `max_in_flight` 3), `sdk/deno/test/bus_test.ts::backpressured_writes_add_no_listeners`.
@@ -162,7 +150,6 @@ A library SHALL wait for the socket to drain before writing more (in Deno with o
 - **THEN** the call fails with `too_large` and the connection stays up
 
 ### Requirement: A closed connection ends every pending call
-**ID**: bus-sdks-a-closed-connection-ends-every-pending-call
 When the connection to the broker closes, every pending call and stream SHALL fail with `unavailable` and `closed` (Deno) / `wait_closed()` (Python) SHALL complete; a `ConnectionError` followed by the close SHALL end the connection with both, the error's code for the calls and the close's code in the close information. A library SHALL keep the latest `CredentialUpdate` as its credential.
 
 **Verified by**: `sdk/deno/test/bus_test.ts::a_closed_connection_ends_pending_calls`, `sdk/python/tests/test_bus.py::test_a_closed_connection_ends_pending_calls`.
@@ -176,7 +163,6 @@ When the connection to the broker closes, every pending call and stream SHALL fa
 - **THEN** the closed signal has code 4001 and the error `too_slow`, and a later call fails `too_slow`
 
 ### Requirement: The Deno library builds no code at run time
-**ID**: bus-sdks-the-deno-library-builds-no-code-at-run-time
 The Deno library, its generated schema code and every npm package its module graph reaches SHALL contain no `eval(` and no `Function(`, so a page with a Content-Security-Policy without `unsafe-eval` can run it; the generated code SHALL be protobuf-es's static code (`@bufbuild/protobuf`, pinned in `sdk/deno/deno.json` and `deno.lock`).
 
 **Verified by**: CI job `sdk` (`sdk/deno/tools/check_no_eval.ts`, run by `scripts/sdk-check.sh`).
@@ -186,7 +172,6 @@ The Deno library, its generated schema code and every npm package its module gra
 - **THEN** `scripts/sdk-check.sh` prints its file and line and exits 1
 
 ### Requirement: The generated schema matches the protocol
-**ID**: bus-sdks-the-generated-schema-matches-the-protocol
 `scripts/gen-bus-sdk.sh --check` SHALL exit 0 only when the code checked in under `sdk/` is what `crates/tilr-bus/proto/` generates, and CI's `sdk` job SHALL run it.
 
 **Verified by**: CI job `sdk` (`scripts/gen-bus-sdk.sh --check`).

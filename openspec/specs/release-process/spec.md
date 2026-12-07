@@ -7,7 +7,6 @@ Covers how a release is built, checked and published: the version string baked i
 ## Requirements
 
 ### Requirement: Every build names its version
-**ID**: release-process-every-build-names-its-version
 Each executable SHALL carry a version `<package>-<commit>`: `<package>` is `TILR_BUILD_VERSION` or else `[workspace.package] version` (e.g. `0.1.0`); `<commit>` is `TILR_BUILD_COMMIT` if set and non-empty, else `git rev-parse --short HEAD`, else `dev`.
 
 **Verified by**: `update::update_does_nothing_when_the_latest_release_is_the_one_installed` (it reads the version from `--version` and compares it with `latest`).
@@ -21,7 +20,6 @@ Each executable SHALL carry a version `<package>-<commit>`: `<package>` is `TILR
 - **THEN** the version is `0.1.0-dev`
 
 ### Requirement: --version prints the version and the platform
-**ID**: release-process-version-prints-the-version-and-the-platform
 `tilrd --version` SHALL print `tilrd <version> (<platform>)` and `tilr --version` `tilr <version> (<platform>)`, the platform being `<os>-<arch>` of the target as releases name it (`linux-aarch64`, `linux-x86_64`, `macos-aarch64`, `macos-x86_64`). `tilr version` SHALL print the client's line and the running server's version.
 
 **Verified by**: `client::the_first_tilr_starts_a_detached_server_and_the_next_one_uses_it`, `update::update_installs_the_latest_release_and_the_running_server_keeps_its_shells`.
@@ -35,7 +33,6 @@ Each executable SHALL carry a version `<package>-<commit>`: `<package>` is `TILR
 - **THEN** its platform is `macos-x86_64`
 
 ### Requirement: Linux binaries are built in a Debian 12 container
-**ID**: release-process-linux-binaries-are-built-in-a-debian-12-container
 `scripts/linux-build.sh` SHALL run `cargo build --release -p tilrd -p tilr` (no `failpoints`) through `scripts/linux.sh` in the image of `scripts/linux.Dockerfile` (`rust:1.99-bookworm` pinned by digest: glibc 2.36, `protobuf-compiler`, Zig 0.15.2 from `scripts/install-tools.sh`) for the architecture `TILR_LINUX_PLATFORM` names (default the host's), passing `TILR_BUILD_VERSION` and `TILR_BUILD_COMMIT` in, and copy the results to `dist/linux-<arch>/tilrd` and `dist/linux-<arch>/tilr`.
 
 **Verified by**: `release::the_linux_build_runs_in_the_pinned_debian_12_image` (static: `scripts/linux.Dockerfile` and `scripts/linux-build.sh`).
@@ -45,7 +42,6 @@ Each executable SHALL carry a version `<package>-<commit>`: `<package>` is `TILR
 - **THEN** `dist/linux-x86_64/tilrd` and `dist/linux-x86_64/tilr` are written
 
 ### Requirement: A release is built from a clean commit
-**ID**: release-process-a-release-is-built-from-a-clean-commit
 `scripts/release.sh` SHALL refuse to build when `git status --porcelain` is not empty (`uncommitted changes: a release is built from a commit`, exit 1). The version SHALL be the package version, `-`, and the short commit: the package version is `TILR_BUILD_VERSION` if set and non-empty, else the root `Cargo.toml`'s first `version = "..."`. Both SHALL be passed to the build, as `TILR_BUILD_VERSION` and `TILR_BUILD_COMMIT`, so the binaries name the version.
 
 **Verified by**: `release::a_dirty_tree_builds_no_release`, `release::a_release_is_named_after_the_package_version_and_the_commit` and `release::a_release_is_named_after_the_build_version_when_given`.
@@ -59,7 +55,6 @@ Each executable SHALL carry a version `<package>-<commit>`: `<package>` is `TILR
 - **THEN** the binaries say `0.3.0-rc.1-26449dd` and `releases/linux-x86_64/latest` in `dist/cdn` is `0.3.0-rc.1-26449dd`
 
 ### Requirement: Platforms are built per argument
-**ID**: release-process-platforms-are-built-per-argument
 `scripts/release.sh [--publish] [PLATFORM...]` SHALL build each platform given, `linux-aarch64` (Docker `linux/arm64`) `linux-x86_64` (`linux/amd64`), `macos-aarch64` (`aarch64-apple-darwin`) or `macos-x86_64` (`x86_64-apple-darwin`), default `linux-aarch64`; another name SHALL fail with `unknown platform: <name>` and exit 2. Each platform SHALL get its own `latest`, so a release can be out for one platform and not yet another.
 
 **Verified by**: `release::each_platform_given_is_built_with_its_own_latest` and `release::an_unknown_platform_is_refused`.
@@ -73,7 +68,6 @@ Each executable SHALL carry a version `<package>-<commit>`: `<package>` is `TILR
 - **THEN** it builds both Apple targets and produces their separate CDN archives, checksums and latest pointers
 
 ### Requirement: The CDN layout is one archive per platform
-**ID**: release-process-the-cdn-layout-is-one-archive-per-platform
 Per platform, `scripts/release.sh` SHALL stage in `dist/cdn` the versioned `tilr-<version>-<platform>.tar.gz`, its `.sha256`, and `releases/<platform>/latest`. Public stable and beta SHALL use `latest` and `beta` respectively, with adjacent `<latest|beta>.manifest.json` authenticating version, channel (`stable` or `beta`), platform, archive name and SHA-256. Both channels SHALL use the same versioned archives and local staging layout.
 
 **Verified by**: itests `UC-001` (`uc_001.py::the_installer_puts_tilrd_and_tilr_in_local_bin_without_root`), whose CDN publishes this layout (`LocalCdn.publish`).
@@ -84,7 +78,6 @@ Per platform, `scripts/release.sh` SHALL stage in `dist/cdn` the versioned `tilr
 - **AND** `dist/cdn/releases/0.1.0-26449dd/` holds `tilr-0.1.0-26449dd-linux-x86_64.tar.gz` and its `.sha256`, and `releases/linux-x86_64/latest` is `0.1.0-26449dd`
 
 ### Requirement: The CDN layout is a contract with the updater and the installer
-**ID**: release-process-the-cdn-layout-is-a-contract-with-the-updater-and-the-installer
 The layout SHALL NOT change without `tilrd update` (`crates/tilrd/src/update.rs`) and the installer changing with it. Releases SHALL be published as the archive only, not also under the loose names of earlier releases (`tilrd-<platform>`, `tilr-server-<platform>`, `tilr-<platform>`). **BREAKING** (2a8b425): updaters from before the archive find no new release and are reinstalled once.
 
 **Verified by**: `release::the_layout_release_sh_writes_is_what_tilrd_update_reads`.
@@ -94,7 +87,6 @@ The layout SHALL NOT change without `tilrd update` (`crates/tilrd/src/update.rs`
 - **THEN** `releases/<version>/` holds only `tilr-<version>-linux-x86_64.tar.gz` and its `.sha256` for that platform, with signed metadata beside the selected channel pointer
 
 ### Requirement: Publishing uploads the archive before latest
-**ID**: release-process-publishing-uploads-the-archive-before-latest
 With `--publish` and optional `--channel stable|beta` (default `stable`), `scripts/release.sh` SHALL upload each platform's archive and checksum before its signed manifest and selected pointer: `releases/<platform>/latest` for stable or `releases/<platform>/beta` for beta. Uploads SHALL use AWS CLI `aws s3 cp` to bucket `tilr-cdn` (`https://cdn.tilr.dev`) with the endpoint, metadata and success output specified below.
 
 **Verified by**: `release::publishing_uploads_the_archive_and_its_checksum_before_latest`, `release::beta_publication_uploads_only_archives_checksums_and_selected_beta_pointers`, `release::beta_publication_failure_does_not_advance_the_pointer_or_publish_the_installer`.
@@ -111,7 +103,6 @@ With `--publish` and optional `--channel stable|beta` (default `stable`), `scrip
 - **THEN** the archive and checksum are uploaded before the signed beta manifest and beta; latest and install.sh are untouched
 
 ### Requirement: Uploading needs the bucket's account id
-**ID**: release-process-uploading-needs-the-bucket-s-account-id
 `scripts/release.sh --publish` and `--upload-only` SHALL fail with `CLOUDFLARE_ACCOUNT_ID is not set: export the account id of the tilr-cdn bucket ...` and exit 2 when `CLOUDFLARE_ACCOUNT_ID` is not exported, before building or uploading anything.
 
 **Verified by**: `release::publishing_without_the_account_id_does_nothing`.
@@ -121,7 +112,6 @@ With `--publish` and optional `--channel stable|beta` (default `stable`), `scrip
 - **THEN** it says `CLOUDFLARE_ACCOUNT_ID is not set` and exits 2 before building or uploading
 
 ### Requirement: --upload-only uploads what earlier builds laid out
-**ID**: release-process-upload-only-uploads-what-earlier-builds-laid-out
 `scripts/release.sh --upload-only <platforms>` SHALL build nothing; it SHALL check that every platform given has a `dist/cdn/releases/<platform>/latest`, that all name the same version and that each archive matches its `.sha256`, then sign all selected manifests before any upload and upload them as `--publish` does, with the same optional `--channel stable|beta`. Unselected platforms and channels SHALL remain unchanged.
 
 **Verified by**: `release::upload_only_checks_what_was_built_and_leaves_other_platforms_alone`, `release::beta_publication_uploads_only_archives_checksums_and_selected_beta_pointers`.
@@ -139,7 +129,6 @@ With `--publish` and optional `--channel stable|beta` (default `stable`), `scrip
 - **THEN** no build runs and only their archives, checksums, signed beta manifests and beta pointers are uploaded
 
 ### Requirement: CI gates every change
-**ID**: release-process-ci-gates-every-change
 Pull requests into `main` or `release/**`, merge queue groups, pushes to `release/**`, the nightly and manual runs SHALL run `.github/workflows/ci.yml`: `cargo fmt --all --check`; clippy `--workspace --all-targets --locked -- -D warnings`, with and without `--features tilrd/failpoints`; `cargo nextest run --workspace --features tilrd/failpoints --locked` on Linux and macOS 15; `cargo check` with failpoints at the MSRV 1.99; `cargo deny check`; `gitleaks git`. A push to `main` SHALL NOT run it.
 
 **Verified by**: `release::ci_runs_every_gate_of_agents_md` (static: `.github/workflows/ci.yml`).
@@ -161,7 +150,6 @@ Pull requests into `main` or `release/**`, merge queue groups, pushes to `releas
 - **THEN** no CI run starts for that push
 
 ### Requirement: CI smoke-tests the built executables
-**ID**: release-process-ci-smoke-tests-the-built-executables
 CI SHALL build `tilrd` and `tilr` in debug and check, for each, that `--version` is `<name> <package version>-<short commit> (<platform>)` and that `--help` runs.
 
 **Verified by**: `release::ci_smoke_tests_both_executables` (static: `.github/workflows/ci.yml`).
@@ -171,7 +159,6 @@ CI SHALL build `tilrd` and `tilr` in debug and check, for each, that `--version`
 - **THEN** the `test` job fails
 
 ### Requirement: Build tools are pinned and checked
-**ID**: release-process-build-tools-are-pinned-and-checked
 `scripts/install-tools.sh DIR [zig|protoc|nextest]` SHALL install Zig 0.15.2, protoc 36.2 and cargo-nextest 0.9.149 into `DIR` for Linux or macOS on x86_64 or aarch64, each checked against a pinned SHA-256; CI, release jobs and the Linux build image SHALL use it.
 
 **Verified by**: `release::build_tools_are_pinned_by_checksum_and_used_everywhere` (static: `scripts/install-tools.sh`, the workflows and `scripts/linux.Dockerfile`).
@@ -181,7 +168,6 @@ CI SHALL build `tilrd` and `tilr` in debug and check, for each, that `--version`
 - **THEN** `DIR/zig`, `DIR/protoc` and `DIR/cargo-nextest` are in place after their checksums matched
 
 ### Requirement: The CDN gets the release last
-**ID**: release-process-the-cdn-gets-the-release-last
 After GitHub assets are attached, the `cdn` job SHALL verify each built platform carries `<tag version>-<commit>` and sign manifests and upload its completed `dist/cdn` layout with `scripts/release.sh --upload-only --channel <channel> <platforms>`, for both stable tag releases and candidates. The channel SHALL be stable for a release and beta for a candidate. Both macOS platforms SHALL always be included; Linux arm64 SHALL remain optional.
 
 **Verified by**: `release::the_cdn_job_runs_after_the_assets_and_uploads_only_what_was_built` (static: `.github/workflows/release.yml`).
@@ -203,7 +189,6 @@ After GitHub assets are attached, the `cdn` job SHALL verify each built platform
 - **THEN** the CDN job uploads completed archives and checksums before signed beta manifests and beta for enabled platforms, without rebuilding or modifying latest or install.sh
 
 ### Requirement: Releases are cut from release branches
-**ID**: release-process-releases-are-cut-from-release-branches
 Nothing SHALL be released from `main`. Branch pushes to `release/X.Y` SHALL create candidates; owner-created stable `vX.Y.Z` tag pushes SHALL release only commits in the matching branch history. Fixes SHALL land in main first and then be cherry-picked; release branches SHALL NOT be merged back into main.
 
 **Verified by**: `release::releases_run_only_on_release_branches` (static: `.github/workflows/release.yml` and the pinned shared workflow).
@@ -223,7 +208,6 @@ Nothing SHALL be released from `main`. Branch pushes to `release/X.Y` SHALL crea
 - **AND** no workflow merges `release/0.3` or a release back into `main`
 
 ### Requirement: A push to a release branch builds a release candidate
-**ID**: release-process-a-push-to-a-release-branch-builds-a-release-candidate
 A push to `release/X.Y` whose commit does not already carry a stable tag on that line SHALL tag the pushed commit `vX.Y.Z-rc.N` and create a GitHub prerelease with the same archives and `.sha256` per target as a release, built and checked as a release is, the binaries naming `X.Y.Z-rc.N-<commit>`. The CDN SHALL receive the candidate archives and checksums and update only the beta pointers; latest and install.sh SHALL NOT be touched.
 
 **Verified by**: `candidate.test.cjs` in the pinned shared workflow (the candidate script with a stub GitHub CLI), `release::a_release_candidate_is_built_like_a_release_and_publishes_to_beta` (static: `.github/workflows/release.yml` and the pinned shared workflow).
@@ -267,7 +251,6 @@ A push to `release/X.Y` whose commit does not already carry a stable tag on that
 - **AND** artifact builds and publication remain in this repository
 
 ### Requirement: Specification merge readiness diagnostics
-**ID**: release-process-specification-merge-readiness-diagnostics
 Before fetching a pull request's test merge for specification authorization, the trusted check SHALL read the pull request through the GitHub API with pull-requests read permission, with the shared helper `spec_merge.py` downloaded from a fixed gitpm commit and checked against its pinned digest. It SHALL tell a conflict with `main` from a pending or stale merge result, and SHALL inspect candidate Git objects without executing candidate code.
 
 **Verified by**: `release::the_spec_change_check_compares_main_with_the_test_merge` (static: `.github/workflows/spec-change.yml`).
@@ -296,7 +279,6 @@ Before fetching a pull request's test merge for specification authorization, the
 - **THEN** the check fails with the diagnostic that GitHub has not updated the merge result and advises re-running the job
 
 ### Requirement: Pinned Zig uses a compatible macOS SDK in clean worktrees
-**ID**: release-process-pinned-zig-uses-a-compatible-macos-sdk-in-clean-worktrees
 While the build tools use Zig 0.15.2, the repository SHALL select the Command Line Tools macOS 15.4 SDK by default for Cargo builds on macOS, including clean worktrees without local Cargo configuration. A caller MAY select another installed macOS 15.4 SDK with `DEVELOPER_DIR` and `SDKROOT`. The Linux build image SHALL continue to build without a macOS SDK.
 
 #### Scenario: Direct clean macOS build
@@ -314,7 +296,6 @@ While the build tools use Zig 0.15.2, the repository SHALL select the Command Li
 **Verified by**: `release::the_pinned_zig_selects_a_compatible_macos_sdk` (static: Cargo defaults and workflows), `scripts/test-macos-sdk.sh`, a fresh macOS workspace build, and a fresh Linux workspace build via `scripts/linux.sh`.
 
 ### Requirement: macOS Zig installer checks its SDK
-**ID**: release-process-macos-zig-installer-checks-its-sdk
 `scripts/install-tools.sh DIR zig` on macOS SHALL verify the selected macOS 15.4 SDK before downloading Zig and SHALL fail with setup guidance when it is absent.
 
 #### Scenario: Missing compatible SDK during tool installation
@@ -324,7 +305,6 @@ While the build tools use Zig 0.15.2, the repository SHALL select the Command Li
 **Verified by**: `release::the_macos_zig_installer_checks_its_sdk_before_download` (runs the mocked installer preflight in `scripts/test-macos-sdk.sh`).
 
 ### Requirement: Linux worktrees isolate build outputs
-**ID**: release-process-linux-worktrees-isolate-build-outputs
 `scripts/linux.sh` SHALL mount a persistent cargo target volume specific to the physical worktree path and platform, named `tilr-linux-target-<path hash><platform suffix>`. The cargo registry SHALL remain shared per platform. `scripts/linux-build.sh` SHALL build and copy binaries from the same selected target.
 
 **Verified by:** `linux_script::parallel_worktrees_keep_their_linux_build_outputs` and `scripts/test-linux.py --docker`.
@@ -348,7 +328,6 @@ While the build tools use Zig 0.15.2, the repository SHALL select the Command Li
 - **THEN** the copied `dist/linux-<arch>/tilrd` and `tilr` come from that worktree's target
 
 ### Requirement: Linux commands run their built image
-**ID**: release-process-linux-commands-run-their-built-image
 `scripts/linux.sh` SHALL run the immutable image ID returned by its own successful build, even when another invocation rebuilds the shared image tag. A failed image build SHALL fail the invocation before running a container.
 
 **Verified by:** `linux_script::parallel_worktrees_keep_their_linux_build_outputs`.
@@ -362,7 +341,6 @@ While the build tools use Zig 0.15.2, the repository SHALL select the Command Li
 - **THEN** the script exits unsuccessfully without starting its command
 
 ### Requirement: Outgoing WebSockets use patched bundled roots
-**ID**: release-process-outgoing-websockets-use-patched-bundled-roots
 tilrd, tilr and tilr-driver SHALL verify outgoing secure WebSocket certificates and hostnames with the bundled Mozilla roots from webpki-roots >=1.0.10 and rustls-webpki >=0.103.16, without webpki-roots 0.26, native trust-store substitution or advisory ignores. Cloud control, `tilrd ps`, `tilr --connect` and tilr-driver SHALL use the same explicit rustls connector; plain WebSockets SHALL remain supported.
 
 **Verified by**: unit tests in `crates/tilr-websocket/src/lib.rs`, `crates/tilr/src/conn.rs` and `crates/tilr-driver/src/session.rs`, and `cargo deny check`.
@@ -380,7 +358,6 @@ tilrd, tilr and tilr-driver SHALL verify outgoing secure WebSocket certificates 
 - **THEN** the regression check or cargo deny fails instead of ignoring the advisory
 
 ### Requirement: The installer is published after the release it installs
-**ID**: release-process-the-installer-is-published-after-the-release-it-installs
 `scripts/release.sh --publish` and `--upload-only` SHALL, for the stable channel only, upload `scripts/install.sh` to `install.sh` in bucket `tilr-cdn` (`text/x-shellscript; charset=utf-8`, `public, max-age=300`) after the `latest` of every platform given, and SHALL NOT upload it when any of those uploads failed. Beta publication SHALL NOT upload install.sh, even after successful uploads. The served installer SHALL be the one the itests run (`scripts/install.sh`).
 
 **Verified by**: `release::the_installer_is_uploaded_after_latest` (a test of `scripts/release.sh --upload-only` with a stub `aws` on `PATH` that logs its calls).
@@ -398,7 +375,6 @@ tilrd, tilr and tilr-driver SHALL verify outgoing secure WebSocket certificates 
 - **THEN** install.sh is not uploaded
 
 ### Requirement: Shared Ghostty VT development build
-**ID**: release-process-shared-ghostty-vt-development-build
 
 The shared build script and Cargo fallback SHALL apply the checked-in patch to pinned Ghostty source. The script SHALL use ReleaseFast, baseline CPU, no application runtime and Cargo's default macOS SDK. It SHALL key prefixes by revision, patch content, Zig version, platform and SDK; publish libghostty-vt-static-tilr-erase-v1.pc only after completion; and reuse completed prefixes without cloning or rebuilding.
 
@@ -416,7 +392,6 @@ The shared build script and Cargo fallback SHALL apply the checked-in patch to p
 - **THEN** no completed prefix is published and a later invocation can build it again
 
 ### Requirement: Cargo discovers the shared Ghostty VT library
-**ID**: release-process-cargo-discovers-the-shared-ghostty-vt-library
 
 The tilr-screen graph SHALL enable patched libghostty-vt-sys pkg-config discovery. A matching patched library in PKG_CONFIG_PATH SHALL replace the source build; without it, the patched source fallback SHALL remain available. Discovery SHALL reject packages without the required patch identity. Developer documentation SHALL explain PKG_CONFIG_PATH and rebuilding after dependency or toolchain upgrades.
 
@@ -429,7 +404,6 @@ The tilr-screen graph SHALL enable patched libghostty-vt-sys pkg-config discover
 - **THEN** libghostty-vt-sys builds the pinned Ghostty source with the checked-in patch
 
 ### Requirement: Interrupted shared Ghostty build recovery
-**ID**: release-process-interrupted-shared-ghostty-build-recovery
 
 The shared build script SHALL record its owner PID and serialize recovery with an advisory lock released on process exit. It SHALL preserve live owners, recover abandoned locks (including missing PIDs), remove abandoned temporary directories, replace incomplete prefixes before publication, and clean leftovers beside completed prefixes without rebuilding.
 
@@ -459,7 +433,6 @@ The shared build script SHALL record its owner PID and serialize recovery with a
 - **THEN** the next invocation removes the abandoned state under the advisory lock and reuses the prefix without fetching or building again
 
 ### Requirement: Builds are rebuilt only when the commit changes
-**ID**: release-process-builds-are-rebuilt-only-when-the-commit-changes
 The build scripts of `tilr` and `tilrd` SHALL watch the real git directory's `HEAD`
 and `logs/HEAD`, resolved with `git rev-parse --git-path` so that clones and git
 worktrees alike name files that exist, and SHALL watch no file when git cannot name
@@ -480,7 +453,6 @@ them or they do not exist.
 - **THEN** no file is watched and the version is `<package>-dev`
 
 ### Requirement: The Linux dev container builds with line-tables-only debuginfo
-**ID**: release-process-the-linux-dev-container-builds-with-line-tables-only-debuginfo
 `scripts/linux.sh` SHALL pass `CARGO_PROFILE_DEV_DEBUG` into its container, `line-tables-only` unless the host's environment sets `CARGO_PROFILE_DEV_DEBUG`, in which case that value SHALL be passed instead, so by default the dev and test profile built there carries the same debuginfo as on a host whose cargo configuration sets `[profile.dev] debug = "line-tables-only"`, which the container does not see. Release builds SHALL be unaffected.
 
 **Verified by**: `release::the_linux_dev_container_builds_with_line_tables_only_debuginfo` (static: `scripts/linux.sh`).
@@ -494,7 +466,6 @@ them or they do not exist.
 - **THEN** cargo in the container sees `CARGO_PROFILE_DEV_DEBUG=full` and builds `target/debug/tilrd` with full debuginfo
 
 ### Requirement: Specification change authorization on main
-**ID**: release-process-specification-change-authorization-on-main
 Pull requests into main SHALL pass spec-change using the shared checker and read-only task credential to enforce intake Spec scope and Dan's authorization. PR authorization SHALL run only from the trusted pull_request_target workflow in main, never from candidate code. On merge_group checks_requested, the workflow SHALL report success as spec-change without repeating PR authorization; queue admission requires green PR checks.
 
 #### Scenario: Existing specification is changed without authorization
@@ -629,7 +600,6 @@ Pull requests into main SHALL pass spec-change using the shared checker and read
 - **AND** PR authorization still runs on pull_request_target and fails for unauthorized specification changes
 
 ### Requirement: macOS releases require Developer ID and accepted notarization
-**ID**: release-process-macos-releases-require-developer-id-and-accepted-notarization
 The macOS release helper SHALL require macOS and Apple signing credentials, sign and verify both executables with Developer ID, hardened runtime and a secure timestamp, and require Accepted notarization before producing distributable artifacts. CI SHALL use a temporary keychain and remove it even on failure.
 
 #### Scenario: Signed bytes are published
@@ -663,7 +633,6 @@ The macOS release helper SHALL require macOS and Apple signing credentials, sign
 - **AND** a separate packaging job consumes only signed macOS artifacts for GitHub and CDN publication
 
 ### Requirement: Release pull requests enforce upstream first
-**ID**: release-process-release-pull-requests-enforce-upstream-first
 Pull requests into `release/**` SHALL report a `release-upstream` check. Each
 commit introduced relative to the target branch SHALL be reachable from main or
 match a non-merge commit in main by stable Git patch identity. No author or source branch SHALL be exempt. The check SHALL execute main's trusted code, treat candidate
@@ -697,7 +666,6 @@ objects only as data and fail closed on missing history.
 - **THEN** the check fails rather than authorizing the PR
 
 ### Requirement: CI scans secrets in the checked commit's history only
-**ID**: release-process-ci-scans-secrets-in-the-checked-commit-s-history-only
 The CI gitleaks gate SHALL scan `pull_request.base.sha..HEAD` for pull requests into `main` or `release/**` (the test merge), and `merge_group.base_sha..HEAD` for merge queue groups: only commits reachable from HEAD but not the event's base. For pushes to `release/**`, nightly runs on `main` and manual runs, it SHALL scan the whole history of `HEAD`. No scan SHALL include another branch merely because checkout fetched it.
 
 **Verified by**: `release::ci_runs_every_gate_of_agents_md` (static: `.github/workflows/ci.yml`).
@@ -729,7 +697,6 @@ The CI gitleaks gate SHALL scan `pull_request.base.sha..HEAD` for pull requests 
 - **THEN** gitleaks scans the whole history reachable from that commit and fails on a finding anywhere in that history
 
 ### Requirement: A release tag builds and attaches the binaries
-**ID**: release-process-a-release-tag-builds-and-attaches-the-binaries
 A push of the owner-created stable tag `vX.Y.Z` SHALL create a GitHub release with `tilrd` and `tilr` archives and checksums for every enabled target. Native builds SHALL have their version checked against the tag and commit. macOS builds SHALL be Developer ID signed and accepted by Apple notarization before packaging.
 
 **Verified by**: `release::a_release_builds_and_packages_every_target` (static: `.github/workflows/release.yml`, `scripts/package.sh`).
@@ -763,7 +730,6 @@ A push of the owner-created stable tag `vX.Y.Z` SHALL create a GitHub release wi
 - **AND** the first release omits the baseline; no tracked changelog is generated
 
 ### Requirement: Pull requests run the quick test tier
-**ID**: release-process-pull-requests-run-the-quick-test-tier
 On a pull request CI SHALL keep its job names, so the required checks of `main` report: `test (ubuntu-latest)` SHALL run the nextest profile `quick` of `.config/nextest.toml` (every test but the listed slow ones) and `test (macos-15)` SHALL skip its steps and succeed. Every other event SHALL run every test on Linux and macOS 15. Each test the `quick` profile leaves out SHALL exist.
 
 **Verified by**: `release::ci_runs_every_gate_of_agents_md`, `release::the_quick_profile_skips_only_existing_tests` (static: `.github/workflows/ci.yml`, `.config/nextest.toml`).
@@ -781,7 +747,6 @@ On a pull request CI SHALL keep its job names, so the required checks of `main` 
 - **THEN** `release::the_quick_profile_skips_only_existing_tests` fails
 
 ### Requirement: CI restores build tools from a cache
-**ID**: release-process-ci-restores-build-tools-from-a-cache
 CI jobs that need Zig, protoc or cargo-nextest SHALL cache the directory `scripts/install-tools.sh` installs into, keyed by the runner's OS and architecture and the script's hash, and SHALL run the script only when the cache misses; a change of a pinned version or checksum SHALL change the key.
 
 **Verified by**: `release::build_tools_are_pinned_by_checksum_and_used_everywhere` (static: `.github/workflows/ci.yml`).
@@ -795,7 +760,6 @@ CI jobs that need Zig, protoc or cargo-nextest SHALL cache the directory `script
 - **THEN** the cache misses and the script downloads and checks the tools again
 
 ### Requirement: A nightly run checks main in full
-**ID**: release-process-a-nightly-run-checks-main-in-full
 CI SHALL run on `main` every night and on a manual run with the full tier and SHALL also run the black-box tests of `itests/` (`itests/dt` on a local Dagger engine, the Dagger CLI downloaded at the module's engine version and checked against a pinned SHA-256); the itests job SHALL NOT run on other events.
 
 **Verified by**: `release::ci_runs_every_gate_of_agents_md` (static: `.github/workflows/ci.yml`).
@@ -805,7 +769,6 @@ CI SHALL run on `main` every night and on a manual run with the full tier and SH
 - **THEN** CI runs on `main` with every test on Linux and macOS 15 and the itests job
 
 ### Requirement: Direct terminal screen erase
-**ID**: release-process-direct-terminal-screen-erase
 
 The screen backend SHALL expose an erase operation that clears the active screen, moves the cursor to absolute cell (0,0), and optionally removes its scrollback. It SHALL call the native terminal API without feeding bytes through the program parser or writing to the PTY. It SHALL preserve terminal modes, scrolling margins, current rendition and incomplete program sequences.
 

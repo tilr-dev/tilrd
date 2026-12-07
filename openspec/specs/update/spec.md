@@ -7,7 +7,6 @@ Covers `tilrd update` and the user's `tilr update`: finding the latest release f
 ## Requirements
 
 ### Requirement: The latest release is read from the CDN
-**ID**: update-the-latest-release-is-read-from-the-cdn
 `tilrd update` SHALL read `<cdn>/releases/<platform>/latest` (stable) or `beta`, using the platform from `--version`. The trimmed version SHALL be nonempty and contain only ASCII letters, digits, `.`, `-`, `+`, `_`. Before accepting even an up-to-date version, it SHALL authenticate the adjacent `<latest|beta>.manifest.json`, require its version to match the pointer, and download only its named archive.
 
 **Verified by**: `update::update_installs_nothing_when_the_cdn_misbehaves`, `update::update_installs_the_latest_release_and_the_running_server_keeps_its_shells`.
@@ -21,7 +20,6 @@ Covers `tilrd update` and the user's `tilr update`: finding the latest release f
 - **THEN** stdout prints `downloading tilr <version> (<platform>)` before fetching the archive
 
 ### Requirement: The CDN is configurable
-**ID**: update-the-cdn-is-configurable
 The CDN SHALL be `https://cdn.tilr.dev` unless `--cdn URL` or the environment variable `TILR_CDN` names another; a trailing `/` SHALL be ignored.
 
 **Verified by**: `update::update_installs_the_latest_release_and_the_running_server_keeps_its_shells`.
@@ -31,7 +29,6 @@ The CDN SHALL be `https://cdn.tilr.dev` unless `--cdn URL` or the environment va
 - **THEN** every request goes to that base URL
 
 ### Requirement: An up-to-date install does nothing
-**ID**: update-an-up-to-date-install-does-nothing
 When `latest` equals the running build's version, `tilrd update` SHALL print `tilrd <version> (<platform>) is the latest release`, download nothing, leave the executable untouched and exit 0. When the installed `tilrd` and the `tilr` next to it are already byte for byte the archive's two programs, it SHALL print `tilr <version> (<platform>) is already installed`, change nothing and exit 0.
 
 **Verified by**: `update::update_does_nothing_when_the_latest_release_is_the_one_installed`, `update::two_updates_at_once_install_the_release_once`.
@@ -41,7 +38,6 @@ When `latest` equals the running build's version, `tilrd update` SHALL print `ti
 - **THEN** stdout says `is the latest release`, the exit status is 0, and the executable's mtime is unchanged
 
 ### Requirement: The download must match its checksum
-**ID**: update-the-download-must-match-its-checksum
 The archive SHALL be at most 256 MiB and SHALL match the SHA-256 authenticated by its signed manifest (64 hexadecimal characters, case-insensitive); otherwise the update SHALL fail with `the download does not match its checksum, nothing was installed`, leaving the executable as it was and nothing next to it.
 
 **Verified by**: `update::update_installs_nothing_that_fails_its_checksum_or_does_not_run`.
@@ -51,7 +47,6 @@ The archive SHALL be at most 256 MiB and SHALL match the SHA-256 authenticated b
 - **THEN** stderr says `does not match its checksum`, the exit status is non-zero, and the directory holds only the old executable
 
 ### Requirement: The archive must hold both programs
-**ID**: update-the-archive-must-hold-both-programs
 The verified archive (gzip tar) SHALL be unpacked into a new directory `.tilr-update.<pid>` (mode 0700) next to the executable, taking only the top-level entries `tilrd` and `tilr`, each a regular file of at most 512 MiB, written 0755. An archive that does not unpack fails with `unpack release <version>, nothing was installed`; one without either program with `the archive has no tilr` / `the archive has no tilrd`. Either way nothing is installed and the directory is removed.
 
 **Verified by**: `update::update_installs_nothing_that_fails_its_checksum_or_does_not_run`.
@@ -61,7 +56,6 @@ The verified archive (gzip tar) SHALL be unpacked into a new directory `.tilr-up
 - **THEN** stderr says `the archive has no tilr`, the exit status is non-zero, and the directory holds only the old executable
 
 ### Requirement: Both programs must run before either is installed
-**ID**: update-both-programs-must-run-before-either-is-installed
 Each unpacked program SHALL be run as `<staged program> --version` and the release installed only if both exit 0; otherwise the update SHALL fail with `<tilr|tilrd> <version> does not run on this system, nothing was installed`. A release missing for the platform SHALL also fail and install nothing.
 
 **Verified by**: `update::update_installs_nothing_that_fails_its_checksum_or_does_not_run`.
@@ -71,7 +65,6 @@ Each unpacked program SHALL be run as `<staged program> --version` and the relea
 - **THEN** stderr says `tilr <version> does not run on this system` and neither program is installed
 
 ### Requirement: The release is put in place by two renames, the server last
-**ID**: update-the-release-is-put-in-place-by-two-renames-the-server-last
 The update SHALL rename the staged client into place first and the server last, preserving the executable's installed name, then explicitly request reload from that installation. It SHALL NOT start a server. On success it SHALL print `updated <old> -> <new>: <directory>` and `a running server reloads itself and keeps its shells`, exit 0 and leave only the installed programs.
 
 **Verified by**: `update::update_installs_the_latest_release_and_the_running_server_keeps_its_shells`.
@@ -85,7 +78,6 @@ The update SHALL rename the staged client into place first and the server last, 
 - **THEN** stdout says `-> 9.9.9-test`, the executable and the `tilr` next to it are the release's, the server logs an explicit reload request, and after reconnecting `test "$KEPT" = yes` exits 0
 
 ### Requirement: The installed release is on disk before success
-**ID**: update-the-installed-release-is-on-disk-before-success
 Both unpacked programs SHALL be synced to disk before the first rename and the executable's directory after the second, before the update prints `updated`.
 
 **Verified by**: itests `UC-060` (`uc_060.py::an_update_is_synced_before_it_reports_success`).
@@ -95,7 +87,6 @@ Both unpacked programs SHALL be synced to disk before the first rename and the e
 - **THEN** each unpacked program is `fsync`ed before the first `rename`, the executable's directory is `fsync`ed after the second, and both before `updated` is printed
 
 ### Requirement: A server that cannot be put in place puts the old client back
-**ID**: update-a-server-that-cannot-be-put-in-place-puts-the-old-client-back
 If the rename of `tilrd` fails after `tilr` was put in place, the update SHALL put the previous `tilr` back (or remove the new one if there was none), leave the executable as it was and fail with `... nothing was installed`.
 
 **Verified by**: `update::a_server_that_cannot_be_put_in_place_puts_the_old_client_back`.
@@ -105,7 +96,6 @@ If the rename of `tilrd` fails after `tilr` was put in place, the update SHALL p
 - **THEN** stderr says `nothing was installed`, the executable and the old `tilr` are as they were, and nothing else is left in the directory
 
 ### Requirement: Live programs survive an update
-**ID**: update-live-programs-survive-an-update
 An update that the running server reloads into SHALL keep the server's pid and every program in its panes alive and answering, with their screens, and leave no orphan or extra descriptor; the `tilr` next to the executable SHALL be the new version too.
 
 **Verified by**: itests `UC-060` (`uc_060.py::update_from_the_cdn_keeps_every_program_in_the_panes_alive`), `UC-063` (`uc_063.py::a_client_typing_through_an_update_reconnects_and_nothing_typed_is_lost_or_doubled`).
@@ -115,7 +105,6 @@ An update that the running server reloads into SHALL keep the server's pid and e
 - **THEN** the server reports the new version with the same pid, `tilr --version` next to it names the new version, and every program answers as before
 
 ### Requirement: A CDN that misbehaves installs nothing
-**ID**: update-a-cdn-that-misbehaves-installs-nothing
 A download cut short, release files missing after `latest` names them (no manifest: `<cdn> has no release <version> for <platform>`), an invalid manifest signature, or a CDN that does not answer SHALL make the update exit non-zero (`download ...` for a cut download) and leave the executable unchanged with nothing next to it.
 
 **Verified by**: `update::update_installs_nothing_when_the_cdn_misbehaves`.
@@ -125,7 +114,6 @@ A download cut short, release files missing after `latest` names them (no manife
 - **THEN** stderr mentions `download`, the exit status is non-zero, and the directory holds only the old executable
 
 ### Requirement: An unwritable directory installs nothing
-**ID**: update-an-unwritable-directory-installs-nothing
 When the update cannot write next to the executable, it SHALL fail (`write ...` on stderr) and leave the executable as it was.
 
 **Verified by**: `update::update_installs_nothing_when_it_cannot_write_next_to_the_executable`.
@@ -135,7 +123,6 @@ When the update cannot write next to the executable, it SHALL fail (`write ...` 
 - **THEN** the update fails with `write` on stderr and the directory holds only the old executable
 
 ### Requirement: A killed update changes nothing and is tidied up
-**ID**: update-a-killed-update-changes-nothing-and-is-tidied-up
 An update killed before its renames SHALL leave the executable (and `tilr`) as they were; the next update SHALL remove any `.tilr-update.*` directory left (with the lock held) and install the release.
 
 **Verified by**: `update::an_update_killed_before_the_swap_changes_nothing_and_the_next_one_tidies_up`.
@@ -145,7 +132,6 @@ An update killed before its renames SHALL leave the executable (and `tilr`) as t
 - **THEN** the executable is unchanged; the next update succeeds and leaves only `tilr` and `tilrd` in the directory
 
 ### Requirement: A disk full during the download installs nothing
-**ID**: update-a-disk-full-during-the-download-installs-nothing
 An update that runs out of space unpacking the release SHALL fail saying so (the error contains `space`), leave the executable as it was with nothing beside it, and the server SHALL not reload; with room again the same update SHALL succeed and install both `tilrd` and `tilr`.
 
 **Verified by**: itests `UC-065` (`uc_065.py::an_update_that_runs_out_of_disk_while_downloading_installs_nothing_and_breaks_nothing`).
@@ -155,7 +141,6 @@ An update that runs out of space unpacking the release SHALL fail saying so (the
 - **THEN** it exits non-zero mentioning space, the directory holds only `tilrd`, and the server logs no `reloading`
 
 ### Requirement: One update at a time
-**ID**: update-one-update-at-a-time
 An update SHALL hold an exclusive `flock` on the executable's directory from after it has read the checksum, before it downloads, until it ends; a second update SHALL wait and then find the release `already installed`, so it is installed once.
 
 **Verified by**: `update::two_updates_at_once_install_the_release_once`.
@@ -165,7 +150,6 @@ An update SHALL hold an exclusive `flock` on the executable's directory from aft
 - **THEN** both exit 0, one prints `-> 9.9.9-test`, the other `is already installed`, and only `tilr` and `tilrd` are left
 
 ### Requirement: Rolling back is an update to an older release
-**ID**: update-rolling-back-is-an-update-to-an-older-release
 `tilrd update` SHALL install whatever version `latest` names, older or newer, by the same archive, checks and renames; a rollback and the update forward again SHALL each be a reload with the server's pid and panes kept.
 
 **Verified by**: itests `UC-066` (`uc_066.py::rolling_back_and_forward_again_keeps_the_panes_and_their_programs`).
@@ -175,7 +159,6 @@ An update SHALL hold an exclusive `flock` on the executable's directory from aft
 - **THEN** after each update the server and the `tilr` next to it report that version, with the same pid and panes
 
 ### Requirement: Only the release archive is looked for
-**ID**: update-only-the-release-archive-is-looked-for
 `tilrd update` SHALL look for a release only as `tilr-<version>-<platform>.tar.gz`; it SHALL NOT fall back to the loose files of releases from before the archive (`tilrd-<platform>`, `tilr-server-<platform>`), and a version without signed metadata SHALL fail with `<cdn> has no release <version> for <platform>`. **BREAKING** (2a8b425): a server installed from before the archive, which asks for the loose files, finds no new release and is reinstalled once with the installer.
 
 **Verified by**: `update::update_installs_nothing_when_the_cdn_misbehaves` (the `has no release 9.9.9-test` step).
@@ -185,7 +168,6 @@ An update SHALL hold an exclusive `flock` on the executable's directory from aft
 - **THEN** the update exits non-zero with `has no release <version>` and the directory holds only the old executable
 
 ### Requirement: tilr update runs the update in the local server
-**ID**: update-tilr-update-runs-the-update-in-the-local-server
 `tilr update [--cdn URL]` (or `TILR_CDN`) SHALL run `tilrd update [--cdn URL]` in the local server as a server command (a child of the server, in its environment; see the `exec` spec) and SHALL refuse a remote target with `server commands run in the local tilrd; on another machine, run tilr there`.
 
 **Verified by**: `client::tilr_update_runs_the_update_in_the_local_server_and_waits_for_the_reload`.
@@ -195,7 +177,6 @@ An update SHALL hold an exclusive `flock` on the executable's directory from aft
 - **THEN** it fails with `server commands run in the local tilrd; on another machine, run tilr there`
 
 ### Requirement: tilr update waits for the reloaded server
-**ID**: update-tilr-update-waits-for-the-reloaded-server
 When the update command exits 0, or ends with reason `reload` because the server reloaded into it, `tilr update` SHALL reconnect for up to 15 s and print `tilrd <version> is running`, else fail with `the server did not come back after the update: ...`. Another exit code SHALL be `tilr`'s exit status.
 
 **Verified by**: `client::tilr_update_runs_the_update_in_the_local_server_and_waits_for_the_reload`.
@@ -205,7 +186,6 @@ When the update command exits 0, or ends with reason `reload` because the server
 - **THEN** the server reloads and `tilr` prints `tilrd <new version> is running` and exits 0
 
 ### Requirement: Update command waiting is independent of launch latency
-**ID**: update-update-command-waiting-is-independent-of-launch-latency
 The client SHALL wait for the local update command to complete even when staged executable startup takes longer than the reload reconnect window. The command SHALL have no execution timeout; reconnect observation begins after command completion or reload.
 
 **Verified by**: `conn::update_wait_tests::update_waits_for_command_exit_after_a_long_launch_delay`, `client::tilr_update_runs_the_update_in_the_local_server_and_waits_for_the_reload`.
@@ -219,7 +199,6 @@ The client SHALL wait for the local update command to complete even when staged 
 - **THEN** it waits for the updater's installation confirmation without a launch deadline before starting the unchanged reload observation window
 
 ### Requirement: A failed reload request keeps the installed release
-**ID**: update-a-failed-reload-request-keeps-the-installed-release
 After both programs are installed, a reload request failure SHALL leave the new programs installed, exit non-zero and report that installation succeeded but reload could not be requested. It SHALL NOT report reload success. Some servers may already have received the request.
 
 **Verified by**: `update::a_failed_reload_request_keeps_the_installed_release`.
@@ -229,7 +208,6 @@ After both programs are installed, a reload request failure SHALL leave the new 
 - **THEN** both new programs remain installed, temporary files are removed, and the command exits non-zero with an explicit reload request error
 
 ### Requirement: Legacy app markers do not affect updates
-**ID**: update-legacy-app-markers-do-not-affect-updates
 `tilrd update` SHALL ignore `app-managed.json` next to the executable and use the ordinary release discovery, verification, installation, and reload path.
 
 **Verified by**: `update::update_installs_the_latest_release_with_a_legacy_app_marker`.
@@ -239,7 +217,6 @@ After both programs are installed, a reload request failure SHALL leave the new 
 - **THEN** the update exits 0, installs both release executables, and leaves the marker unchanged
 
 ### Requirement: The updater selects a release channel
-**ID**: update-the-updater-selects-a-release-channel
 `tilrd update` SHALL read `update_channel = "stable"|"beta"` from server.toml, default to `stable` if the file or key is absent, and reject other values before CDN access or installation changes. `tilr update` SHALL follow the server's update channel. Argument parsing SHALL reject `--channel`. No environment variable SHALL select the channel. Missing beta SHALL fail without stable fallback. The installer and `fetch-release` SHALL remain on stable.
 
 **Verified by**: `update::update_selects_beta_without_changing_the_stable_default`, `update::update_rejects_invalid_channels_and_does_not_fall_back_from_beta`, `update::configured_beta_stays_current_when_stable_is_older`, `update::update_rejects_the_removed_channel_flag_before_contacting_cdn`.
@@ -271,7 +248,6 @@ After both programs are installed, a reload request failure SHALL leave the new 
 - **THEN** argument parsing fails before any CDN request or installation change
 
 ### Requirement: Update metadata must be authenticated
-**ID**: update-update-metadata-must-be-authenticated
 The updater SHALL verify Ed25519 over the envelope's exact UTF-8 `payload` using its embedded key. Metadata SHALL be at most 16 KiB with a hex signature. The payload SHALL bind a valid version, requested channel (`stable` or `beta`) and platform, expected archive basename and 64-character hex SHA-256. Missing, malformed, mismatched or untrusted metadata SHALL fail before any archive request or installation change. Unsigned checksum fallback and runtime trust-key overrides SHALL be rejected.
 
 **Verified by**: `update::update_requires_authentic_metadata_before_downloading`, `update::update_rejects_cross_channel_replay_before_downloading`.
@@ -297,7 +273,6 @@ The updater SHALL verify Ed25519 over the envelope's exact UTF-8 `payload` using
 - **THEN** the updater accepts the metadata and installs the older release; replay within a channel remains possible
 
 ### Requirement: Check the configured release without installing it
-**ID**: update-check-the-configured-release-without-installing-it
 `tilrd update --check` SHALL reuse ordinary update's configured channel and authenticated release discovery, print installed and available versions and the channel, and exit 0 for equal versions, 2 for different versions or 1 on errors. It SHALL fetch only metadata and SHALL NOT change files, lock the installation or request reload. Its help SHALL describe the flag and outcome exit codes.
 
 **Verified by**: `update::check_reports_the_configured_release_without_changes`, `update::check_rejects_invalid_metadata_without_changes`, `update::check_help_describes_exit_codes`.

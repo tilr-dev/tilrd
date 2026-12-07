@@ -7,7 +7,6 @@ Defines the client wire protocol of `tilrd`: how packets travel over the WebSock
 ## Requirements
 
 ### Requirement: One packet per binary WebSocket message
-**ID**: protocol-one-packet-per-binary-websocket-message
 Every client and server message SHALL travel as one binary WebSocket message: a flag byte, then a protobuf `ClientMessage` (client to server) or `ServerMessage` (server to client) from `crates/tilr-proto/proto/tilr.proto` (package `tilr.v1`). Flag `0` MUST mean a plain body and flag `1` a zstd-compressed body. The same protocol MUST be served on the TCP port and on the Unix socket, on every request path except the SOCKS path (see the `socks-proxy` spec).
 
 **Verified by**: unit tests `small_message_stays_plain`, `large_message_is_compressed` and `rejects_garbage` in crates/tilr-proto/src/lib.rs, and by `local::the_socket_is_the_users_alone_and_asks_no_token`.
@@ -21,7 +20,6 @@ Every client and server message SHALL travel as one binary WebSocket message: a 
 - **THEN** it speaks the same `Hello` / `HelloAck` protocol as on the TCP port
 
 ### Requirement: Compression of large bodies
-**ID**: protocol-compression-of-large-bodies
 The sender SHALL compress a body of 256 bytes or more with zstd (level 1) and send it with flag `1`; a body under 256 bytes MUST go plain with flag `0`. The receiver MUST accept either flag on any message and MUST stop decompressing a body at 64 MiB.
 
 **Verified by**: unit tests `small_message_stays_plain` and `large_message_is_compressed` in crates/tilr-proto/src/lib.rs.
@@ -35,7 +33,6 @@ The sender SHALL compress a body of 256 bytes or more with zstd (level 1) and se
 - **THEN** its packet starts with flag `1`, is smaller than the plain body, and decodes back to the same message
 
 ### Requirement: A malformed packet gets an error and the connection stays
-**ID**: protocol-a-malformed-packet-gets-an-error-and-the-connection-stays
 When a packet cannot be decoded (empty, an unknown flag byte, bad zstd, bad protobuf), the server SHALL answer `Error` with a `message` starting `bad packet: ` and MUST keep the connection open.
 
 **Verified by**: `panes::a_malformed_packet_gets_an_error_and_the_connection_stays`.
@@ -46,7 +43,6 @@ When a packet cannot be decoded (empty, an unknown flag byte, bad zstd, bad prot
 - **AND** a following `ListPanes` is answered as usual
 
 ### Requirement: Unknown message types are ignored
-**ID**: protocol-unknown-message-types-are-ignored
 Both sides SHALL ignore a message whose type they do not know (a `ClientMessage` / `ServerMessage` with no `msg` field they recognise) without answering an error, so that new message types can be added without breaking older peers.
 
 **Verified by**: `panes::a_message_type_the_server_does_not_know_is_ignored`.
@@ -56,7 +52,6 @@ Both sides SHALL ignore a message whose type they do not know (a `ClientMessage`
 - **THEN** the very next message it receives is `PaneList` with `request_id` 1, with no `Error` before it
 
 ### Requirement: Hello comes first
-**ID**: protocol-hello-comes-first
 `Hello` MUST be the first message a client sends on a connection. The server SHALL answer any other known message sent before `Hello` with `Error { message: "expected Hello first" }` and close the connection, and MUST NOT act on that message.
 
 **Verified by**: `panes::a_client_that_skips_hello_is_turned_away`.
@@ -67,7 +62,6 @@ Both sides SHALL ignore a message whose type they do not know (a `ClientMessage`
 - **AND** the input never reaches the pane's shell
 
 ### Requirement: Protocol version check
-**ID**: protocol-protocol-version-check
 `Hello.protocol_version` SHALL be the `PROTOCOL_VERSION` the client was built against (currently `1`). A server receiving any other value (older, newer, or 0 for none) MUST answer `Error { message: "unsupported protocol version <N>: this server speaks <PROTOCOL_VERSION>" }` and close the connection, and MUST go on serving clients of its own version.
 
 **Verified by**: `panes::a_client_built_for_another_protocol_version_is_turned_away`.
@@ -83,7 +77,6 @@ Both sides SHALL ignore a message whose type they do not know (a `ClientMessage`
 - **AND** nothing else follows: the connection is closed
 
 ### Requirement: HelloAck is the first thing a client hears
-**ID**: protocol-helloack-is-the-first-thing-a-client-hears
 The server SHALL send nothing to a connection before its `HelloAck`: `PaneList` pushes and other broadcasts MUST skip a connection that has not said `Hello`. After `HelloAck` the connection receives pushes like every other client.
 
 **Verified by**: `panes::the_first_thing_a_client_hears_is_the_answer_to_its_hello`.
@@ -94,7 +87,6 @@ The server SHALL send nothing to a connection before its `HelloAck`: `PaneList` 
 - **AND** later pane changes reach it as pushed `PaneList` messages
 
 ### Requirement: HelloAck describes the server
-**ID**: protocol-helloack-describes-the-server
 `HelloAck` SHALL carry `protocol_version` (server `PROTOCOL_VERSION`), `server_version` (build), `update_channel` (config channel; default `stable`), `features`, `clipboard_max_bytes`, `server_id`, `fs_max_bytes` and `seq_base`. Limits MUST be 0 without their feature. `server_id` MUST be a UUID persisted in `server-id`. `seq_base` MUST differ per connection, its connection number in the high 32 bits (see `screen-frames`). The channel field MUST NOT change the protocol version.
 
 **Verified by**: `panes::hello_announces_the_clipboard_and_its_limit`, `panes::a_server_keeps_its_id_when_it_restarts`, `metrics::a_client_that_reconnects_tells_its_input_from_before` and `panes::hello_reports_the_configured_update_channel`.
@@ -120,7 +112,6 @@ The server SHALL send nothing to a connection before its `HelloAck`: `PaneList` 
 - **THEN** `HelloAck.update_channel` is `stable` and `protocol_version` remains `PROTOCOL_VERSION`
 
 ### Requirement: Server feature flags
-**ID**: protocol-server-feature-flags
 `HelloAck.features` SHALL list exactly the capabilities this server can be run without and offers, in this order: `"clipboard"` (off: `--no-clipboard`), `"files"` (`--no-files` / `[files] enabled = false`), `"host-events"` (host-events socket not up), `"agent"` (`--no-agent` / `agent = false`), `"exec"` (`--no-exec` / `exec = false`). What every server of the version has (`Ping`) MUST NOT be listed. A client MUST NOT rely on a message of a feature not listed.
 
 **Verified by**: `panes::hello_announces_the_clipboard_and_its_limit`, `clipboard::the_clipboard_can_be_turned_off`, `files::files_can_be_turned_off`, `agent::the_agent_is_forwarded_unless_turned_off` and `exec::exec_is_offered_unless_turned_off`.
@@ -134,7 +125,6 @@ The server SHALL send nothing to a connection before its `HelloAck`: `PaneList` 
 - **THEN** `"exec"` is missing from `HelloAck.features` and the rest are listed as before
 
 ### Requirement: Client feature flags
-**ID**: protocol-client-feature-flags
 The server SHALL read `Hello.features` for the capabilities that change what it sends a client: `"host-events"` (the client is sent `HostEvent` and counts as a listener for `tilr edit` / `tilr open`) and `"agent"` (the client can serve the SSH agent of the panes it watches). Any other entry MUST be ignored.
 
 **Verified by**: `files::tilr_edit_fails_with_no_client_watching_or_outside_a_pane` and `agent::a_program_talks_to_the_agent_of_the_client_through_the_panes_socket`.
@@ -144,7 +134,6 @@ The server SHALL read `Hello.features` for the capabilities that change what it 
 - **THEN** that client is not sent a `HostEvent` and does not count as a client attached to the pane
 
 ### Requirement: Request ids and the general Error
-**ID**: protocol-request-ids-and-the-general-error
 The server SHALL echo a client-chosen `request_id`: `CreatePane`'s in `PaneCreated`, `ListPanes`'s in `PaneList`; a `PaneList` pushed on its own MUST carry `request_id` 0. A failure of a request without an error field of its own SHALL be reported as `Error { message }`, meant for the user, and MUST NOT close the connection unless it refuses the handshake (version, token, `Hello` first). `Fs*`, `Exec*` and `ClipboardPut` report failures in their own answers.
 
 **Verified by**: `panes::asking_for_a_pane_that_does_not_exist_gets_an_error`.
@@ -158,7 +147,6 @@ The server SHALL echo a client-chosen `request_id`: `CreatePane`'s in `PaneCreat
 - **THEN** every greeted client receives `PaneList` with `request_id` 0
 
 ### Requirement: Version 1 is one contract
-**ID**: protocol-version-1-is-one-contract
 A server speaking version 1 SHALL implement, without a feature flag, `Ping`, `Hello.client_id` with superseding and close code 4000, close codes 4001 and 4002, the bulk window paced by pongs, `KeyInput.code`, the `*_bytes` twins of file paths, `PaneInfo.viewed_by` / `used_at_ms`, and acknowledged input with replay; none of them SHALL appear in `HelloAck.features`.
 
 **Verified by**: `panes::hello_announces_the_clipboard_and_its_limit`; each part is verified by the requirement that specifies it.
@@ -168,7 +156,6 @@ A server speaking version 1 SHALL implement, without a feature flag, `Ping`, `He
 - **THEN** the server goes by the bytes, and `HelloAck.features` never lists `path-bytes`, `client-id`, `key-code`, `ping` or input delivery
 
 ### Requirement: Input is acknowledged after application
-**ID**: protocol-input-is-acknowledged-after-application
 Clients SHALL number input per identity and pane and retain it until ACK for ordered replay. The server SHALL ACK completed PTY writes independently of output, deduplicate accepted sequences and report applied counters in Hello. Deduplication ends at finalization, one hour without reconnect after disconnect, or pane exec; later replay MAY duplicate input. Delivery and latency numbering SHALL be independent. Outboxes SHALL reject overflow before sending or advancing counters.
 
 **Verified by**: `input_delivery::numbered_input_requires_a_stable_client_id`, `input_delivery::disconnect_before_application_replays_one_copy`, `input_delivery::applied_input_with_a_lost_ack_is_not_applied_twice`, `input::tests::overflow_is_atomic_and_ack_reclaims_capacity`, `client::attach_replays_a_key_when_the_connection_ends_without_an_ack`, `session::input_delivery_tests::reconnect_replays_only_unacknowledged_input_in_order`.
@@ -194,7 +181,6 @@ Clients SHALL number input per identity and pane and retain it until ACK for ord
 - **THEN** admission fails visibly, the frame is not sent and existing queued input remains available for replay
 
 ### Requirement: Missing-pane input receives a terminal acknowledgement
-**ID**: protocol-missing-pane-input-receives-a-terminal-acknowledgement
 Numbered input from a greeted client with a stable identity naming no running pane SHALL receive `Error { message: "no such pane: <name as sent>" }` then `InputAck { pane_id: <name as sent>, seq: <input_seq> }`. Clients SHALL reclaim that exact pane string's queued input through the acknowledged sequence. Rejection MUST NOT change applied counters. Unnumbered requests SHALL receive only the error.
 
 **Verified by**: `input_delivery::missing_pane_input_is_rejected_and_reclaimed_across_reconnect`.
@@ -213,7 +199,6 @@ Numbered input from a greeted client with a stable identity naming no running pa
 - **THEN** its outbox no longer replays that rejected input
 
 ### Requirement: Hello input probes are bounded
-**ID**: protocol-hello-input-probes-are-bounded
 The server SHALL give pane processes five seconds to answer Hello input probes,
 checked on each supervisor tick. A pane process that has not answered within that
 bound SHALL be killed and its pane closed. Hello SHALL complete after those pane
@@ -231,7 +216,6 @@ while its probes are pending.
 - **AND** input on responsive panes continues without duplicate application
 
 ### Requirement: Input delivery identities have a bounded lifetime
-**ID**: protocol-input-delivery-identities-have-a-bounded-lifetime
 Clients SHALL finalize only after all admitted input is acknowledged. The server SHALL remove finalized identities immediately and disconnected identities after one hour without reconnect. Reconnect before expiry SHALL cancel the deadline. Cleanup SHALL preserve queued PTY bytes. Neither delivery counters nor disconnect deadlines SHALL survive exec. Protocol version SHALL remain 1.
 
 **Verified by**: `input_delivery::finalized_sessions_do_not_accumulate_delivery_history`, `input_delivery::expired_sessions_are_removed_but_active_sessions_are_retained`, `input_delivery::expiry_preserves_pending_bytes_without_stale_ack_markers`, `input_delivery::clients_cannot_forge_internal_delivery_cleanup`, `supervisor::tests::input_retention_expires_at_one_hour_and_reconnect_cancels_it`, `client::normal_detach_finalizes_its_acknowledged_input`, `session::input_delivery_tests::normal_disconnect_drains_input_before_finalizing`.
@@ -253,7 +237,6 @@ Clients SHALL finalize only after all admitted input is acknowledged. The server
 - **THEN** ingress SHALL clear them and SHALL NOT remove any other identity
 
 ### Requirement: Handshake refusal closure permits WebSocket control frames
-**ID**: protocol-handshake-refusal-closure-permits-websocket-control-frames
 A client observing a handshake refusal SHALL accept WebSocket Ping and Pong control frames between the protocol Error and the connection closing. These frames MUST NOT count as closure or permit additional application messages after the refusal Error.
 
 #### Scenario: Liveness Ping between refusal Error and Close

@@ -7,7 +7,6 @@ after their test process receives a signal or reaches a controlled timeout.
 ## Requirements
 
 ### Requirement: Deterministic interrupted-test stand
-**ID**: test-server-cleanup-stand-deterministic-interrupted-test-stand
 The test-server cleanup stand SHALL start a test-owned tilrd and wait for its
 confirmed ready event before interrupting the test process. It SHALL provide
 separate signal and timeout cases without sleeps or repeated runs for ordering.
@@ -28,7 +27,6 @@ separate signal and timeout cases without sleeps or repeated runs for ordering.
 - **THEN** it triggers a process wait timeout, terminates the test process, and checks whether that server remains
 
 ### Requirement: Owned process accounting and cleanup
-**ID**: test-server-cleanup-stand-owned-process-accounting-and-cleanup
 The stand SHALL check each owned server PID and, on macOS, compare it with
 `pgrep -f target/debug/tilrd`. It SHALL terminate its process group and reap
 the fixture on failure, including before readiness. Success SHALL require an

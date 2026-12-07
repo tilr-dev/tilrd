@@ -7,7 +7,6 @@ seconds, alongside a healthy baseline, independently of random loss and jitter.
 ## Requirements
 
 ### Requirement: Controlled input echo threshold check
-**ID**: itest-echo-delay-controlled-input-echo-threshold-check
 The integration suite SHALL provide an isolated UC-043 case using the existing
 proxy to verify input-to-frame echo p90 against a five-second threshold. It SHALL
 collect complete samples with zero delay, with fixed 3000 ms delay in each

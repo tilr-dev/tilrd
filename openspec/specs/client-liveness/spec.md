@@ -7,7 +7,6 @@ Defines how `tilrd` tells that a client is still there and keeping up, and what 
 ## Requirements
 
 ### Requirement: The server pings its clients
-**ID**: client-liveness-the-server-pings-its-clients
 On every main-protocol connection the server SHALL send a WebSocket ping every third of `--client-timeout` (default 30 s, so every 10 s). With `--client-timeout 0` it MUST send no such pings and drop no client for silence. A client MUST answer the server's pings, in the order it reads, as browsers and WebSocket libraries do on their own. A client that only reads its connection and sends nothing MUST stay connected.
 
 **Verified by**: `reconnect::an_idle_client_that_is_still_there_stays_connected` and `reconnect::a_silent_client_is_kept_when_the_timeout_is_off`.
@@ -21,7 +20,6 @@ On every main-protocol connection the server SHALL send a WebSocket ping every t
 - **THEN** the pane still counts it as a viewer and it can run commands afterwards
 
 ### Requirement: A silent client is dropped
-**ID**: client-liveness-a-silent-client-is-dropped
 When nothing at all (no message, no pong) has come from a client for the whole client timeout, the server SHALL drop it: log "client went silent", close the connection with WebSocket close code 4002 and reason `timeout`, remove it from the viewers of its panes and push the updated `PaneList` to the other clients. This MUST also apply to a connection that finished the WebSocket handshake and never sent `Hello`.
 
 **Verified by**: `reconnect::a_client_that_vanishes_without_closing_is_dropped`, the unit test `a_client_is_judged_silent_or_deaf_by_what_it_sends_and_answers` in crates/tilrd/src/supervisor.rs, and itests UC-040 (`uc_040.py::a_frozen_connection_is_dropped_by_both_sides_and_the_client_returns_to_the_same_pane`) and UC-039 (`uc_039.py::a_websocket_that_never_says_hello_is_dropped_by_the_client_timeout`).
@@ -36,7 +34,6 @@ When nothing at all (no message, no pong) has come from a client for the whole c
 - **THEN** the server closes the connection within about 4 s and keeps running
 
 ### Requirement: A client that no longer hears the server is dropped
-**ID**: client-liveness-a-client-that-no-longer-hears-the-server-is-dropped
 The server SHALL drop a client that still sends (something within the last ping interval) but has answered no ping for the whole client timeout: the way from the server to it is cut. What the client sends, `Ping` included, MUST NOT keep such a connection alive. The log MUST say "client stopped answering pings" (not "client went silent") and the close MUST use code 4002 `timeout`. A client that stopped sending only recently MUST be judged silent at the end of its timeout, not deaf earlier.
 
 **Verified by**: `reconnect::a_client_that_still_sends_but_no_longer_hears_the_server_is_dropped`, the unit test `a_client_is_judged_silent_or_deaf_by_what_it_sends_and_answers` in crates/tilrd/src/supervisor.rs, and itests UC-041 (`uc_041.py::a_client_that_still_talks_but_no_longer_hears_is_dropped_by_the_server`, `uc_041.py::a_cut_of_server_to_client_only_is_noticed_by_the_client_and_both_sides_let_go`, `uc_041.py::a_cut_of_client_to_server_only_is_noticed_by_the_server_and_by_a_client_that_counts_pongs`).
@@ -46,7 +43,6 @@ The server SHALL drop a client that still sends (something within the last ping 
 - **THEN** it is dropped, the other client sees `viewers` 1, and the log says "client stopped answering pings" and not "client went silent"
 
 ### Requirement: A dropped connection really ends
-**ID**: client-liveness-a-dropped-connection-really-ends
 When the server closes a connection on its own (timeout, too slow, superseded) it SHALL send the close frame at once, without waiting for what is still queued, give it 1 s to go out and the client 1 s to answer it; when the close frame cannot be written in that time, the server MUST reset the connection (TCP RST, linger 0) rather than leave stale data in the socket for a client that does not read.
 
 **Verified by**: itests UC-049 (`uc_049.py::a_client_too_slow_even_for_the_latest_screen_is_dropped_and_its_connection_ends`).
@@ -56,7 +52,6 @@ When the server closes a connection on its own (timeout, too slow, superseded) i
 - **THEN** the server drops it within the timeout (logging "client stopped answering pings" or "client too slow"), the client sees its connection end within 15 s, and the server's memory stays bounded
 
 ### Requirement: A connection that ends is forgotten at once
-**ID**: client-liveness-a-connection-that-ends-is-forgotten-at-once
 When a client closes its connection or it is reset (by the client, its kernel or the network), the server SHALL forget the client at once: remove it from the viewers of every pane and push the updated `PaneList`, without waiting for the client timeout. Repeated reconnects MUST leave exactly one viewer per open connection.
 
 **Verified by**: `reconnect::many_reconnects_leave_no_viewers_behind` and itests UC-045 (`uc_045.py::a_reset_in_the_middle_of_a_frame_makes_the_client_reconnect_at_once`, `uc_045.py::a_socket_reset_by_the_clients_kernel_is_cleaned_up_by_the_server_at_once`) and UC-050 (`uc_050.py::a_thousand_resets_leave_one_viewer_and_flat_server_memory_and_descriptors`).
@@ -70,7 +65,6 @@ When a client closes its connection or it is reset (by the client, its kernel or
 - **THEN** within 3 s the pane's viewers no longer count it
 
 ### Requirement: Clients ping the server with Ping
-**ID**: client-liveness-clients-ping-the-server-with-ping
 For a client that cannot send WebSocket pings (a browser page), the server SHALL offer feature `"ping"` and answer every `Ping { nonce }` at once with `Pong` carrying the same `nonce`. A client that pings and gets no `Pong` in time MAY take the server as out of reach and reconnect.
 
 **Verified by**: `reconnect::a_client_can_tell_that_the_server_vanished_without_closing` and itests UC-041 (`uc_041.py::a_cut_of_client_to_server_only_is_noticed_by_the_server_and_by_a_client_that_counts_pongs`).
@@ -81,7 +75,6 @@ For a client that cannot send WebSocket pings (a browser page), the server SHALL
 - **AND** after SIGCONT the `Pong` with nonce 2 arrives and the pane works as before
 
 ### Requirement: A client's newer connection supersedes its older one
-**ID**: client-liveness-a-client-s-newer-connection-supersedes-its-older-one
 A client instance SHALL name itself in `Hello.client_id` (a UUID v4 made when it starts, the same on every connection). When a `Hello` names the `client_id` of another greeted connection under the same token and on the same transport (Unix or TCP), the server MUST close the older one at once, before the new one gets `HelloAck`, with close code 4000 `superseded`, logging "client superseded by a newer connection". An empty `client_id` MUST neither supersede nor be superseded.
 
 **Verified by**: `reconnect::a_client_back_on_a_new_connection_supersedes_its_old_one_at_once`, `metrics::metrics_count_the_clients_let_go_and_why` and itests UC-042 (`uc_042.py::a_client_back_from_a_new_ip_leaves_no_ghost_of_its_half_open_connection`, `uc_042.py::a_client_back_from_a_new_ip_leaves_no_ghost_when_its_old_path_froze_in_a_proxy`), UC-044 (`uc_044.py::a_revived_connection_left_open_by_the_client_was_superseded_by_its_reconnect`, `uc_044.py::a_revived_connection_the_client_closed_ends_at_once_leaving_one_live_connection`) and UC-052 (`uc_052.py::two_tabs_of_one_host_with_client_ids_of_their_own_both_stay_live`).
@@ -96,7 +89,6 @@ A client instance SHALL name itself in `Hello.client_id` (a UUID v4 made when it
 - **THEN** the old connection is gone within 1 s, not after the client timeout, and no ghost viewer is left
 
 ### Requirement: Another token supersedes nobody
-**ID**: client-liveness-another-token-supersedes-nobody
 A `Hello` whose token differs from the older connection's SHALL NOT supersede it, whatever `client_id` it names. On a server with a token such a `Hello` is refused ("wrong access token") and the older connection stays; on a server started with `--no-auth`, a connection with another token is another client and both stay.
 
 **Verified by**: `reconnect::the_same_client_id_under_another_token_supersedes_nobody` and itests UC-052 (`uc_052.py::the_same_client_id_under_another_token_supersedes_nobody`).
@@ -110,7 +102,6 @@ A `Hello` whose token differs from the older connection's SHALL NOT supersede it
 - **THEN** both stay connected, the pane counts 2 viewers and the log has no "superseded"
 
 ### Requirement: A new connection starts afresh
-**ID**: client-liveness-a-new-connection-starts-afresh
 A new connection SHALL subscribe again and receive a full first pane frame. Stable clients SHALL retain admitted numbered input, reconcile HelloAck counters and replay in order, exactly once while history survives. History ends at finalization, one hour without reconnect after disconnect, or pane exec; later replay MAY duplicate input. A connection closed with 4000 `superseded` MUST NOT reconnect.
 
 **Verified by**: `reconnect::a_client_that_reconnects_finds_its_pane_as_it_left_it`, `reconnect::subscribing_again_sends_the_whole_screen_again`, `input_delivery::disconnect_before_application_replays_one_copy`, `input_delivery::applied_input_with_a_lost_ack_is_not_applied_twice` and itests UC-048 (`uc_048.py`) and UC-052 (`uc_052.py::a_superseded_connection_is_closed_with_reason_superseded_and_not_reconnected`); for `tilr`, `client::an_attach_superseded_by_its_own_client_id_ends`.
@@ -128,7 +119,6 @@ A new connection SHALL subscribe again and receive a full first pane frame. Stab
 - **THEN** accepted delivery sequences are deduplicated and every admitted input is applied exactly once
 
 ### Requirement: Panes say who watches them
-**ID**: client-liveness-panes-say-who-watches-them
 `PaneInfo.viewers` SHALL be the number of connections subscribed to the pane, and `PaneInfo.viewed_by` one `Viewer` per such connection, in no particular order: `client_id` (`Hello.client_id`, empty if none), `client_name` (`Hello.client_name`) and `address` (the peer as the server sees it, `ip:port` on TCP, `unix` or `unix (pid N)` on the Unix socket). The log MUST name a client's `client_id` and address on hello, supersede and drop.
 
 **Verified by**: `reconnect::a_client_back_on_a_new_connection_supersedes_its_old_one_at_once` and itests UC-052 (`uc_052.py::two_tabs_of_one_host_with_client_ids_of_their_own_both_stay_live`).
@@ -138,7 +128,6 @@ A new connection SHALL subscribe again and receive a full first pane frame. Stab
 - **THEN** `viewed_by` holds the ids `""`, A and B, each with an `address` starting `127.0.0.1:`
 
 ### Requirement: Frames go ahead of data in quantity
-**ID**: client-liveness-frames-go-ahead-of-data-in-quantity
 Each client's queue SHALL have an interactive lane (frames, answers, acknowledgements) and a bulk lane (`FsData`, `StreamData` then `StreamClose`, `ExecOutput` then `ExecExit`). The bulk lane MUST be written only when the interactive one is empty, so a frame waits behind at most one bulk packet. The bulk lane MUST hold at most 4 MiB per client: a producer with more waits for room, so a slow client holds it back and MUST NOT be dropped or buffered for.
 
 **Verified by**: `exec::a_large_output_arrives_whole_in_order_and_holds_up_a_slow_client`, unit tests `interactive_packets_go_ahead_of_bulk_ones` and `bulk_waits_for_room_counted_in_bytes` in crates/tilrd/src/outbox.rs, and itests UC-072 (`uc_072.py::parallel_transfers_both_ways_leave_the_terminal_responsive_and_the_files_intact`, `uc_072.py::parallel_reads_leave_the_terminal_responsive`) and UC-073 (`uc_073.py::a_slow_client_holds_the_program_back_and_is_neither_dropped_nor_buffered_for`).
@@ -152,7 +141,6 @@ Each client's queue SHALL have an interactive lane (frames, answers, acknowledge
 - **THEN** the program is held back, the client stays connected, and the server's memory does not grow with the backlog
 
 ### Requirement: Bulk data in the network is bounded by pongs
-**ID**: client-liveness-bulk-data-in-the-network-is-bounded-by-pongs
 The server SHALL keep at most 1 MiB of bulk data written to a client and not yet read by it. Every WebSocket ping it sends (one per 128 KiB of bulk data, one when the window fills, and the liveness pings) MUST carry `tilr-bulk:` and the bulk byte position as a big-endian u64; a pong's position moves the window, capped at the bytes written. A client that answers no pings MUST stall its bulk data (file reads, streams, execs) while its frames still flow.
 
 **Verified by**: the unit tests `the_bulk_window_closes_until_the_client_has_read_its_marks` and `a_pong_beyond_what_was_sent_opens_no_more_than_the_window` in crates/tilrd/src/outbox.rs, `files::a_client_answering_only_the_latest_ping_gets_the_whole_file`, and itests UC-072 (`uc_072.py::parallel_reads_leave_the_terminal_responsive`).
@@ -170,7 +158,6 @@ The server SHALL keep at most 1 MiB of bulk data written to a client and not yet
 - **THEN** the server writes it at most 1 MiB of bulk data more before a later pong
 
 ### Requirement: A lagging client skips to the latest screen
-**ID**: client-liveness-a-lagging-client-skips-to-the-latest-screen
 The server SHALL set `TCP_NOTSENT_LOWAT` to 4 KiB on TCP clients. A client whose interactive lane has held a packet over 250 ms lags: its frames of a pane MUST be skipped (see `metrics`) until its queue is written out, then the pane MUST be asked for a full frame (also when the queue emptied before the lag was recorded), sent to all its viewers, with `last_input_seq` the client's latest seq a skipped frame echoed. A lagging client MUST NOT be dropped for it, nor slow other clients.
 
 **Verified by**: `metrics::a_client_that_lags_skips_to_the_latest_screen_and_still_gets_its_echo`, `reconnect::a_lagging_client_gets_the_last_screen_without_new_output`, the unit test `a_packet_held_too_long_is_lag_and_an_empty_queue_is_reported_once` in crates/tilrd/src/outbox.rs, and itests UC-049 (`uc_049.py::a_slow_client_under_heavy_output_gets_the_latest_screens_without_slowing_the_others`) and UC-043 (`uc_043.py::a_lossy_slow_network_slows_the_session_without_tearing_it_down_or_hanging_it`, `uc_043.py::a_session_through_a_lossy_slow_proxy_keeps_moving_without_a_disconnect`).
@@ -189,7 +176,6 @@ The server SHALL set `TCP_NOTSENT_LOWAT` to 4 KiB on TCP clients. A client whose
 - **THEN** the fast client's input latency stays low and the server's memory stays bounded
 
 ### Requirement: A client whose queue fills is dropped
-**ID**: client-liveness-a-client-whose-queue-fills-is-dropped
 When a client's interactive lane holds 1024 packets and another must be queued, the server SHALL drop the client: log "client too slow", close the connection at once with close code 4001 and reason `too slow`, whatever is still queued (a client that lost a diff has a corrupt screen). A client whose connection is already gone MUST be forgotten as disconnected instead.
 
 **Verified by**: itests UC-049 (`uc_049.py::a_client_too_slow_even_for_the_latest_screen_is_dropped_and_its_connection_ends`, which accepts either "client too slow" or "client stopped answering pings").

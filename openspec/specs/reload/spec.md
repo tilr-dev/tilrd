@@ -7,7 +7,6 @@ Covers how a running `tilrd` picks up a new executable without ending any shell:
 ## Requirements
 
 ### Requirement: SIGUSR1 reloads the server
-**ID**: reload-sigusr1-reloads-the-server
 Only on an explicit reload request (`SIGUSR1`), including one sent after `tilr update` or installation, the supervisor SHALL exec the executable it was started from in place and then have every pane process do the same; every pane SHALL keep its shell (same pid) with its variables and jobs, its title, directory and creation time.
 
 **Verified by**: `reload::panes_survive_a_reload_asked_for_with_a_signal`, `reload::every_pane_keeps_its_own_shell_across_a_reload`, `reload::the_title_and_directory_of_a_pane_are_kept_across_a_reload`.
@@ -17,7 +16,6 @@ Only on an explicit reload request (`SIGUSR1`), including one sent after `tilr u
 - **THEN** after the client reconnects the pane lists with the same shell pid and `test "$KEPT" = yes` exits 0
 
 ### Requirement: Reloads work with no panes and again and again
-**ID**: reload-reloads-work-with-no-panes-and-again-and-again
 A reload with no pane open SHALL work and the server SHALL open panes afterwards; a server SHALL be able to reload any number of times in a row.
 
 **Verified by**: `reload::a_reload_with_no_panes_open_works`, `reload::a_server_can_reload_again_and_again`.
@@ -27,7 +25,6 @@ A reload with no pane open SHALL work and the server SHALL open panes afterwards
 - **THEN** it is running, lists no pane, and a new pane runs `true` with exit code 0
 
 ### Requirement: Screens, scrollback and programs carry over
-**ID**: reload-screens-scrollback-and-programs-carry-over
 A pane's screen, terminal modes (alternate screen, mouse, hidden cursor), scrollback and scroll position SHALL be the same after a reload, and its programs SHALL keep answering keys, signals and job control.
 
 **Verified by**: `scroll::history_survives_a_reload`, `scroll::a_scrolled_view_stays_scrolled_through_a_reload`; itests `UC-061` (`uc_061.py::vim_keeps_its_screen_modes_and_buffer_across_a_reload_and_writes_it`, `uc_061.py::htop_keeps_its_modes_across_a_reload_and_answers_keys_and_the_mouse`), `UC-062` (`uc_062.py::ctrl_z_and_fg_after_a_reload_stop_and_resume_a_job`, `uc_062.py::ctrl_c_after_a_reload_interrupts_a_foreground_sleep`, `uc_062.py::a_sleep_running_through_a_reload_is_interrupted_by_ctrl_c`).
@@ -41,7 +38,6 @@ A pane's screen, terminal modes (alternate screen, mouse, hidden cursor), scroll
 - **THEN** the sleep is interrupted and the shell prompts again
 
 ### Requirement: The successor must run and read the state formats
-**ID**: reload-the-successor-must-run-and-read-the-state-formats
 Before handing over, the supervisor SHALL run the executable on disk as `tilrd state-formats` (10 s limit) and SHALL go on with the reload only if it exits 0, prints `supervisor-state` and `pane-state` versions equal to the ones this server writes (2 and 3 at HEAD; 0 counts as 1) and prints `reload-check 1`. Else it SHALL log `not reloading: ...` and carry on with its code and every connection; so no release before the reload check is reloaded into.
 
 **Verified by**: `reload::a_broken_executable_is_not_reloaded_into`, `reload::an_executable_that_reads_another_state_format_is_not_reloaded_into`, unit test `reload::tests::check_formats_rejects_every_format_mismatch` (crates/tilrd/src/reload.rs); itests `UC-067` (`uc_067.py::a_version_with_another_state_format_is_not_reloaded_into_and_the_shells_live_on`).
@@ -59,7 +55,6 @@ Before handing over, the supervisor SHALL run the executable on disk as `tilrd s
 - **THEN** the server logs `not reloading: ... cannot show that it can resume` and carries on
 
 ### Requirement: state-formats names what this executable reads
-**ID**: reload-state-formats-names-what-this-executable-reads
 `tilrd state-formats` SHALL print one `name version` line per format it reads: `supervisor-state 2`, `pane-state 3` and `unix-socket 1` at HEAD, followed by `reload-check 1`: it answers the check of a successor.
 
 **Verified by**: `reload::an_executable_that_reads_another_state_format_is_not_reloaded_into`; itests `UC-067` (`uc_067.py::a_version_with_another_state_format_is_not_reloaded_into_and_the_shells_live_on`).
@@ -69,7 +64,6 @@ Before handing over, the supervisor SHALL run the executable on disk as `tilrd s
 - **THEN** it prints `supervisor-state 2\npane-state 3\nunix-socket 1\nreload-check 1\n`
 
 ### Requirement: A reload keeps pids and command lines and leaves no state file
-**ID**: reload-a-reload-keeps-pids-and-command-lines-and-leaves-no-state-file
 The supervisor and each pane process SHALL be exec'd with the arguments they were started with, keeping their pid and their `ps` command line, and the server SHALL log `resumed after reload with N pane(s)`. Each state file SHALL be removed as its successor reads it, so no `*.state` file is left.
 
 **Verified by**: `reload::a_reload_shows_in_no_command_line_and_leaves_no_file_behind`; itests `UC-060` (`uc_060.py::update_from_the_cdn_keeps_every_program_in_the_panes_alive`).
@@ -79,7 +73,6 @@ The supervisor and each pane process SHALL be exec'd with the arguments they wer
 - **THEN** the pane's pid and the command lines of the supervisor and the pane process (`pane --id <id> ...`) are unchanged and no `.state` file is left in the runtime directory or `panes/`
 
 ### Requirement: State files are private and written whole or not at all
-**ID**: reload-state-files-are-private-and-written-whole-or-not-at-all
 The supervisor SHALL leave its state in `<runtime dir>/server-<pid>.state` and a pane process in `<runtime dir>/panes/<pane id>.state`, mode 0600 in a private directory, each written to `.<name>.tmp` next to it, synced and renamed. A failed write (a full disk) SHALL remove the temporary file, and that process SHALL not reload and carry on as it was.
 
 **Verified by**: itests `UC-065` (`uc_065.py::a_reload_with_no_room_for_its_state_keeps_the_server_and_its_panes`).
@@ -89,7 +82,6 @@ The supervisor SHALL leave its state in `<runtime dir>/server-<pid>.state` and a
 - **THEN** the log has no `resumed after reload with`, the client stays connected, every pane and shell is as it was, and no state or temporary file is left
 
 ### Requirement: A pane that cannot save its state stays as it is
-**ID**: reload-a-pane-that-cannot-save-its-state-stays-as-it-is
 When the supervisor's state fits but a pane's does not, that pane process SHALL carry on in the code it has, and every pane SHALL live on with its shell; no half-written state file SHALL be left.
 
 **Verified by**: itests `UC-065` (`uc_065.py::a_reload_with_room_for_the_servers_state_but_not_the_panes_keeps_every_pane`).
@@ -99,7 +91,6 @@ When the supervisor's state fits but a pane's does not, that pane process SHALL 
 - **THEN** every pane and its programs are as before and `state_files` is empty; with room again the next reload goes through
 
 ### Requirement: Stale state files are swept at start
-**ID**: reload-stale-state-files-are-swept-at-start
 A supervisor that starts or has just reloaded SHALL remove `server-*.state` in the runtime directory and `*.state` in `panes/`, and their `.*.state.tmp` temporaries, that are older than one hour.
 
 **Verified by**: `reload::stale_state_files_are_swept_at_start`.
@@ -109,7 +100,6 @@ A supervisor that starts or has just reloaded SHALL remove `server-*.state` in t
 - **THEN** the file is removed
 
 ### Requirement: The TCP listener carries over
-**ID**: reload-the-tcp-listener-carries-over
 A reload SHALL keep the TCP listening socket open across the exec, so the port is never closed and clients reconnect to the same address.
 
 **Verified by**: `reload::panes_survive_a_reload_asked_for_with_a_signal`; itests `UC-003` (`uc_003.py::installing_a_new_release_reloads_the_running_server_and_keeps_its_shells`).
@@ -119,7 +109,6 @@ A reload SHALL keep the TCP listening socket open across the exec, so the port i
 - **THEN** it reconnects to the same port and finds its pane
 
 ### Requirement: The unix socket and its lock carry over
-**ID**: reload-the-unix-socket-and-its-lock-carry-over
 If the successor prints `unix-socket 1`, the unix socket's listener and its flock lock (`tilrd.sock.lock`) SHALL be handed over, so the socket stays at its path and locked throughout.
 
 **Verified by**: `local::a_reload_keeps_the_socket_and_its_lock`.
@@ -129,7 +118,6 @@ If the successor prints `unix-socket 1`, the unix socket's listener and its floc
 - **THEN** `tilrd.sock` stays at its path, its lock stays held, and local clients reconnect to it
 
 ### Requirement: A successor that cannot take the socket
-**ID**: reload-a-successor-that-cannot-take-the-socket
 If the successor does not print `unix-socket 1`, a server that serves its unix socket SHALL NOT reload into it (`not reloading: <exe> cannot take over the Unix socket this server serves`), whether or not it also has a TCP port; the socket and its lock stay served. A server without a unix socket (`--no-socket`) reloads as before.
 
 **Verified by**: `local::a_server_on_its_socket_alone_does_not_reload_into_one_that_cannot_take_it`, `local::a_server_with_a_port_does_not_reload_into_one_that_cannot_take_its_socket`.
@@ -143,7 +131,6 @@ If the successor does not print `unix-socket 1`, a server that serves its unix s
 - **THEN** it does not reload, and `tilrd ps` works through the socket
 
 ### Requirement: Client connections end and clients reconnect
-**ID**: reload-client-connections-end-and-clients-reconnect
 A reload SHALL end every client connection (sockets are not carried over); a client that reconnects SHALL find its panes as they were. Input admitted to the client's delivery queue SHALL reach the pane after reconnection, including input the supervisor had not read before exec. Admitted input SHALL retain its order without loss; replay MAY duplicate input applied but not acknowledged before reload.
 
 **Verified by**: `input_delivery::unread_input_is_replayed_after_reload_in_the_middle_of_a_batch`; itests `UC-063` (`uc_063.py::a_client_typing_through_an_update_reconnects_and_nothing_typed_is_lost_or_doubled`).
@@ -153,7 +140,6 @@ A reload SHALL end every client connection (sockets are not carried over); a cli
 - **THEN** after reconnection every admitted line is in the file in order, allowing replay of input not acknowledged before reload
 
 ### Requirement: Pane input and output are not lost across a reload
-**ID**: reload-pane-input-and-output-are-not-lost-across-a-reload
 Output a pane prints during a reload SHALL reach the client after it reconnects. Queued PTY input bytes and latency marks SHALL survive exec. Delivery counters and pending delivery acknowledgement boundaries SHALL NOT survive exec: each pane starts with an empty delivery map. A client replaying input applied but not acknowledged before reload MAY duplicate that input, including an already written prefix of a partially written frame. This is an accepted risk of a manually requested reload.
 
 **Verified by**: `reload::output_printed_during_a_reload_is_not_lost`, `reload::input_typed_just_before_a_reload_reaches_the_shell`, `metrics::the_last_input_and_input_still_waiting_survive_a_reload`, `input_delivery::exec_resets_delivery_history_and_preserves_pending_bytes`.
@@ -167,7 +153,6 @@ Output a pane prints during a reload SHALL reach the client after it reconnects.
 - **THEN** the restored pending suffix is preserved, Hello reports no applied counter, and replay may duplicate the already written prefix or queued suffix
 
 ### Requirement: A stuck pane process is closed, not carried over
-**ID**: reload-a-stuck-pane-process-is-closed-not-carried-over
 A pane process that does not take the input already queued for it within 5 seconds SHALL be killed (log `pane process is stuck, closing it`) and its pane closed; the others SHALL be carried over. A reload asked for while a pane is starting SHALL be retried every 200 ms.
 
 **Verified by**: itests `UC-068` (`uc_068.py::panes_created_while_the_server_reloads_are_whole_or_absent_and_every_reload_happens`).
@@ -177,7 +162,6 @@ A pane process that does not take the input already queued for it within 5 secon
 - **THEN** each pane is whole or absent and every reload happens
 
 ### Requirement: A pane that cannot hand over carries on
-**ID**: reload-a-pane-that-cannot-hand-over-carries-on
 Before its own exec a pane process SHALL check its successor the same way, with a copy of its state (`panes/<pane id>.check.state`). A pane process whose reload fails before its exec, its check included, SHALL log `reload failed` (for a failed check with `the new executable could not resume` and the reason), remove its state files and carry on in the code it has with its shell; a pane process that crashes in its live resume SHALL be lost (its shell ends) and the other panes SHALL carry on.
 
 **Verified by**: `reload::a_pane_that_cannot_hand_over_carries_on_in_the_code_it_has`, `reload::a_pane_whose_successor_fails_the_check_carries_on`, `reload::a_pane_that_crashes_taking_over_is_lost_and_the_others_carry_on`, `reload::a_shell_that_exits_after_a_reload_still_reports_its_exit_code`.
@@ -191,7 +175,6 @@ Before its own exec a pane process SHALL check its successor the same way, with 
 - **THEN** the server logs `pane process died`, lists only the second pane with its same shell and variables, and the first pane's shell exits
 
 ### Requirement: A reload that fails before the handover changes nothing
-**ID**: reload-a-reload-that-fails-before-the-handover-changes-nothing
 If anything fails before the supervisor's exec (its state, its descriptors, the exec), it SHALL log `reload failed: ...`, remove its state file and carry on as before: same client connections, panes and shells, and new panes open.
 
 **Verified by**: `reload::a_reload_that_fails_before_the_handover_leaves_everything_as_it_was`.
@@ -201,7 +184,6 @@ If anything fails before the supervisor's exec (its state, its descriptors, the 
 - **THEN** it logs `reload failed`, the same connection runs `test "$KEPT" = yes` with the same shell pid, and a new pane opens
 
 ### Requirement: No shell outlives a server lost in a reload
-**ID**: reload-no-shell-outlives-a-server-lost-in-a-reload
 A successor that passed the reload check and then fails or crashes taking over SHALL end the server, as SHALL a supervisor killed mid-reload; every shell SHALL then exit, so none is left where no client can reach it. `SIGTERM` before or after a reload SHALL end the shells.
 
 **Verified by**: `reload::a_version_that_crashes_taking_over_ends_the_server_and_its_shells`, `reload::a_server_killed_in_the_middle_of_a_reload_leaves_no_shell_behind`, `reload::stopping_the_server_after_a_reload_ends_the_shells`.
@@ -211,7 +193,6 @@ A successor that passed the reload check and then fails or crashes taking over S
 - **THEN** the server process ends and the pane's shell exits
 
 ### Requirement: Inherited processes are waited without leaks
-**ID**: reload-inherited-processes-are-waited-without-leaks
 Pane processes inherited through a reload SHALL be waited for as children (by a pidfd on Linux 5.3+), so that after any number of reloads the supervisor holds as many descriptors as before the first one and no orphan or zombie is left.
 
 **Verified by**: itests `UC-069` (`uc_069.py::fifty_reloads_under_load_leave_no_orphans_and_no_descriptor_leaks`), `UC-060` (`uc_060.py::update_from_the_cdn_keeps_every_program_in_the_panes_alive`).
@@ -221,7 +202,6 @@ Pane processes inherited through a reload SHALL be waited for as children (by a 
 - **THEN** the supervisor's descriptor count equals the count before the first reload and no orphan process is left
 
 ### Requirement: cloudflared is stopped before the exec
-**ID**: reload-cloudflared-is-stopped-before-the-exec
 Before its exec the supervisor SHALL stop its `cloudflared` (killed if it does not exit in time) so it never runs alongside the successor's; the successor SHALL start its own, and a reload that fails SHALL give the old supervisor its `cloudflared` back.
 
 **Verified by**: `cloud::a_reload_replaces_cloudflared_with_one_of_the_new_server`, `cloud::a_cloudflared_ignoring_sigterm_does_not_hold_back_a_reload`.
@@ -235,7 +215,6 @@ Before its exec the supervisor SHALL stop its `cloudflared` (killed if it does n
 - **THEN** the old `cloudflared` is killed about 3 s later, the reload completes, and only the successor's `cloudflared` runs
 
 ### Requirement: Execs end at a reload
-**ID**: reload-execs-end-at-a-reload
 Execs SHALL NOT be handed over: each running exec and its process group SHALL be killed and its client SHALL get `ExecExit` with `reason` `reload` and `signal` 9 before the connection goes; see the `exec` spec.
 
 **Verified by**: `exec::a_reload_ends_the_programs_and_their_clients_hear_why`.
@@ -245,7 +224,6 @@ Execs SHALL NOT be handed over: each running exec and its process group SHALL be
 - **THEN** the client gets `ExecExit` with `reason` `reload` and `signal` 9, the program and its child are gone, and an exec after reconnecting works
 
 ### Requirement: SOCKS sessions and agent streams end at a reload
-**ID**: reload-socks-sessions-and-agent-streams-end-at-a-reload
 A SOCKS session or an SSH agent stream open at a reload SHALL end for both sides (the service and the program read EOF), new ones SHALL work afterwards, and the panes' agent socket SHALL be made again at the same path.
 
 **Verified by**: `agent::the_panes_socket_works_after_a_reload`; itests `UC-064` (`uc_064.py::a_socks_session_open_during_an_update_ends_for_the_service_and_a_new_one_works`, `uc_064.py::an_agent_stream_open_during_an_update_ends_for_the_program_and_the_next_one_works`).
@@ -255,7 +233,6 @@ A SOCKS session or an SSH agent stream open at a reload SHALL end for both sides
 - **THEN** the service sees its connection end, the client's side ends too, and a new session echoes 1 MB
 
 ### Requirement: A file write cut by a reload leaves the file as it was
-**ID**: reload-a-file-write-cut-by-a-reload-leaves-the-file-as-it-was
 An `FsWrite` cut by a reload SHALL fail, leave the target file as it was and leave no temporary file; the same write retried SHALL succeed (see the `files` spec).
 
 **Verified by**: itests `UC-064` (`uc_064.py::a_file_write_broken_by_an_update_leaves_the_file_as_it_was_and_the_retry_works`).
@@ -265,7 +242,6 @@ An `FsWrite` cut by a reload SHALL fail, leave the target file as it was and lea
 - **THEN** the target keeps its old content, no `.tilr-write-*` file is left, and the retried write succeeds
 
 ### Requirement: Temporary files of cut writes are swept at start
-**ID**: reload-temporary-files-of-cut-writes-are-swept-at-start
 Each file write SHALL note its temporary file in `<runtime dir>/writes/` (`<pid>-<random>`). A server that starts or has just reloaded SHALL, before any write, remove the temporary files (absolute paths, names containing `.tilr-write-`) noted by a process that is gone or by itself, and the notes.
 
 **Verified by**: itests `UC-064` (`uc_064.py::a_file_write_broken_by_an_update_leaves_the_file_as_it_was_and_the_retry_works`).
@@ -275,7 +251,6 @@ Each file write SHALL note its temporary file in `<runtime dir>/writes/` (`<pid>
 - **THEN** the successor removes the temporary file and the note at start
 
 ### Requirement: Rollback and roll-forward keep the panes
-**ID**: reload-rollback-and-roll-forward-keep-the-panes
 Reloading into an older executable and forward again SHALL keep the panes and their programs, as long as each executable reads the state the running one writes.
 
 **Verified by**: itests `UC-066` (`uc_066.py::rolling_back_and_forward_again_keeps_the_panes_and_their_programs`).
@@ -285,7 +260,6 @@ Reloading into an older executable and forward again SHALL keep the panes and th
 - **THEN** after each step it reports the expected version, keeps its pid and every program in its panes
 
 ### Requirement: The successor shows it can resume before the exec
-**ID**: reload-the-successor-shows-it-can-resume-before-the-exec
 Before its exec, and before it stops anything for the reload, the supervisor SHALL run the executable on disk with the server's command line and environment and `TILR_RELOAD_CHECK` naming a copy of the state it would hand over (`server-<pid>.check.state`, 0600, in the runtime directory). It SHALL exec only after that process answers `ok` on its stdout and exits 0 within 10 s, and SHALL serve its clients and panes while it waits.
 
 **Verified by**: `reload::a_successor_that_panics_resuming_is_not_reloaded_into`, `reload::a_successor_is_checked_while_the_server_serves_and_then_reloaded_into`; itests `UC-06A` (`uc_06a.py::a_version_that_crashes_resuming_is_not_reloaded_into_and_the_shells_live_on`).
@@ -303,7 +277,6 @@ Before its exec, and before it stops anything for the reload, the supervisor SHA
 - **THEN** the server does not exec it, keeps its pid, listener, connections and every program in its panes, and still reports the old version
 
 ### Requirement: A successor that fails its check is not reloaded into
-**ID**: reload-a-successor-that-fails-its-check-is-not-reloaded-into
 When the check process answers `error: <reason>`, ends in any other way or does not answer within 10 s, the supervisor SHALL kill it if it still runs, remove the check file, log `not reloading: the new executable could not resume: <reason>` (its answer, or how it ended and the last lines of its stderr) and carry on unchanged: same pid, connections, execs, panes and shells.
 
 **Verified by**: `reload::a_successor_that_rejects_the_command_line_is_not_reloaded_into`, `reload::a_successor_that_refuses_the_configuration_is_not_reloaded_into`, `reload::a_successor_that_never_answers_the_check_is_not_reloaded_into`.
@@ -321,7 +294,6 @@ When the check process answers `error: <reason>`, ends in any other way or does 
 - **THEN** the same client runs commands while it waits, the process is killed after 10 s, the log says `did not answer within 10 s`, the reload is refused, and no `*.check.state` file is left
 
 ### Requirement: The check process resumes without taking over
-**ID**: reload-the-check-process-resumes-without-taking-over
 A `tilrd` started with `TILR_RELOAD_CHECK` SHALL parse its command line, load the configuration file, read the state file the variable names and resume up to taking over the descriptors it names (a pane process restores its screen), then write one line, `ok` or `error: <reason>` (a panic included), to stdout and exit 0 or 1. It MUST NOT bind, lock, accept, start panes or `cloudflared`, or touch those descriptors.
 
 **Verified by**: `reload::a_successor_that_refuses_the_configuration_is_not_reloaded_into`, `reload::a_pane_whose_successor_fails_the_check_carries_on`.
@@ -331,7 +303,6 @@ A `tilrd` started with `TILR_RELOAD_CHECK` SHALL parse its command line, load th
 - **THEN** it answers `error: panicked ...`, and the pane process it checked for keeps its pty and shell
 
 ### Requirement: Signals are held across the exec
-**ID**: reload-signals-are-held-across-the-exec
 SIGUSR1, SIGHUP, SIGTERM and SIGINT arriving between the moment the supervisor commits to its exec and its successor's handlers SHALL NOT kill the supervisor and SHALL NOT be taken by any thread of the image being replaced: they SHALL be held across the exec and handled by the successor as the server handles them (SIGUSR1 one reload, SIGHUP ignored, SIGTERM and SIGINT a clean shutdown). Panes, shells and programs the supervisor or its successor starts SHALL NOT inherit them blocked.
 
 **Verified by**: `reload::a_sigterm_while_the_supervisor_execs_waits_for_the_successor`, `reload::signals_arriving_while_the_successor_starts_are_held_for_it`, `reload::a_sigterm_while_the_successor_starts_stops_the_server_cleanly`, `reload::a_sigint_while_the_successor_starts_stops_the_server_cleanly`, `reload::a_storm_of_reload_signals_costs_no_shell`.
@@ -357,7 +328,6 @@ SIGUSR1, SIGHUP, SIGTERM and SIGINT arriving between the moment the supervisor c
 - **THEN** the server reloads several times, keeps its pid and its pane's shell
 
 ### Requirement: A refused reload keeps the socket serving
-**ID**: reload-a-refused-reload-keeps-the-socket-serving
 When a reload is refused or fails before the handover, the Unix socket file and its lock SHALL stay in place and keep serving, so that `tilr` MUST NOT start a second server.
 
 **Verified by**: `local::a_refused_reload_keeps_the_socket_and_its_lock`; itests `UC-06B` (`uc_06b.py::a_refused_reload_keeps_the_socket_and_tilr_finds_the_same_server`).
@@ -371,7 +341,6 @@ When a reload is refused or fails before the handover, the Unix socket file and 
 - **THEN** the reload is refused, `tilr ls` lists the same panes, and a new `tilr` attaches to the same server with the same shell
 
 ### Requirement: Soft wraps carry over
-**ID**: reload-soft-wraps-carry-over
 A line soft-wrapped across the boundary between the history and the screen, and a pending wrap at the last column, SHALL be the same after a pane reload as before it.
 
 **Verified by**: unit tests `ghostty::tests::snapshot_keeps_a_line_wrapped_across_the_history_border`, `ghostty::tests::snapshot_keeps_a_pending_wrap`; `scroll::a_line_wrapped_across_the_history_border_stays_one_line_after_a_reload`.
@@ -385,7 +354,6 @@ A line soft-wrapped across the boundary between the history and the screen, and 
 - **THEN** `x` is at the start of the next row and the last cell of the first row is unchanged
 
 ### Requirement: A closing pane is still killed after a reload
-**ID**: reload-a-closing-pane-is-still-killed-after-a-reload
 A pane whose program was sent `ClosePane` and has not exited SHALL still be killed at its deadline after a reload: the pane state SHALL carry the time left and the process groups being ended.
 
 **Verified by**: `reload::a_closing_pane_is_still_killed_after_a_reload`.
@@ -395,7 +363,6 @@ A pane whose program was sent `ClosePane` and has not exited SHALL still be kill
 - **THEN** the `sleep` is killed when the deadline passes and the reconnected client gets `PaneExited` for the pane
 
 ### Requirement: Images in the history carry over
-**ID**: reload-images-in-the-history-carry-over
 A kitty graphics placement whose top row is in the history SHALL be in the same place in the history after a pane reload.
 
 **Verified by**: unit test `ghostty::tests::snapshot_keeps_an_image_scrolled_into_the_history`.
@@ -405,7 +372,6 @@ A kitty graphics placement whose top row is in the history SHALL be in the same 
 - **THEN** the first frame after the reload has the placement with the same negative top row, and scrolling back one row shows it whole
 
 ### Requirement: The cursor is where it was under origin mode
-**ID**: reload-the-cursor-is-where-it-was-under-origin-mode
 The cursor of a pane with a scrolling region, or left and right margins (`?69`), and origin mode on SHALL be on the same cell after a pane reload as before it, a pending wrap included; the left and right margins SHALL be the same too.
 
 **Verified by**: unit test `ghostty::tests::snapshot_keeps_the_cursor_under_origin_mode`; `reload::the_cursor_under_origin_mode_is_where_it_was_after_a_reload`.
@@ -419,7 +385,6 @@ The cursor of a pane with a scrolling region, or left and right margins (`?69`),
 - **THEN** the cursor is on the same cell, and text printed from there wraps at column 15 to column 5 of the next row
 
 ### Requirement: A failed exec leaves SIGPIPE ignored
-**ID**: reload-a-failed-exec-leaves-sigpipe-ignored
 When the exec of a reload fails, in the supervisor or in a pane process, the process SHALL carry on with SIGPIPE ignored as before the reload, so a later write to a pipe or socket whose reader is gone MUST fail with an error and MUST NOT kill it.
 
 **Verified by**: `reload::a_broken_pipe_after_a_failed_exec_does_not_kill_the_server`.
@@ -429,7 +394,6 @@ When the exec of a reload fails, in the supervisor or in a pane process, the pro
 - **THEN** the server keeps running, the same connection works and its pane keeps its shell
 
 ### Requirement: A stop asked for while a reload prepares its exec is not lost
-**ID**: reload-a-stop-asked-for-while-a-reload-prepares-its-exec-is-not-lost
 A SIGTERM or SIGINT arriving after the supervisor has read its events a last time and before its exec SHALL stop the server: the successor SHALL shut down cleanly (exit status 0, `shutting down` in the log), or, if the exec fails, the server itself.
 
 **Verified by**: `reload::a_sigterm_while_the_reload_prepares_its_exec_stops_the_server`.
@@ -439,7 +403,6 @@ A SIGTERM or SIGINT arriving after the supervisor has read its events a last tim
 - **THEN** the exec goes ahead, the successor logs `SIGTERM came during the reload`, exits with status 0, and the shells end
 
 ### Requirement: A child that failed to start does not hold up a reload
-**ID**: reload-a-child-that-failed-to-start-does-not-hold-up-a-reload
 A reload SHALL NOT wait for a child whose start ended in a panic: the next reload SHALL go through. If the server's threads cannot be made to hold the reload signals within 5 seconds, the reload SHALL fail with `reload failed: ... the signals cannot be held` in the log and the server SHALL carry on as before.
 
 **Verified by**: `cloud::a_panic_starting_cloudflared_does_not_hold_up_the_next_reload`.
@@ -449,7 +412,6 @@ A reload SHALL NOT wait for a child whose start ended in a panic: the next reloa
 - **THEN** the log has `resumed after reload` and no `reload failed`, and the successor starts `cloudflared` again
 
 ### Requirement: Tests explicitly release paused failpoints
-**ID**: reload-tests-explicitly-release-paused-failpoints
 With `failpoints`, each `name=pause` hit configured by `TILR_FAILPOINTS` or `TILR_FAILPOINTS_FILE` SHALL open a new Unix stream connection to `TILR_FAILPOINTS_SOCKET`, send its name and a newline, and wait for byte `r`. Time SHALL NOT release a point. Missing socket configuration, I/O failure, EOF or another byte SHALL fail the point. Without `failpoints`, these variables SHALL have no effect.
 
 **Verified by**: `reload::a_successor_is_checked_while_the_server_serves_and_then_reloaded_into`, `reload::a_runtime_named_pause_holds_a_pane_check_until_released`, `reload::a_disconnected_pause_controller_refuses_the_reload`.
@@ -471,7 +433,6 @@ With `failpoints`, each `name=pause` hit configured by `TILR_FAILPOINTS` or `TIL
 - **THEN** it SHALL run the blocking point on a blocking thread and await it
 
 ### Requirement: Replacing the executable does not request reload
-**ID**: reload-replacing-the-executable-does-not-request-reload
 Replacing the installed executable SHALL NOT trigger a reload. Only an explicit request SHALL initiate the successor checks and reload. The obsolete `--no-auto-reload` option SHALL be rejected as an unknown argument.
 
 **Verified by**: `reload::replacement_waits_for_an_explicit_request_and_keeps_the_shells`, `reload::the_obsolete_auto_reload_option_is_rejected`.
@@ -489,7 +450,6 @@ Replacing the installed executable SHALL NOT trigger a reload. Only an explicit 
 - **THEN** argument parsing rejects the unknown option
 
 ### Requirement: Installation requests reload explicitly
-**ID**: reload-installation-requests-reload-explicitly
 `tilrd reload` SHALL send `SIGUSR1` only to this user's supervisors running from that installation path, excluding pane and command processes and other installations. It SHALL exit successfully without starting a server when none is running. Update and installation SHALL use this explicit request after the atomic rename.
 
 **Verified by**: `reload::an_explicit_request_selects_only_its_installation_without_a_socket`, `reload::an_explicit_request_with_no_server_starts_nothing`, `client::deploy_reloads_a_server_on_a_custom_socket`; itests `UC-003` (`uc_003.py::installing_a_new_release_reloads_the_running_server_and_keeps_its_shells`), `UC-07C` (`uc_07c.py::deploy_installs_and_starts_tilrd_on_a_host_reached_over_ssh`).
@@ -507,7 +467,6 @@ Replacing the installed executable SHALL NOT trigger a reload. Only an explicit 
 - **THEN** it explicitly requests reload after replacing the binaries, including servers on custom sockets, and the running server keeps its shells and their state
 
 ### Requirement: Reload checks and executes the installation path
-**ID**: reload-reload-checks-and-executes-the-installation-path
 The supervisor SHALL check the executable at its installation path and exec that same path. Replacement between check and exec is an accepted risk, without locks, pinned descriptors or private copies.
 
 **Verified by**: `reload::a_second_atomic_replacement_before_exec_keeps_the_shells`.
@@ -518,7 +477,6 @@ The supervisor SHALL check the executable at its installation path and exec that
 - **AND** a successor that fails after exec follows the existing reload failure behavior
 
 ### Requirement: Reload storm verification waits for queued work
-**ID**: reload-reload-storm-verification-waits-for-queued-work
 
 A dedicated regression SHALL distinguish successor initialization from the reload queued by SIGUSR1 during restoration. The periodic storm test SHALL end with an exec-fenced signal, acknowledged by its successor as held across exec. Both tests SHALL wait for the queued reload's successor to resume before verifying the original shell, using event-controlled pauses for ordering.
 
