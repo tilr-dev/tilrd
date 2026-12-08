@@ -282,7 +282,10 @@ fn main() -> anyhow::Result<ExitCode> {
     // executable can resume from the state it would be left. Nothing is
     // logged: the answer goes to stdout.
     if let Some(state) = std::env::var_os(reload::CHECK_ENV) {
-        return Ok(reload::answer_check(|| check_resume(Path::new(&state))));
+        return Ok(reload::answer_check(|| {
+            fail::point("check-successor-before-startup")?;
+            check_resume(Path::new(&state))
+        }));
     }
 
     // A supervisor exec'd by a reload starts with SIGUSR1, SIGHUP, SIGTERM

@@ -1123,7 +1123,12 @@ pub async fn pane_before_shell_prompt(
 /// A FIFO kept open at both ends so sending a short release never waits for
 /// a reader. The command under test still blocks until we write a line.
 pub fn activity_fifo(server: &Server, name: &str) -> (PathBuf, std::fs::File) {
-    let fifo = server.dir.join(name);
+    fifo_in(&server.dir, name)
+}
+
+/// [`activity_fifo`] in `dir`, for a stand that has no server yet.
+pub fn fifo_in(dir: &Path, name: &str) -> (PathBuf, std::fs::File) {
+    let fifo = dir.join(name);
     assert!(
         Command::new("mkfifo")
             .arg(&fifo)

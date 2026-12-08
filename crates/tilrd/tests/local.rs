@@ -95,14 +95,26 @@ impl Daemon {
     /// the way: its socket takes connections before that (and before its
     /// token is written), and they are served only once it has.
     fn wait_ready(&mut self) {
-        let deadline = std::time::Instant::now() + TIMEOUT;
+        self.wait_ready_within(TIMEOUT);
+    }
+
+    /// [`Daemon::wait_ready`] with a bound that counts from the server's
+    /// first log line: until then the system is still launching the
+    /// executable (the first run of a new file can take seconds), which no
+    /// bound on the server's own startup covers. A server that exits meanwhile
+    /// is reported at once.
+    fn wait_ready_within(&mut self, bound: Duration) {
+        let mut deadline = None;
         while !self.said_ready() {
             if let Some(status) = self.child.try_wait().unwrap() {
                 panic!("tilrd exited {status}: {}", self.log_text());
             }
+            if deadline.is_none() && !self.log.lock().unwrap().is_empty() {
+                deadline = Some(std::time::Instant::now() + bound);
+            }
             assert!(
-                std::time::Instant::now() < deadline,
-                "tilrd not ready within {TIMEOUT:?}: {}",
+                deadline.is_none_or(|deadline| std::time::Instant::now() < deadline),
+                "tilrd not ready within {bound:?} of starting: {}",
                 self.log_text()
             );
             std::thread::sleep(Duration::from_millis(20));
@@ -833,12 +845,42 @@ fn wait_logged(daemon: &Daemon, needle: &str) {
     }
 }
 
+/// An executable the system is slow to launch must not eat the time the
+/// server has to start: the stand holds it before it runs, for longer than the
+/// bound, and the bound counts from its first log line.
+#[test]
+fn the_time_to_launch_a_server_is_not_the_time_it_has_to_start() {
+    const BOUND: Duration = Duration::from_secs(1);
+    let scratch = Scratch::new();
+    let real = scratch.0.join("tilrd-real");
+    link_executable(&real);
+    let (gate, mut release) = fifo_in(&scratch.0, "launch-gate");
+    let launcher = scratch.0.join("tilrd");
+    std::fs::write(
+        &launcher,
+        format!(
+            "#!/bin/sh\nread _ < '{}'\nexec '{}' \"$@\"\n",
+            gate.display(),
+            real.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut daemon = Daemon::spawn_exe(&launcher, &scratch.0, &[]);
+    let held = std::thread::spawn(move || {
+        std::thread::sleep(BOUND + BOUND / 2);
+        release_activity_fifo(&mut release);
+    });
+    daemon.wait_ready_within(BOUND);
+    held.join().unwrap();
+}
+
 #[test]
 fn a_server_on_its_socket_alone_does_not_reload_into_one_that_cannot_take_it() {
     // An older tilrd reads the same state but knows nothing of the socket.
     let scratch = Scratch::new();
     let exe = scratch.0.join("tilrd");
-    std::fs::copy(env!("CARGO_BIN_EXE_tilrd"), &exe).unwrap();
+    link_executable(&exe);
     let mut daemon = Daemon::spawn_env(
         &exe,
         &scratch.0,
@@ -871,7 +913,7 @@ fn a_server_on_its_socket_alone_does_not_reload_into_one_that_cannot_take_it() {
 fn a_server_with_a_port_does_not_reload_into_one_that_cannot_take_its_socket() {
     let scratch = Scratch::new();
     let exe = scratch.0.join("tilrd");
-    std::fs::copy(env!("CARGO_BIN_EXE_tilrd"), &exe).unwrap();
+    link_executable(&exe);
     let mut daemon = Daemon::spawn_env(
         &exe,
         &scratch.0,
