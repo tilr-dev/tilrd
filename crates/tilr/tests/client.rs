@@ -62,7 +62,7 @@ impl HeldLaunch {
         // Written by a child: this multithreaded process holds no writer that
         // a concurrent fork could leak into an exec of the script.
         let script = format!(
-            "#!/bin/sh\nread -r _ < '{}'\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\nread -r word < '{}'\n[ \"$word\" = go ] || exit 1\nexec '{}' \"$@\"\n",
             fifo.display(),
             real.display()
         );
@@ -83,8 +83,29 @@ impl HeldLaunch {
             .write(true)
             .open(&self.fifo)
             .unwrap()
-            .write_all(b"\n")
+            .write_all(b"go\n")
             .unwrap();
+    }
+
+    /// End every launch still held under `bin` instead of running it: a test
+    /// that fails before its release must not leave the script waiting.
+    /// Opened for reading too, so that it does not wait for a launch.
+    fn stop_all(bin: &Path) {
+        let Ok(entries) = std::fs::read_dir(bin) else {
+            return;
+        };
+        for path in entries.flatten().map(|entry| entry.path()) {
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "hold")
+            {
+                let fifo = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path);
+                let _ = fifo.and_then(|mut fifo| fifo.write_all(b"stop\n"));
+            }
+        }
     }
 }
 
@@ -312,6 +333,7 @@ impl Machine {
 
 impl Drop for Machine {
     fn drop(&mut self) {
+        HeldLaunch::stop_all(&self.dir.join("bin"));
         self.owner.close();
         if std::thread::panicking() {
             eprintln!("--- tilrd.log ---\n{}", self.log());
