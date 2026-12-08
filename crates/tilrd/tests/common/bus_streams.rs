@@ -3,8 +3,6 @@
 //!
 //! Owner: `bus-streams-events`.
 
-use std::time::Duration;
-
 use bytes::Bytes;
 use tilr_bus::bus::{Call, Credit, envelope::Msg, reply};
 
@@ -45,37 +43,6 @@ pub fn error_of(msg: &Msg) -> Option<(u64, String, String)> {
     }
 }
 
-/// Chunk payload bytes per stream id that reach `raw` until nothing comes for
-/// `quiet`; anything but a chunk fails.
-pub async fn chunks_until_quiet(raw: &mut Raw, quiet: Duration) -> Vec<(u64, usize)> {
-    bounded("waiting for the raw chunk stream to go quiet", async {
-        let mut seen: Vec<(u64, usize)> = Vec::new();
-        while let Some(msg) = raw.recv_within(quiet).await {
-            match msg {
-                Msg::Chunk(chunk) => add(&mut seen, chunk.id, chunk.payload.len()),
-                other => panic!("expected a chunk, got {other:?}"),
-            }
-        }
-        seen
-    })
-    .await
-}
-
-/// Add `bytes` to the count of `id`.
-pub fn add(seen: &mut Vec<(u64, usize)>, id: u64, bytes: usize) {
-    match seen.iter_mut().find(|(seen_id, _)| *seen_id == id) {
-        Some((_, count)) => *count += bytes,
-        None => seen.push((id, bytes)),
-    }
-}
-
-/// The count of `id` in `seen`.
-pub fn count(seen: &[(u64, usize)], id: u64) -> usize {
-    seen.iter()
-        .find(|(seen_id, _)| *seen_id == id)
-        .map_or(0, |(_, count)| *count)
-}
-
 /// `tilrd_bus_events_dropped_total{subject}` from `GET /metrics`; 0 when absent.
 pub async fn events_dropped(server: &BusServer, subject: &str) -> u64 {
     let url = format!("/metrics?token={}", server.token());
@@ -87,26 +54,6 @@ pub async fn events_dropped(server: &BusServer, subject: &str) -> u64 {
     assert_eq!(status, 200, "{text}");
     let series = format!("tilrd_bus_events_dropped_total{{subject=\"{subject}\"}}");
     sample(&text, &series).map_or(0, |value| value as u64)
-}
-
-/// Wait up to [`TIMEOUT`] for `pick` to take an envelope `raw` receives, failing
-/// on any `skip` does not let pass.
-pub async fn expect<T>(
-    raw: &mut Raw,
-    mut pick: impl FnMut(&Msg) -> Option<T>,
-    skip: impl Fn(&Msg) -> bool,
-) -> T {
-    let deadline = tokio::time::Instant::now() + TIMEOUT;
-    loop {
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let Some(msg) = raw.recv_within(left).await else {
-            panic!("closed or nothing in time");
-        };
-        if let Some(found) = pick(&msg) {
-            return found;
-        }
-        assert!(skip(&msg), "unexpected {msg:?}");
-    }
 }
 
 /// A `Chunk` of `bytes` bytes on the hop `hop`.
