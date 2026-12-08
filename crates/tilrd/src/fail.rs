@@ -24,9 +24,8 @@
 //! Release `supervisor-resume` and `pane-resume*` before the successor check's
 //! `CHECK_TIMEOUT` (10 seconds), which terminates that check even while paused.
 //!
-//! `point` blocks its calling thread, with no timeout. In a Tokio task that
-//! must leave the runtime responsive, use an owned name on a blocking thread:
-//! `tokio::task::spawn_blocking(move || fail::point(&name)).await??`.
+//! `point` blocks its calling thread, with no timeout. In a Tokio task, use
+//! `point_async` to look up the action and run it on a blocking thread if set.
 //! Do not hold a lock needed by the test or other tasks across the pause.
 //! Aborting that task does not cancel its blocking thread: the controller
 //! must release or close the connection (or terminate the test process).
@@ -43,7 +42,10 @@ use anyhow::Result;
 /// failure must fail the operation rather than silently advance its ordering.
 #[cfg(feature = "failpoints")]
 pub async fn point_async(name: String) {
-    tokio::task::spawn_blocking(move || point(&name))
+    let Some(action) = action(&name) else {
+        return;
+    };
+    tokio::task::spawn_blocking(move || run_action(&name, &action))
         .await
         .expect("failpoint task panicked")
         .expect("failpoint failed");
@@ -80,19 +82,25 @@ pub fn armed(name: &str) -> bool {
 
 #[cfg(feature = "failpoints")]
 pub fn point(name: &str) -> Result<()> {
-    let action = action(name);
-    match action.as_deref() {
-        None => Ok(()),
-        Some("error") => anyhow::bail!("failpoint {name}"),
-        Some("pause") => pause(name),
-        Some("panic") => panic!("failpoint {name}"),
-        Some("exit") => std::process::exit(1),
-        Some("kill") => {
+    let Some(action) = action(name) else {
+        return Ok(());
+    };
+    run_action(name, &action)
+}
+
+#[cfg(feature = "failpoints")]
+fn run_action(name: &str, action: &str) -> Result<()> {
+    match action {
+        "error" => anyhow::bail!("failpoint {name}"),
+        "pause" => pause(name),
+        "panic" => panic!("failpoint {name}"),
+        "exit" => std::process::exit(1),
+        "kill" => {
             // SAFETY: kill has no memory-safety preconditions.
             unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
             unreachable!("killed")
         }
-        Some(action) => match action.strip_prefix("sleep:").map(str::parse) {
+        action => match action.strip_prefix("sleep:").map(str::parse) {
             Some(Ok(ms)) => {
                 // A test waits for this line to act while the process sleeps.
                 tracing::info!("failpoint {name}: sleeping {ms} ms");
