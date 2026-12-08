@@ -20,6 +20,9 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 EXIT_DEADLINE = 30
+# How long the fixture may stay silent before READY. Each step of it (copy,
+# start, open a pane) reports progress and is bounded by the fixture's own waits,
+# so the total, which grows with the load of the machine, is not bounded here.
 READY_DEADLINE = 30
 CHILD = re.compile(rb"TILR_STAND_CHILD pid=(\d+)\n")
 READY = re.compile(rb"TILR_STAND_READY pid=(\d+)\n")
@@ -48,16 +51,13 @@ def build_fixture():
 
 
 def ready_pid(process):
-    """Read the fixture's confirmed-ready event; deadline only bounds a failure."""
-    deadline = time.monotonic() + READY_DEADLINE
+    """Read the fixture's confirmed-ready event; the deadline only bounds a
+    failure: it runs from the last output of the fixture, not from its launch."""
     output = bytearray()
     while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise RuntimeError(f"fixture did not report READY within {READY_DEADLINE} seconds")
-        readable, _, _ = select.select([process.stdout], [], [], remaining)
+        readable, _, _ = select.select([process.stdout], [], [], READY_DEADLINE)
         if not readable:
-            raise RuntimeError(f"fixture did not report READY within {READY_DEADLINE} seconds")
+            raise RuntimeError(f"fixture silent for {READY_DEADLINE} seconds before READY")
         chunk = os.read(process.stdout.fileno(), 4096)
         if not chunk:
             raise RuntimeError(f"fixture exited before READY: {output.decode(errors='replace')}")

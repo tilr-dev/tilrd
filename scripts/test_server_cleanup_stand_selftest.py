@@ -29,6 +29,34 @@ class ReadyEventTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "ready PID 12345 is not alive"):
                 stand.ready_pid(process)
 
+    def test_a_slow_start_with_progress_is_not_a_missing_ready(self):
+        # A fake clock: each wait for the fixture's next line takes 20 s of the
+        # 30 s deadline, and the whole start takes 80 s. Only silence is late.
+        process = Mock(pid=123)
+        clock = [0.0]
+        waits = []
+
+        def select_with_clock(readable, _w, _x, timeout):
+            self.assertEqual(timeout, stand.READY_DEADLINE)
+            waits.append(clock[0])
+            clock[0] += 20
+            return readable, [], []
+
+        with patch.object(stand.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(stand.select, "select", side_effect=select_with_clock), \
+                patch.object(stand.os, "read", side_effect=[
+                    b"TILR_STAND_PROGRESS started\n", b"TILR_STAND_PROGRESS copied\n",
+                    b"TILR_STAND_PROGRESS server ready\n", b"TILR_STAND_READY pid=12345\n",
+                ]), patch.object(stand.os, "getpgid", return_value=process.pid):
+            self.assertEqual(stand.ready_pid(process), 12345)
+        self.assertGreater(clock[0], stand.READY_DEADLINE)
+
+    def test_silence_is_not_a_ready(self):
+        process = Mock(pid=123)
+        with patch.object(stand.select, "select", return_value=([], [], [])):
+            with self.assertRaisesRegex(RuntimeError, "silent for"):
+                stand.ready_pid(process)
+
     def test_pid_split_across_pipe_reads(self):
         process = Mock(pid=123)
         with patch.object(stand.select, "select", return_value=([process.stdout], [], [])), \
