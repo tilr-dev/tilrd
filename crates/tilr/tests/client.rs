@@ -1249,6 +1249,8 @@ enum Serve {
     CloseOnKey,
     /// Hello, then it closes on `ListPanes` without answering.
     CloseOnListPanes,
+    /// Hello and the pane list, then it closes on Subscribe without a frame.
+    CloseOnSubscribe,
     /// Accepts and says nothing, not even the WebSocket handshake.
     Silent,
     /// Keep the connection open but never acknowledge keys.
@@ -1262,6 +1264,8 @@ enum Serve {
 struct FakeServer {
     url: String,
     accepted: std::sync::Arc<AtomicU32>,
+    /// When it accepted each connection, in order.
+    accepted_at: std::sync::mpsc::Receiver<Instant>,
     /// The text of the keys it was sent.
     keys: std::sync::mpsc::Receiver<String>,
     subscriptions: std::sync::mpsc::Receiver<(usize, u32, u32)>,
@@ -1276,10 +1280,12 @@ impl FakeServer {
         let (key_tx, keys) = std::sync::mpsc::channel();
         let (size_tx, subscriptions) = std::sync::mpsc::channel();
         let (finalize_tx, finalized) = std::sync::mpsc::channel();
+        let (at_tx, accepted_at) = std::sync::mpsc::channel();
         let counter = accepted.clone();
         std::thread::spawn(move || {
             for (n, stream) in listener.incoming().enumerate() {
                 let Ok(stream) = stream else { return };
+                let _ = at_tx.send(Instant::now());
                 let serve = script[n.min(script.len() - 1)];
                 counter.fetch_add(1, Ordering::SeqCst);
                 let keys = key_tx.clone();
@@ -1293,6 +1299,7 @@ impl FakeServer {
         Self {
             url,
             accepted,
+            accepted_at,
             keys,
             subscriptions,
             finalized,
@@ -1383,6 +1390,9 @@ fn fake_connection(
                 } else {
                     Ok(())
                 }
+            }
+            client_message::Msg::Subscribe(_) if matches!(serve, Serve::CloseOnSubscribe) => {
+                return;
             }
             client_message::Msg::Subscribe(_) => {
                 let _ = sizes.send((number, cols, rows));
@@ -1553,6 +1563,39 @@ fn an_error_right_after_a_reconnect_is_retried() {
     terminal.expect("[detached from pane");
     assert!(terminal.child.wait().unwrap().success());
     assert_eq!(server.accepted(), 3);
+}
+
+// @spec tilr-cli/reconnect-backoff-reset
+#[test]
+fn a_server_closing_on_subscribe_is_retried_with_backoff() {
+    let machine = Machine::new();
+    let mut script = vec![Serve::ThenClose];
+    script.extend([Serve::CloseOnSubscribe; 4]);
+    script.push(Serve::Fully);
+    let server = FakeServer::start(script);
+    let mut terminal = attach_to_fake(&machine, &server);
+    terminal.expect("fake screen 6");
+    let at: Vec<Instant> = server.accepted_at.try_iter().collect();
+    assert_eq!(at.len(), 6);
+    // No frame came on connections 2 to 5, so each loss is a failed attempt:
+    // the waits after them double from 0.1 s. A wait only adds to a gap.
+    for (n, wait_ms) in [(2, 100), (3, 200), (4, 400), (5, 800)] {
+        let gap = at[n] - at[n - 1];
+        assert!(
+            gap >= Duration::from_millis(wait_ms),
+            "connection {} came {gap:?} after the one before",
+            n + 1
+        );
+    }
+    // The same attempt counter as refused connections, not reset in between.
+    assert!(
+        terminal.seen.contains("reconnecting… (attempt 4;"),
+        "{:?}",
+        terminal.seen
+    );
+    terminal.write("\x1dd");
+    terminal.expect("[detached from pane");
+    assert!(terminal.child.wait().unwrap().success());
 }
 
 #[test]
