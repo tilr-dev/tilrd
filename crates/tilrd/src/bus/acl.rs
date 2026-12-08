@@ -4778,6 +4778,7 @@ mod tests {
 
     #[test]
     fn descheduling_does_not_deny_a_valid_request() {
+        let _clock = lock(&CLOCK_LOCK);
         let mut f = fixture("s");
         let token = f
             .acl
@@ -4814,6 +4815,7 @@ mod tests {
 
     #[test]
     fn token_checks_exceeding_the_step_budget_are_denied() {
+        let _clock = lock(&CLOCK_LOCK);
         let f = fixture("s");
         let token = minted(&f, &rights(|r| r.call = strings(&["test.*"])));
         let predicates = ["kind(\"call\")"; MAX_CHECK_PREDICATES].join(", ");

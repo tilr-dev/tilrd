@@ -1393,8 +1393,9 @@ and may do only what its token lists (least privilege; design R1-R9 in
   makes a decision costly; a decision makes at most 1000 facts in 100 iterations and 1000
   steps (predicate matches and expression operations). Exceeding a work budget produces
   `denied` with `authorization limit reached`. Descheduling leaves the work budgets
-  unchanged. Any authorization error is a denial. A call whose `target` is over 512 bytes is `denied` unread (no participant has
-  such a name); audit lines show at most 128 bytes of a target. Decisions are cached for 1 s,
+  unchanged. Any authorization error is a denial. A call whose `target` is over 512 bytes
+  is `denied` unread (no participant has such a name). Audit lines show at most 128 bytes
+  of a target. Decisions are cached for 1 s,
   keyed by a SHA-256 of the request (a revocation drops those of the tokens it ends, a
   rotation all), with up to 1024 parsed tokens cached until rotation.
 - **Audit.** `bus audit:` lines on the log target `tilrd::bus::audit`: every denial (who, the
