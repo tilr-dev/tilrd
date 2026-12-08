@@ -444,7 +444,9 @@ async fn socks_sessions_run_side_by_side_with_the_terminal() {
 async fn the_socks_path_is_not_served_on_the_unix_socket() {
     for enabled in [false, true] {
         let dir = Server::scratch_dir();
-        let socket = std::env::temp_dir().join(format!("tilr-socks-{}.sock", PaneId::new_v4()));
+        // In a directory of the test's own: one in a shared /tmp is served
+        // in a directory under it (see `tilr_proto::local::mapped_socket`).
+        let socket = dir.join("socks.sock");
         let mut args = vec!["--socket", socket.to_str().unwrap()];
         if enabled {
             args.push("--socks");
