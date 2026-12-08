@@ -589,16 +589,21 @@ pub fn run(options: Options) -> Result<()> {
             // The handlers are in place before anything else can happen;
             // then come the signals held across the exec that started this
             // process, if one did.
+            #[cfg(feature = "failpoints")]
+            reload::prepare_startup_signal_gate()?;
             crate::fail::point("supervisor-before-signals")?;
             use tokio::signal::unix::{SignalKind, signal};
-            let term = signal(SignalKind::terminate()).context("install SIGTERM handler")?;
-            let int = signal(SignalKind::interrupt()).context("install SIGINT handler")?;
-            let usr1 = signal(SignalKind::user_defined1()).context("install SIGUSR1 handler")?;
-            let hup = signal(SignalKind::hangup()).context("install SIGHUP handler")?;
+            let ((term, int, usr1, hup), held) = reload::install_runtime_signals(|| {
+                Ok((
+                    signal(SignalKind::terminate()).context("install SIGTERM handler")?,
+                    signal(SignalKind::interrupt()).context("install SIGINT handler")?,
+                    signal(SignalKind::user_defined1()).context("install SIGUSR1 handler")?,
+                    signal(SignalKind::hangup()).context("install SIGHUP handler")?,
+                ))
+            })?;
             tokio::spawn(shutdown_signal(term, int, events_tx.clone()));
             tokio::spawn(reload_signal(usr1, events_tx.clone()));
             tokio::spawn(hangup_signal(hup));
-            let held = reload::take_held_record();
             let during = if state.is_some() {
                 "during the reload"
             } else {

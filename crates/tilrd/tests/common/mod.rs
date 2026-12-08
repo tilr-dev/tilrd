@@ -441,6 +441,7 @@ impl Server {
             .env_remove("TILR_TEST_TIME_FILE")
             .env_remove("TILR_TEST_FRAME_STAGE_TIME_FILE")
             .env_remove("TILR_TEST_STATE_FORMATS_STARTUP")
+            .env_remove("TILR_TEST_STARTUP_SIGNAL_GATE")
             // No real clipboard for the shims to fall back to, and no shell
             // startup file.
             .env_remove("DISPLAY")

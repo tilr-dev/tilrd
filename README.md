@@ -1724,7 +1724,10 @@ Integration test servers use an internal ownership connection
 (`TILR_TEST_OWNER_SOCKET`) independent of their command socket. The harness registers
 a process exit watcher before acknowledging startup. Closing ownership, including
 when the test process receives SIGTERM or SIGKILL, requests normal shutdown of the
-server and its panes. Executable reloads reconnect to the same owner.
+server and its panes. Executable reloads reconnect to the same owner. During startup
+the signal thread finishes any in-flight recorder before tilrd swaps handlers
+and reads the recorded signals. This preserves a shutdown request even if
+the owner closes just as tilrd installs its runtime handlers.
 
 The normal `cleanup_stand` integration test runs panic, startup panic, signal and
 controlled timeout cases against both original and copied executables. To select

@@ -479,6 +479,57 @@ pub fn serve_signals() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Switch from the startup recorder to the runtime handlers. An old handler
+/// may already be running on the signal thread when its disposition changes.
+/// Block delivery and wait for that handler to finish before draining its record.
+pub fn install_runtime_signals<T>(install: impl FnOnce() -> Result<T>) -> Result<(T, HeldSignals)> {
+    crate::fail::point("supervisor-hold-startup-signals")?;
+    hold_everywhere()?;
+    let installed = install();
+    let held = take_held_record();
+    release_everywhere();
+    Ok((installed?, held))
+}
+
+#[cfg(feature = "failpoints")]
+static STARTUP_SIGNAL_GATE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// Prepare a single-use signal-safe rendezvous before the startup failpoint.
+#[cfg(feature = "failpoints")]
+pub fn prepare_startup_signal_gate() -> Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::{OnceLock, atomic::Ordering};
+
+    static GATE: OnceLock<UnixStream> = OnceLock::new();
+    if let Some(path) = std::env::var_os("TILR_TEST_STARTUP_SIGNAL_GATE") {
+        let socket = UnixStream::connect(path)?;
+        socket.set_read_timeout(Some(Duration::from_secs(20)))?;
+        socket.set_write_timeout(Some(Duration::from_secs(20)))?;
+        let fd = socket.as_raw_fd();
+        GATE.set(socket)
+            .expect("initialize the startup signal gate once");
+        STARTUP_SIGNAL_GATE.store(fd, Ordering::Release);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "failpoints")]
+fn pause_startup_sigterm() {
+    use std::sync::atomic::Ordering;
+    let fd = STARTUP_SIGNAL_GATE.swap(-1, Ordering::Acquire);
+    if fd >= 0 {
+        let mut release = 0u8;
+        // SAFETY: the static gate owns the descriptor for the whole process.
+        // The handler only uses async-signal-safe syscalls with valid buffers.
+        unsafe {
+            if libc::write(fd, b"s".as_ptr().cast(), 1) == 1 {
+                libc::read(fd, (&mut release as *mut u8).cast(), 1);
+            }
+        }
+    }
+}
+
 /// Before an exec in place: have no thread of this process take [`HELD`],
 /// so that what comes waits for the successor. Undone by
 /// [`release_everywhere`], also when this fails: after [`HOLD_TIMEOUT`],
@@ -599,6 +650,10 @@ extern "C" fn record_held(signal: libc::c_int) {
     use std::sync::atomic::Ordering;
     if HELD_TAKEN.load(Ordering::Relaxed) {
         return;
+    }
+    #[cfg(feature = "failpoints")]
+    if signal == libc::SIGTERM {
+        pause_startup_sigterm();
     }
     if let Some(at) = HELD.iter().position(|&held| held == signal) {
         HELD_CAME[at].store(true, Ordering::Relaxed);
