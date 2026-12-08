@@ -1559,7 +1559,10 @@ async fn a_storm_of_reload_signals_costs_no_shell() {
         .wait_log("the sentinel's queued reload did not finish", |log| {
             let Some(fence) = log
                 .iter()
-                .rposition(|line| line.contains("failpoint reload-exec: released"))
+                .enumerate()
+                .filter(|(_, line)| line.contains("failpoint reload-exec: released"))
+                .nth(1)
+                .map(|(index, _)| index)
             else {
                 return false;
             };
