@@ -8,6 +8,7 @@ installation paths and genuine executable replacement.
 ## Requirements
 
 ### Requirement: Warm executable installations
+**ID**: test-executable-stand-warm-executable-installations
 Reload and update tests SHALL hardlink private installations to two reusable
 inodes. Once per test binary, the harness SHALL warm the original and each new inode
 with successful `--version`, reusing the original inode on the same filesystem or copying
@@ -39,6 +40,7 @@ harness SHALL remove exited processes' pairs and preserve live processes' pairs.
 **Verified by**: `reload::warm_executables_do_not_accumulate_between_processes`.
 
 ### Requirement: Compatibility probes distinguish launch admission from execution
+**ID**: test-executable-stand-compatibility-probes-distinguish-launch-admission-from-execution
 With `failpoints`, explicitly opted-in compatibility probes SHALL wait for a
 successor startup event before starting the ten-second execution deadline.
 Execution, stdout collection, and exit SHALL remain bounded by that deadline.
