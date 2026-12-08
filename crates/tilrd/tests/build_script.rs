@@ -1,4 +1,13 @@
-include!("../../build-support/build_script_tests.rs");
+#[path = "../../build-support/build_script_tests.rs"]
+mod build_script_tests;
+
+use std::path::Path;
+use std::process::Command;
+
+#[test]
+fn every_watched_file_exists_and_the_git_head_is_watched() {
+    build_script_tests::assert_git_head_is_watched_and_watched_files_exist();
+}
 
 #[test]
 fn release_builds_cannot_trust_the_debug_fixture_key() {

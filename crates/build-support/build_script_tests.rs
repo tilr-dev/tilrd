@@ -1,7 +1,7 @@
-// The build script must watch only files that exist: cargo treats a missing
-// `rerun-if-changed` path as changed, so the crate is rebuilt on every
-// `cargo build`. A git worktree has a `.git` file instead of a directory,
-// which is why the git files are resolved with `git rev-parse --git-path`.
+//! The build script must watch only files that exist: cargo treats a missing
+//! `rerun-if-changed` path as changed, so the crate is rebuilt on every
+//! `cargo build`. A git worktree has a `.git` file instead of a directory,
+//! which is why the git files are resolved with `git rev-parse --git-path`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -47,8 +47,7 @@ fn git_path(name: &str) -> Option<PathBuf> {
     std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join(path)).ok()
 }
 
-#[test]
-fn every_watched_file_exists_and_the_git_head_is_watched() {
+pub fn assert_git_head_is_watched_and_watched_files_exist() {
     let watched = watched_paths();
     for path in &watched {
         assert!(
