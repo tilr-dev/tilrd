@@ -64,8 +64,8 @@ def load_registry() -> dict:
         sys.exit(1)
 
 
-class PreviousCoverageError(Exception):
-    """The fallback coverage.json exists but cannot be read."""
+class CoverageInputError(Exception):
+    """An input file for coverage generation cannot be read."""
 
 
 def last_run(path: Path, coverage_path: Path) -> tuple[dict, dict]:
@@ -78,18 +78,37 @@ def last_run(path: Path, coverage_path: Path) -> tuple[dict, dict]:
             return status, previous["generated_from"].get("last_run") or {}
         except (OSError, json.JSONDecodeError, KeyError, TypeError, AttributeError) as e:
             reason = f"missing key {e}" if isinstance(e, KeyError) else str(e)
-            raise PreviousCoverageError(f"cannot read previous coverage.json at {coverage_path}: {reason}; "
-                                        "delete it or pass --report PATH") from e
-    report = json.loads(path.read_text())
-    status: dict[str, str] = {}
-    for t in report["tests"]:
-        if t["kind"] == "scenario":
-            # With --repeat a case runs more than once: the worst outcome counts.
-            case_id = t["id"].removeprefix("scenario:")
-            if status.get(case_id) in (None, "PASS"):
-                status[case_id] = t["status"]
+            raise CoverageInputError(f"cannot read previous coverage.json at {coverage_path}: {reason}; "
+                                     "delete it or pass --report PATH") from e
+    try:
+        report = json.loads(path.read_text(encoding="utf-8"))
+        tests = report["tests"]
+        if not isinstance(tests, list):
+            raise ValueError("tests must be an array")
+        status: dict[str, str] = {}
+        for test in tests:
+            kind = test["kind"]
+            if not isinstance(kind, str):
+                raise ValueError("test kind must be a string")
+            if kind == "scenario":
+                test_id, outcome = test["id"], test["status"]
+                if not isinstance(test_id, str) or not isinstance(outcome, str):
+                    raise ValueError("scenario id and status must be strings")
+                # With --repeat a case runs more than once: the worst outcome counts.
+                case_id = test_id.removeprefix("scenario:")
+                if status.get(case_id) in (None, "PASS"):
+                    status[case_id] = outcome
+        started = report.get("started")
+        counts = report.get("counts")
+        if started is not None and not isinstance(started, str):
+            raise ValueError("started must be a string")
+        if counts is not None and not isinstance(counts, dict):
+            raise ValueError("counts must be an object")
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        reason = f"missing key {e}" if isinstance(e, KeyError) else str(e)
+        raise CoverageInputError(f"cannot read report.json at {path}: {reason}") from e
     args = path.parent / "args.txt"
-    meta = {"started": report.get("started"), "commit": report.get("commit"), "counts": report.get("counts"),
+    meta = {"started": started, "commit": report.get("commit"), "counts": counts,
             "args": args.read_text().strip() if args.exists() else None,
             "path": str(path.resolve().parent.relative_to(REPO)) if path.resolve().is_relative_to(REPO) else str(path)}
     return status, meta
@@ -198,7 +217,7 @@ def main() -> int:
     try:
         status, meta = last_run(args.report or ITESTS / "results" / "latest" / "report.json",
                                 args.out / "coverage.json")
-    except PreviousCoverageError as e:
+    except CoverageInputError as e:
         ap.error(str(e))
     data = build(registry, specs, status, meta)
     args.out.mkdir(parents=True, exist_ok=True)
