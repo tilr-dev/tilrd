@@ -182,8 +182,10 @@ remove_empty_dirs() {
   done
 }
 remove_leftovers() {
+  busy=
   for old in "$bin"/.tilr-deploy.*; do
     [ -d "$old" ] && [ ! -L "$old" ] || continue
+    [ "$old" != "$tmp" ] || continue
     suffix=${old##*/.tilr-deploy.}
     case "$suffix" in
       *.*)
@@ -191,11 +193,18 @@ remove_leftovers() {
         case "$owner" in
           ''|0*|*[!0-9]*) continue ;;
         esac
-        if kill -0 "$owner" 2>/dev/null; then continue; fi
+        if kill -0 "$owner" 2>/dev/null; then
+          busy=1
+          continue
+        fi
         ;;
     esac
     rm -rf "$old"
   done
+  if [ -n "$busy" ]; then
+    echo 'another tilr deploy is running' >&2
+    return 1
+  fi
 }
 restore_service() {
   # Stop a newly started job before changing the service definition or binaries.
@@ -250,9 +259,9 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 mkdir -p "$bin"
-remove_leftovers
-# Include the owner in the name as soon as the staging directory exists.
+# Publish our staging directory before looking for concurrent installers.
 tmp=$(mktemp -d "$bin/.tilr-deploy.$$.XXXXXXXX")
+remove_leftovers
 cat > "$tmp/archive.tar.gz"
 mkdir "$tmp/release"
 for name in tilr tilrd; do
@@ -285,7 +294,9 @@ if [ -n '@SERVICE@' ]; then
       service_kind=launchd
       service_path="$HOME/Library/LaunchAgents/sh.tilr.tilrd.plist"
       launch_job="gui/$(id -u)/sh.tilr.tilrd"
-      if launchctl print "$launch_job" >/dev/null 2>&1; then service_active=1; fi
+      if launchctl print "$launch_job" 2>/dev/null | grep -Eq '^[[:space:]]*pid = [1-9][0-9]*$'; then
+        service_active=1
+      fi
       ;;
     *)
       service_path="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/tilr.service"

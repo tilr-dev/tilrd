@@ -560,7 +560,7 @@ When the server closes an attached `tilr`'s connection with close code 4000 (`su
 
 #### Scenario: An interrupted deployment leaves staging files
 - **WHEN** a later deploy finds staging directories from an interrupted deployment
-- **THEN** it removes the abandoned staging directories and preserves staging directories owned by running installers
+- **THEN** it removes abandoned staging directories, preserves staging directories owned by running installers, and exits non-zero before changing the installation if another installer is still running
 
 ### Requirement: Internal release fetching for deploy
 **ID**: tilr-cli-internal-release-fetching-for-deploy

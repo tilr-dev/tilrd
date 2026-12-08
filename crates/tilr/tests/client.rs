@@ -1967,21 +1967,20 @@ fn deploy_removes_staging_left_by_an_interrupted_install() {
         b"#!/bin/sh\ncase \"$1\" in --version) echo 'tilr 9.9.9';; token) echo token;; esac\n",
         b"#!/bin/sh\necho 'tilrd 9.9.9'\n",
     );
-    let output = machine
-        .command(&[
-            "deploy",
-            "--archive",
-            archive.to_str().unwrap(),
-            "user@host",
-        ])
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let deploy = || {
+        machine
+            .command(&[
+                "deploy",
+                "--archive",
+                archive.to_str().unwrap(),
+                "user@host",
+            ])
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap()
+    };
+    let output = deploy();
+    assert!(!output.status.success());
     assert!(
         !stale.exists(),
         "deploy left the interrupted install behind"
@@ -1989,6 +1988,15 @@ fn deploy_removes_staging_left_by_an_interrupted_install() {
     assert!(
         active.is_dir(),
         "deploy removed a live install's staging directory"
+    );
+    assert!(!installed.join("tilr").exists());
+    assert!(!installed.join("tilrd").exists());
+    std::fs::remove_dir(&active).unwrap();
+    let output = deploy();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 
