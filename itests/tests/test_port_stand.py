@@ -1,4 +1,4 @@
-"""Run in an isolated namespace: python3 -m unittest discover -s itests/tests."""
+"""Run in an isolated namespace: the docker command of itests/README.md, "Occupied-port stand"."""
 
 import errno
 import os
