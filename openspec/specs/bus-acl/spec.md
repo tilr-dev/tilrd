@@ -305,13 +305,17 @@ Concurrent revocations SHALL all be kept in `bus-revoked`. A revocation file tha
 
 ### Requirement: Authorization fails closed and is bounded
 **ID**: bus-acl-authorization-fails-closed-and-is-bounded
-Any failure to decide (over 1000 facts, 100 iterations or 1000 steps, over the 50 ms wall-clock backstop, a parse or signature error) MUST make the call `denied` (`authorization limit reached` or the error). A repeated decision SHALL be answered from a cache for at most 1 s; a denial by the wall-clock backstop MUST NOT be cached. A revocation SHALL drop the cached decisions of the tokens it ends; a key rotation and `bus.reload_config` the whole cache.
+The authorizer MUST bound each decision to 1000 facts, 100 iterations and 1000 steps. A run-limit, parse or signature error MUST produce `denied` (`authorization limit reached` for run limits). Descheduling alone MUST NOT change the decision. Repeated decisions SHALL be cached for at most 1 s. A revocation SHALL drop cached decisions of the tokens it ends. Key rotation and `bus.reload_config` SHALL clear the entire cache.
 
-**Verified by**: `bus_acl::a_revocation_clears_cached_decisions`, `supervisor::bus::acl::tests::a_timeout_is_denied_and_never_cached`, `supervisor::bus::acl::tests::a_revocation_keeps_the_decisions_of_other_tokens`.
+**Verified by**: `bus_acl::a_revocation_clears_cached_decisions`, `supervisor::bus::acl::tests::descheduling_does_not_deny_a_valid_request`, `supervisor::bus::acl::tests::token_checks_exceeding_the_step_budget_are_denied`, `supervisor::bus::acl::tests::a_revocation_keeps_the_decisions_of_other_tokens`.
+
+#### Scenario: Authorization is descheduled mid-decision
+- **WHEN** a valid request is paused during Datalog evaluation for longer than 50 ms
+- **THEN** it is allowed if the checks and policies pass within the work budgets
 
 #### Scenario: The backstop ends a decision
-- **WHEN** a machine is so loaded that the wall-clock backstop ends a decision
-- **THEN** the call is `denied` with `authorization limit reached`, nothing is cached, and the same call is decided afresh next time
+- **WHEN** accepted token blocks contain checks that exceed the decision's Datalog step budget
+- **THEN** the request is denied with `authorization limit reached`
 
 ### Requirement: A call's target is bounded before it is decided
 **ID**: bus-acl-a-call-s-target-is-bounded-before-it-is-decided
