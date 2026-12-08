@@ -262,6 +262,14 @@ A client observing a handshake refusal SHALL accept WebSocket Ping and Pong cont
 - **THEN** the client accepts the control frame and continues waiting for closure
 - **AND** the connection closes without another application message
 
+### Requirement: Anonymous resize updates pane size without an input acknowledgement
+**ID**: protocol-anonymous-resize-updates-pane-size-without-an-input-acknowledgement
+The server SHALL publish the applied size change from an unnumbered resize by a client without a stable identity and SHALL send no `InputAck` for that resize.
+
+#### Scenario: Anonymous client resizes a running pane
+- **WHEN** a greeted client without `Hello.client_id` sends an unnumbered `Resize` that changes a running pane's size
+- **THEN** the server broadcasts a `PaneList` with the applied size and sends no `InputAck` for that resize
+
 ### Requirement: Messages after Hello are processed in order
 **ID**: protocol-messages-after-hello-are-processed-in-order
 The server SHALL queue packets received while a valid Hello waits for pane input probes and process them in arrival order after sending its HelloAck. The queue SHALL be limited to 128 packets and 64 MiB per connection. If either limit would be exceeded, the server SHALL send Error with message "too much data before HelloAck" and close the connection.

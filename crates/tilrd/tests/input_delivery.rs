@@ -686,6 +686,54 @@ async fn a_numbered_resize_updates_the_pane_list_while_pty_input_waits() {
     ack(&mut client, pane, 2).await;
 }
 
+// @spec protocol/anonymous-resize-updates-pane-size-without-an-input-acknowledgement
+#[tokio::test]
+async fn anonymous_unnumbered_resize_updates_the_pane_list_without_input_ack() {
+    let server = server();
+    let mut client = Client::connect(&server).await;
+    assert!(client.client_id.is_empty());
+    let pane_id = client.open_pane().await.to_string();
+    client
+        .send(Msg::Resize(Resize {
+            pane_id: pane_id.clone(),
+            cols: 120,
+            rows: 40,
+            ..Default::default()
+        }))
+        .await;
+
+    let mut resized_pane_list = false;
+    client
+        .wait_for(|msg| match msg {
+            server_message::Msg::PaneList(list) => {
+                resized_pane_list |= list
+                    .panes
+                    .iter()
+                    .any(|pane| pane.pane_id == pane_id && (pane.cols, pane.rows) == (120, 40));
+                None
+            }
+            server_message::Msg::Frame(frame)
+                if frame.pane_id == pane_id && (frame.cols, frame.rows) == (120, 40) =>
+            {
+                Some(())
+            }
+            server_message::Msg::InputAck(ack) => {
+                panic!("unexpected input acknowledgement: {ack:?}")
+            }
+            _ => None,
+        })
+        .await;
+    assert!(resized_pane_list);
+    // The pane flushes resize notifications before frames, so the resized frame
+    // proves the supervisor has processed the resize notification before the ping.
+    let (errors, acknowledgements) = delivery_responses(&mut client).await;
+    assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+    assert!(
+        acknowledgements.is_empty(),
+        "unexpected input acknowledgements: {acknowledgements:?}"
+    );
+}
+
 #[tokio::test]
 async fn an_old_input_ack_cannot_leave_a_later_unnumbered_resize_stale() {
     let server = server();
