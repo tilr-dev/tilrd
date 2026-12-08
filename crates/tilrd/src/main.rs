@@ -316,12 +316,18 @@ fn main() -> anyhow::Result<ExitCode> {
             url,
             server_version,
         }) => ps::run(url.as_deref(), server_version)?,
-        Some(Command::Token) => auth::print()?,
-        Some(Command::Cloud { command }) => match command {
-            CloudCommand::Login { url, name } => cloud::login(&url, name)?,
-            CloudCommand::Logout => cloud::logout()?,
-            CloudCommand::Status => cloud::status()?,
-        },
+        Some(Command::Token) => {
+            apply_strict_modes(cli.config.as_deref())?;
+            auth::print()?;
+        }
+        Some(Command::Cloud { command }) => {
+            apply_strict_modes(cli.config.as_deref())?;
+            match command {
+                CloudCommand::Login { url, name } => cloud::login(&url, name)?,
+                CloudCommand::Logout => cloud::logout()?,
+                CloudCommand::Status => cloud::status()?,
+            }
+        }
         Some(Command::Update { cdn, check }) => {
             let config = config::load(cli.config.as_deref())?;
             if check {
@@ -373,6 +379,14 @@ fn log_filter(
 }
 
 /// What the command line and the configuration file make of a server.
+/// `strict_modes` of the configuration `config`, for a command that touches
+/// the state directory as the server does (`token`, `cloud`).
+fn apply_strict_modes(config: Option<&Path>) -> anyhow::Result<()> {
+    let config = config::load(config)?;
+    private::set_strict_modes(config::strict_modes(&config));
+    Ok(())
+}
+
 fn server_options(cli: Cli) -> anyhow::Result<supervisor::Options> {
     if cli.no_listen && cli.no_socket {
         anyhow::bail!("nothing to listen on: --no-socket and --no-listen");

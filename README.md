@@ -398,7 +398,8 @@ never fixes it for you: it refuses, says what is wrong and the command that fixe
   kept its mode. Now: refused, left as it is.
 - **`strict_modes = false`** in `server.toml` (default `true`) turns only the "directory
   open to other users" refusal of those three directories into a warning in the log at
-  start and reload. A directory of another user, a link, and the secret files stay refused.
+  start and reload, and for `tilrd token` and `tilrd cloud`. A directory of another user,
+  a link, and the secret files stay refused.
 - **A socket in a shared directory.** When the directory of the socket path is
   world-writable and sticky (like `/tmp`), the server serves the socket at
   `<dir>/tilr-<uid>/<name>` (the `tilr-<uid>` directory made 0700), so `--socket

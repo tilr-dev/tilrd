@@ -240,6 +240,7 @@ The server SHALL open `token`, `bus-root.key`, `bus-revoked` and `cloud.json` in
 #### Scenario: Opt-out
 - **WHEN** `server.toml` holds `strict_modes = false`, the state directory is 0755 and `tilrd` starts
 - **THEN** the server starts, the log warns `is open to other users (mode 0755)`, and the directory is still 0755
+- **AND** `tilrd token` and `tilrd cloud`, which read the same `server.toml`, also let that directory go
 
 #### Scenario: Opt-out keeps the rest
 - **WHEN** `strict_modes = false` and the state directory is a link, or `token` is 0644

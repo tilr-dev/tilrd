@@ -261,6 +261,21 @@ async fn strict_modes_off_lets_a_loose_directory_start_with_a_warning() {
     }
     assert!(server.logged("is open to other users (mode 0755)"));
     assert_eq!(refusal(&server, &server.token()).await, None);
+
+    // `tilrd token` reads the same file and lets the same directory go.
+    let printed = Command::new(env!("CARGO_BIN_EXE_tilrd"))
+        .env_remove("RUST_LOG")
+        .args(["--config", config.to_str().unwrap(), "token"])
+        .env("TILR_STATE_DIR", dirs.0.join("state"))
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&printed.stderr);
+    assert!(printed.status.success(), "{err}");
+    assert_eq!(
+        String::from_utf8_lossy(&printed.stdout).trim(),
+        server.token(),
+        "{err}"
+    );
 }
 
 #[test]
