@@ -2491,7 +2491,11 @@ impl Supervisor {
         envelope.input_forget = false;
         envelope.input_identity = client.input_identity.clone();
         let packet = tilr_proto::encode(&envelope);
-        let msg = envelope.msg.expect("known message");
+        let msg = match tilr_proto::decode::<ClientMessage>(&packet) {
+            Ok(ClientMessage { msg: Some(msg), .. }) => msg,
+            Ok(_) => return,
+            Err(err) => return self.send_error(client_id, &format!("bad packet: {err}")),
+        };
         // A client speaking another version of the protocol would be
         // misunderstood in ways nobody notices; it is turned away instead.
         match &msg {
