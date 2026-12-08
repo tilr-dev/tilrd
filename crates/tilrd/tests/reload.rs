@@ -1474,7 +1474,22 @@ async fn a_broken_pipe_after_a_failed_exec_does_not_kill_the_server() {
 #[cfg(feature = "failpoints")]
 #[tokio::test]
 async fn a_storm_of_reload_signals_costs_no_shell() {
-    let (mut server, _) = failing_server("");
+    let dir = Server::scratch_dir();
+    let exe = dir.join("tilrd");
+    link_executable(&exe);
+    let clock = dir.join("clock");
+    const START_US: u64 = 1_700_000_000_000_000;
+    set_test_time(&clock, START_US);
+    let mut server = Server::start_full(
+        dir,
+        &exe,
+        &[],
+        "",
+        &[
+            ("TILR_TEST_STATE_FORMATS_STARTUP", "1"),
+            ("TILR_TEST_TIME_FILE", clock.to_str().unwrap()),
+        ],
+    );
     let pauses = PauseController::bind(&server.dir);
     let points = server.dir.join("failpoints");
     let mut client = Client::connect(&server).await;
@@ -1482,10 +1497,33 @@ async fn a_storm_of_reload_signals_costs_no_shell() {
     let server_pid = server.child.id();
     drop(client);
 
+    // Hold the first formats probe before its startup handshake, as if it
+    // could not get scheduled. A pre-start deadline would cancel this reload.
+    std::fs::write(
+        &points,
+        "state-formats-before-startup=pause;reload-exec=pause",
+    )
+    .unwrap();
+    server.signal("-USR1");
+    let probe = pauses.wait("state-formats-before-startup").await;
+    set_test_time(&clock, START_US + 10_000_000);
+    if clock.with_extension("check-formats").exists() {
+        // The unhandshaken path publishes its deadline before starting the
+        // probe. Force that deadline while the probe still cannot proceed.
+        server
+            .wait_logged("test deadline ready: check-formats")
+            .await;
+        signal_deadline(&clock, "check-formats").await;
+        server.wait_logged("state-formats did not finish").await;
+    } else {
+        probe.release().await;
+    }
+    let first_exec = pauses.wait("reload-exec").await;
+
     // Start the periodic storm in a successor's pre-handler window. Only
     // the traffic cadence uses time; startup ordering uses the pause.
     std::fs::write(&points, "supervisor-resume-live=pause").unwrap();
-    server.signal("-USR1");
+    first_exec.release().await;
     let startup = pauses.wait("supervisor-resume-live").await;
     std::fs::write(&points, "").unwrap();
     let mut startup = Some(startup);
@@ -1521,7 +1559,7 @@ async fn a_storm_of_reload_signals_costs_no_shell() {
         .wait_log("the sentinel's queued reload did not finish", |log| {
             let Some(fence) = log
                 .iter()
-                .position(|line| line.contains("failpoint reload-exec: released"))
+                .rposition(|line| line.contains("failpoint reload-exec: released"))
             else {
                 return false;
             };
