@@ -16,7 +16,7 @@ def a_manual_install_from_the_cdn_layout_runs(t: T):
     t.run("groupadd", extra_group, check=True)
     t.run("usermod", "-aG", extra_group, user.name, check=True)
     login_groups = user.run("python3", "-c", "import os; print(*os.getgroups())", check=True)
-    expected_groups = sorted(map(int, login_groups.text.split()))
+    expected_groups = sorted(map(int, login_groups.out.split()))
     user.prompt()
     cdn = t.cdn()
     version = t.manifest()["version"]
