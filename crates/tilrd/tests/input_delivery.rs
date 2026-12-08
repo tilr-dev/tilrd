@@ -295,9 +295,20 @@ async fn pipelined_requests_are_bounded_while_hello_waits() {
     client.client_id = "pipelined".into();
     client.hello_as(PROTOCOL_VERSION).await;
     let held = pauses.wait(&point).await;
-    for nonce in 0..129 {
+    for nonce in 0..128 {
         client.ping(nonce).await;
     }
+
+    // Unknown field 99 is ignored even with a full queue. The malformed
+    // packet still gets its own error and leaves the connection open.
+    for packet in [
+        Bytes::from_static(&[0, 0x9a, 0x06, 0x00]),
+        Bytes::from_static(&[9]),
+    ] {
+        client.ws.send(Message::Binary(packet)).await.unwrap();
+    }
+    assert!(client.error().await.starts_with("bad packet: "));
+    client.ping(128).await;
 
     let reply = client.next().await;
     assert!(
