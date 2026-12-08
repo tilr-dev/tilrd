@@ -398,6 +398,7 @@ pub struct Options {
     pub local: Option<LocalOptions>,
     pub allow_origins: Vec<String>,
     pub update_channel: crate::update::Channel,
+    pub config_path: Option<PathBuf>,
     /// Ask every client for the access token.
     pub auth: bool,
     /// The `cloudflared` to run for a tunnel.
@@ -705,6 +706,7 @@ pub fn run(options: Options) -> Result<()> {
                 starting: HashMap::new(),
                 server_id,
                 update_channel: options.update_channel,
+                config_path: options.config_path,
                 token,
                 tunnel,
                 clipboard,
@@ -1743,6 +1745,7 @@ pub(crate) struct Supervisor {
     starting: HashMap<PaneId, Starting>,
     server_id: Uuid,
     update_channel: crate::update::Channel,
+    config_path: Option<PathBuf>,
     /// What a client must present in `Hello`. `None`: nothing.
     token: Option<String>,
     /// The tunnel of a server linked to tilr Cloud.
@@ -2742,6 +2745,10 @@ impl Supervisor {
                     };
                     return self.send(client_id, server_message::Msg::ExecStarted(refused));
                 };
+                let config_path = self
+                    .config_path
+                    .as_deref()
+                    .filter(|_| start.argv.first().is_some_and(|arg| arg == "update"));
                 let mut argv = vec![crate::exe().to_string_lossy().into_owned()];
                 argv.extend(start.argv);
                 let start = tilr_proto::ExecStart { argv, ..start };
@@ -2750,6 +2757,7 @@ impl Supervisor {
                     &client.client_id,
                     &client.tx,
                     Msg::ExecStart(start),
+                    config_path,
                 ) {
                     self.send(client_id, reply);
                 }
@@ -2771,7 +2779,8 @@ impl Supervisor {
                 else {
                     return tracing::debug!(client = client_id, "exec request while exec is off");
                 };
-                if let Some(reply) = execs.on_message(client_id, &client.client_id, &client.tx, msg)
+                if let Some(reply) =
+                    execs.on_message(client_id, &client.client_id, &client.tx, msg, None)
                 {
                     self.send(client_id, reply);
                 }
@@ -3979,6 +3988,7 @@ mod tests {
             starting: HashMap::new(),
             server_id: Uuid::new_v4(),
             update_channel: crate::update::Channel::default(),
+            config_path: None,
             token: None,
             tunnel: cloud::Tunnel::off(),
             clipboard: None,

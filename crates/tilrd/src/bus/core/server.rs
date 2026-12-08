@@ -128,6 +128,7 @@ pub fn register(registry: &mut Registry, core: &Core) {
                     env: request.env,
                     stdin: request.stdin,
                     timeout_ms: request.timeout_ms,
+                    ..Program::default()
                 };
                 super::exec::stream_exec(core, ctx, program, out).await;
             }

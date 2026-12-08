@@ -323,6 +323,14 @@ The updater SHALL verify Ed25519 over the envelope's exact UTF-8 `payload` using
 - **THEN** stdout contains `installed: <version>`, `available: <version>` and `channel: <stable|beta>` on separate lines
 - **AND** `tilrd update --help` describes `--check` and exit codes 0 (same version), 2 (different version) and 1 (error)
 
+### Requirement: Server-side CLI update uses the selected config file
+**ID**: update-server-side-cli-update-uses-the-selected-config-file
+When a running server has an explicit configuration file, the updater invoked by `tilr update` SHALL read that file using the server's startup working directory to resolve relative paths.
+
+#### Scenario: Explicit config overrides the inherited setting
+- **WHEN** a server starts with `--config PATH` selecting beta and its environment points `TILR_CONFIG` at a stable configuration
+- **THEN** `tilr update` requests the beta release pointer
+
 ## Notes
 
 - `tilr update` from the client is run by `client::tilr_update_runs_the_update_in_the_local_server_and_waits_for_the_reload` against a local CDN directory; the itests run `tilrd update` directly.
