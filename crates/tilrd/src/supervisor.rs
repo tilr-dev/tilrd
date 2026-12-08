@@ -2402,7 +2402,7 @@ impl Supervisor {
                 pending.ack.applied_input.push(applied);
             }
             self.finish_input_hello(ack.probe - 1);
-        } else {
+        } else if !ack.identity.is_empty() {
             let clients: Vec<_> = self
                 .clients
                 .iter()

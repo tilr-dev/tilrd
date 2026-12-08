@@ -1502,6 +1502,8 @@ connection closed as superseded
 supersedes nobody; an empty `client_id` neither supersedes
 nor is superseded. Numbered input without a stable `client_id` returns
 `Error "numbered input requires a stable client_id"` and is not applied.
+An unnumbered resize from a client without a stable `client_id` publishes
+the applied size change in `PaneList` without sending an `InputAck`.
 Numbered input naming no running pane receives `Error "no such pane: <name as sent>"`
 followed by `InputAck` for that exact pane string and delivery sequence. This is a
 terminal rejection: the client reclaims that pane's queued input through that sequence,
