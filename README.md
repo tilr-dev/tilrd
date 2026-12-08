@@ -1124,7 +1124,8 @@ deadline the answer is `timeout`. `seq` (`HelloAck.connection_id << 32` plus a c
 back in `Frame.last_input_seq`. `input_seq` > 0 is numbered input, applied at most once per
 `client_id` and pane across reconnects, as in `tilr.v1`: it needs a `client_id` in `Hello`
 (else `bad_request`), and a session not finalized is forgotten an hour after its last
-connection.
+connection. A `client_id` lives for one run of a client process: reusing it in another
+process is not supported (see `Hello.client_id` below).
 
 `pane.output` is an interactive stream: a full frame of the screen first, then each frame
 the pane process builds, as `PaneOutput{frame}` chunks; the caller is a viewer while it is
@@ -1391,12 +1392,13 @@ and may do only what its token lists (least privilege; design R1-R9 in
   at once, instances get new tokens, outside participants are closed with 4003.
 - **Limits.** A token's blocks are checked when it is first verified (above), so no token
   makes a decision costly; a decision makes at most 1000 facts in 100 iterations and 1000
-  steps (facts matched against a rule's body; and stops after 50 ms of wall clock as a
-  backstop), else it is `denied` with `authorization limit reached`; any error
-  is a denial. A call whose `target` is over 512 bytes is `denied` unread (no participant has
-  such a name); audit lines show at most 128 bytes of a target. Decisions are cached for 1 s,
+  steps (predicate matches and expression operations). Exceeding a work budget produces
+  `denied` with `authorization limit reached`. Descheduling leaves the work budgets
+  unchanged. Any authorization error is a denial. A call whose `target` is over 512 bytes
+  is `denied` unread (no participant has such a name). Audit lines show at most 128 bytes
+  of a target. Decisions are cached for 1 s,
   keyed by a SHA-256 of the request (a revocation drops those of the tokens it ends, a
-  rotation all; a denial by the wall clock is not cached), parsed tokens (1024) until rotation.
+  rotation all), with up to 1024 parsed tokens cached until rotation.
 - **Audit.** `bus audit:` lines on the log target `tilrd::bus::audit`: every denial (who, the
   first 16 hex digits of the token's revocation id, the kind, the method or subject, the
   target, the reason), every control call allowed, and every mint, renewal, revocation and
@@ -1483,9 +1485,16 @@ WebSocket close code 4002 (`timeout`), or resets it if not even the close gets o
 
 A client is one instance of an app (a window, a tab, a process), and says so in
 `Hello.client_id`: a UUID v4 it makes up when it starts and sends on every connection it
-makes. When a `Hello` names the `client_id` of a connection still open, under the same
-access token and on the same transport (the Unix socket, or TCP: neither speaks for the
-other), the server closes that older connection at once with close code 4000
+makes. The id lives as long as that process: a restarted client makes up a new one, and
+starting another process with the id of an earlier one is not supported. This includes
+the `client_id` that `tilr-driver`'s `connect` takes in place of the driver's own id: a
+test uses it for another client within one run (a second tab, a spoof), never to stand in
+for an earlier process. Such a new process starts with an empty input queue; while a pane
+has accepted more of that identity's input than it applied, the new process numbers its
+input from the applied counter, and the pane can drop it as duplicates without an error:
+input is lost silently. When a `Hello` names the `client_id` of a connection still open,
+under the same access token and on the same transport (the Unix socket, or TCP: neither
+speaks for the other), the server closes that older connection at once with close code 4000
 (`superseded`): it is the same client come back (from another network, after a reload of
 its page), and the old connection is what the network it left still holds, a ghost viewer
 otherwise until the client timeout. The new connection subscribes again and receives a
@@ -1502,6 +1511,8 @@ connection closed as superseded
 supersedes nobody; an empty `client_id` neither supersedes
 nor is superseded. Numbered input without a stable `client_id` returns
 `Error "numbered input requires a stable client_id"` and is not applied.
+An unnumbered resize from a client without a stable `client_id` publishes
+the applied size change in `PaneList` without sending an `InputAck`.
 Numbered input naming no running pane receives `Error "no such pane: <name as sent>"`
 followed by `InputAck` for that exact pane string and delivery sequence. This is a
 terminal rejection: the client reclaims that pane's queued input through that sequence,
@@ -1724,7 +1735,10 @@ Integration test servers use an internal ownership connection
 (`TILR_TEST_OWNER_SOCKET`) independent of their command socket. The harness registers
 a process exit watcher before acknowledging startup. Closing ownership, including
 when the test process receives SIGTERM or SIGKILL, requests normal shutdown of the
-server and its panes. Executable reloads reconnect to the same owner.
+server and its panes. Executable reloads reconnect to the same owner. During startup
+the signal thread finishes any in-flight recorder before tilrd swaps handlers
+and reads the recorded signals. This preserves a shutdown request even if
+the owner closes just as tilrd installs its runtime handlers.
 
 The normal `cleanup_stand` integration test runs panic, startup panic, signal and
 controlled timeout cases against both original and copied executables. To select

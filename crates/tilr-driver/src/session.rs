@@ -958,17 +958,15 @@ pub fn ms(duration: Duration) -> f64 {
 }
 
 #[cfg(test)]
-#[path = "../../tilr-websocket/tests/support/mod.rs"]
-mod tls_test_peer;
-
-#[cfg(test)]
 mod bundled_tls_tests {
+    use tilr_websocket::test_support;
+
     #[tokio::test]
     async fn client_uses_the_bundled_trust_anchors() {
-        let (url, server) = super::tls_test_peer::peer_with_bundled_issuer_name().await;
+        let (url, server) = test_support::peer_with_bundled_issuer_name().await;
         let error = super::dial(&url, None).await.unwrap_err();
         server.await.unwrap();
-        super::tls_test_peer::assert_bundled_root_was_used(error);
+        test_support::assert_bundled_root_was_used(error);
     }
 }
 

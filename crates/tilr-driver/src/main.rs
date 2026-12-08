@@ -41,6 +41,9 @@ use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use regex::Regex;
 use serde_json::{Map, Value, json};
+use tilr_bus::methods::PANE_CREATE;
+use tilr_bus::pane::{CreateRequest, PaneInfo};
+use tilr_bus::{Bus, CallOptions, ConnectOptions, Transport};
 use tilr_proto::{
     ClipboardPut, ClosePane, CreatePane, ExecCancel, ExecSignal, ExecStart, FsList, FsStat,
     ListPanes, MouseInput, Paste, RawInput, Resize, StreamClose, StreamData, Unsubscribe,
@@ -207,29 +210,38 @@ async fn run(session: &mut Session, name: &str, c: &Value) -> Result<Value> {
                         .collect()
                 })
                 .unwrap_or_default();
-            session
-                .send(Msg::CreatePane(CreatePane {
-                    cols: number(c, "cols", 80) as u32,
-                    rows: number(c, "rows", 24) as u32,
-                    command,
-                    cwd: opt_string(c, "cwd").unwrap_or_default(),
-                    request_id,
-                }))
+            let request = CreatePane {
+                cols: number(c, "cols", 80) as u32,
+                rows: number(c, "rows", 24) as u32,
+                command,
+                cwd: opt_string(c, "cwd").unwrap_or_default(),
+                request_id,
+            };
+            let timeout = millis(c, "timeout_ms", 10_000);
+            let (pane, info) = if c.get("profile").is_some() {
+                let profile = string(c, "profile")?;
+                create_profile_pane(session, request, profile, timeout).await?
+            } else {
+                session.send(Msg::CreatePane(request)).await?;
+                let pane = wait_msg(session, timeout, |msg| match msg {
+                    server_message::Msg::PaneCreated(created)
+                        if created.request_id == request_id =>
+                    {
+                        Some(Ok(created.pane.clone().unwrap_or_default()))
+                    }
+                    server_message::Msg::Error(error) => {
+                        Some(Err(anyhow::anyhow!("{}", error.message)))
+                    }
+                    _ => None,
+                })
                 .await?;
-            let pane = wait_msg(session, millis(c, "timeout_ms", 10_000), |msg| match msg {
-                server_message::Msg::PaneCreated(created) if created.request_id == request_id => {
-                    Some(Ok(created.pane.clone().unwrap_or_default()))
-                }
-                server_message::Msg::Error(error) => {
-                    Some(Err(anyhow::anyhow!("{}", error.message)))
-                }
-                _ => None,
-            })
-            .await?;
+                let info = pane_json(&pane);
+                (pane.pane_id, info)
+            };
             if c.get("subscribe").and_then(Value::as_bool).unwrap_or(true) {
-                session.subscribe(&pane.pane_id).await?;
+                session.subscribe(&pane).await?;
             }
-            Ok(json!({"ev": "pane_created", "pane": pane.pane_id, "info": pane_json(&pane)}))
+            Ok(json!({"ev": "pane_created", "pane": pane, "info": info}))
         }
         "close_pane" => {
             let pane = string(c, "pane")?;
@@ -997,6 +1009,69 @@ async fn wait_msg<T>(
 fn client_id() -> &'static str {
     static ID: OnceLock<String> = OnceLock::new();
     ID.get_or_init(|| uuid::Uuid::new_v4().to_string())
+}
+
+async fn create_profile_pane(
+    session: &Session,
+    request: CreatePane,
+    profile: String,
+    timeout: Duration,
+) -> Result<(String, Value)> {
+    let target = session
+        .target
+        .as_ref()
+        .filter(|_| session.connected())
+        .context("not connected")?;
+    let transport = Transport::WebSocket {
+        url: target.url.clone(),
+        access_token: Some(target.token.clone()),
+        origin: target.origin.clone(),
+        credential: None,
+    };
+    let options = ConnectOptions::new("tilr-driver").handshake_timeout(timeout);
+    let bus = Bus::connect(transport, options)
+        .await
+        .context("connect to tilr.bus.v1")?;
+    let request = CreateRequest {
+        cols: request.cols,
+        rows: request.rows,
+        command: request.command,
+        cwd: request.cwd,
+        profile,
+    };
+    let pane: PaneInfo = bus
+        .call_typed(
+            PANE_CREATE.name,
+            &request,
+            CallOptions::default().timeout(timeout),
+        )
+        .await
+        .context("pane.create")?;
+    let legacy = tilr_proto::PaneInfo {
+        pane_id: pane.pane_id,
+        cols: pane.cols,
+        rows: pane.rows,
+        command: pane.command,
+        title: pane.title,
+        cwd: pane.cwd,
+        viewers: pane.viewers,
+        created_at_ms: pane.created_at_ms,
+        pid: pane.pid,
+        viewed_by: pane
+            .viewed_by
+            .into_iter()
+            .map(|viewer| tilr_proto::Viewer {
+                client_id: viewer.client_id,
+                client_name: viewer.client_name,
+                address: viewer.address,
+            })
+            .collect(),
+        used_at_ms: pane.used_at_ms,
+    };
+    let mut info = pane_json(&legacy);
+    info["profile"] = json!(pane.profile);
+    info["sandboxed"] = json!(pane.sandboxed);
+    Ok((legacy.pane_id, info))
 }
 
 fn pane_json(pane: &tilr_proto::PaneInfo) -> Value {
