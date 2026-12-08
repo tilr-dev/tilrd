@@ -1914,6 +1914,84 @@ fn deploy_rolls_back_both_programs_when_remote_start_or_service_fails() {
     }
 }
 
+#[test]
+fn deploy_rollback_preserves_other_files_in_created_directories() {
+    let machine = Machine::new();
+    let bin = deploy_ssh(&machine, deploy_uname());
+    let archive = deploy_archive(
+        &machine,
+        br#"#!/bin/sh
+case "$1" in
+    --version) echo 'tilr 9.9.9';;
+    token)
+        mkdir "$HOME/.local/share"
+        echo 'unrelated data' > "$HOME/.local/share/keep"
+        echo 'remote token failure' >&2
+        exit 1;;
+esac
+"#,
+        b"#!/bin/sh\necho 'tilrd 9.9.9'\n",
+    );
+    assert!(!machine.dir.join(".local").exists());
+    let output = machine
+        .command(&[
+            "deploy",
+            "--archive",
+            archive.to_str().unwrap(),
+            "user@host",
+        ])
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("remote token failure"));
+    assert_eq!(
+        std::fs::read(machine.dir.join(".local/share/keep")).unwrap(),
+        b"unrelated data\n"
+    );
+    assert!(!machine.dir.join(".local/bin").exists());
+}
+
+#[test]
+fn deploy_removes_staging_left_by_an_interrupted_install() {
+    let machine = Machine::new();
+    let bin = deploy_ssh(&machine, deploy_uname());
+    let installed = machine.dir.join(".local/bin");
+    let stale = installed.join(".tilr-deploy.aB3dEf90");
+    let active = installed.join(format!(".tilr-deploy.{}.aB3dEf90", std::process::id()));
+    std::fs::create_dir_all(&stale).unwrap();
+    std::fs::create_dir(&active).unwrap();
+    std::fs::write(stale.join("archive.tar.gz"), b"partial archive").unwrap();
+    let archive = deploy_archive(
+        &machine,
+        b"#!/bin/sh\ncase \"$1\" in --version) echo 'tilr 9.9.9';; token) echo token;; esac\n",
+        b"#!/bin/sh\necho 'tilrd 9.9.9'\n",
+    );
+    let output = machine
+        .command(&[
+            "deploy",
+            "--archive",
+            archive.to_str().unwrap(),
+            "user@host",
+        ])
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !stale.exists(),
+        "deploy left the interrupted install behind"
+    );
+    assert!(
+        active.is_dir(),
+        "deploy removed a live install's staging directory"
+    );
+}
+
 // @spec reload/installation-requests-reload-explicitly
 #[test]
 fn deploy_reloads_a_server_on_a_custom_socket() {
@@ -2089,6 +2167,85 @@ fn deploy_restores_service_configuration_when_the_manager_refuses_it() {
         }
         assert!(!machine.dir.join(".local/bin").exists());
         assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn deploy_rolls_back_service_start_when_token_fails() {
+    for already_running in [false, true] {
+        let machine = Machine::new();
+        let bin = deploy_ssh(&machine, deploy_uname());
+        let config = machine.dir.join(".config/systemd/user/tilr.service");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, b"previous service configuration").unwrap();
+        machine.make_runtime_dir();
+        if already_running {
+            std::fs::write(machine.socket(), b"preexisting daemon").unwrap();
+        }
+        executable_script(
+            &bin.join("systemctl"),
+            r#"#!/bin/sh
+[ "$1" = --user ] || exit 1
+case "$2" in
+    show-environment | disable | daemon-reload) exit 0;;
+    is-enabled) exit 1;;
+    is-active) [ -e "$TILR_RUNTIME_DIR/tilrd.sock" ];;
+    enable)
+        [ "$3" = --now ] && [ "$4" = tilr.service ] || exit 1
+        [ -e "$TILR_RUNTIME_DIR/tilrd.sock" ] ||
+            touch "$TILR_RUNTIME_DIR/tilrd.sock";;
+    stop)
+        [ -x "$HOME/.local/bin/tilrd" ] &&
+            grep -qx changed "$XDG_CONFIG_HOME/systemd/user/tilr.service" &&
+            rm "$TILR_RUNTIME_DIR/tilrd.sock";;
+    *) exit 1;;
+esac
+"#,
+        );
+        executable_script(&bin.join("loginctl"), "#!/bin/sh\necho yes\n");
+        let archive = deploy_archive(
+            &machine,
+            br#"#!/bin/sh
+case "$1" in
+    --version) echo 'tilr 9.9.9';;
+    service)
+        echo changed > "$XDG_CONFIG_HOME/systemd/user/tilr.service"
+        systemctl --user enable --now tilr.service;;
+    token)
+        [ -e "$TILR_RUNTIME_DIR/tilrd.sock" ] || exit 1
+        echo 'token failed after service start' >&2
+        exit 1;;
+    *) exit 1;;
+esac
+"#,
+            b"#!/bin/sh\necho 'tilrd 9.9.9'\n",
+        );
+        let output = machine
+            .command(&[
+                "deploy",
+                "--service",
+                "--archive",
+                archive.to_str().unwrap(),
+                "user@host",
+            ])
+            .env("XDG_CONFIG_HOME", machine.dir.join(".config"))
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("token failed after service start")
+        );
+        assert_eq!(
+            std::fs::read(&config).unwrap(),
+            b"previous service configuration"
+        );
+        assert_eq!(
+            machine.socket().exists(),
+            already_running,
+            "rollback must stop only the daemon started by this deploy"
+        );
     }
 }
 
