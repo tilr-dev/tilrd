@@ -748,9 +748,7 @@ async fn the_end_of_a_relayed_bulk_stream_comes_after_its_chunks() {
 // bus-streams-events
 // ---------------------------------------------------------------------------
 
-use common::bus_streams::{
-    add, call_with, chunks_until_quiet, count, credit, error_of, events_dropped, expect,
-};
+use common::bus_streams::{call_with, credit, error_of, events_dropped};
 use tilr_bus::bus::Subscribe;
 
 const MIB: usize = 1 << 20;
@@ -1076,28 +1074,25 @@ async fn a_lagging_subscriber_loses_events_not_its_connection() {
     // delivered or dropped.
     owner_calls(&t1, "bus.ping", "").await.unwrap();
 
-    // It reads again: what was queued for it, then a later event.
-    let mut received = 0u64;
-    while let Some(msg) = subscriber.recv_within(Duration::from_millis(500)).await {
-        match msg {
-            Msg::Event(event) if event.subject == "test.flood" => received += 1,
-            other => panic!("{other:?}"),
-        }
-    }
-    within(t1.emit("test.end", "")).await.unwrap();
-    subscriber
-        .wait_for(|msg| match msg {
-            Msg::Event(event) if event.subject == "test.end" => Some(()),
-            Msg::Event(event) if event.subject == "test.flood" => {
-                received += 1;
-                None
+    // The subscriber's ping reply queues behind the accepted flood events on
+    // its interactive lane. Drain through that reply before emitting the marker.
+    subscriber.send(call(2, "bus.ping", "")).await;
+    let mut received = 0;
+    within(async {
+        loop {
+            match subscriber.recv().await {
+                Some(Msg::Event(event)) if event.subject == "test.flood" => received += 1,
+                Some(Msg::Reply(reply)) if reply.id == 2 => break,
+                other => panic!("unexpected while draining flood events: {other:?}"),
             }
-            other => panic!("{other:?}"),
-        })
-        .await;
-    assert!(received < EVENTS, "it lagged, yet got all {EVENTS}");
-    assert!(subscriber.close.is_none());
+        }
+    })
+    .await;
+    within(t1.emit("test.end", "")).await.unwrap();
+    let msg = subscriber.recv().await;
+    assert!(matches!(msg, Some(Msg::Event(event)) if event.subject == "test.end"));
     let dropped = events_dropped(&server, "test.flood").await;
+    assert!(dropped > 0, "the subscriber did not lag");
     assert_eq!(
         received + dropped,
         EVENTS,
@@ -1154,71 +1149,51 @@ async fn a_slow_participant_does_not_hold_up_the_others() {
 #[tokio::test]
 async fn streams_are_paced_by_the_readers_credit() {
     let server = start();
-    let _t1 = server.test_runtime("t-1", &[]).await;
+    let mut provider = server
+        .raw_greeted(
+            "provider",
+            vec![MethodSpec::stream("test.flood", Lane::Interactive)],
+        )
+        .await;
     let mut owner = server.raw_greeted("owner-raw", Vec::new()).await;
     const WINDOW: usize = 64 << 10;
     owner
         .send(call_with(1, "test.flood", "", WINDOW as u32, 0))
         .await;
-    let mut got = 0;
-    while got < WINDOW {
-        got += expect(
-            &mut owner,
-            |msg| match msg {
-                Msg::Chunk(chunk) if chunk.id == 1 => Some(chunk.payload.len()),
-                _ => None,
-            },
-            |_| false,
-        )
-        .await;
-    }
-    assert_eq!(got, WINDOW, "the window, then nothing");
-    // Not credited: the stream stalls, the connection does not.
-    owner.send(call(2, "test.echo", "ping")).await;
-    let reply = expect(
-        &mut owner,
-        |msg| match msg {
-            Msg::Reply(reply) if reply.id == 2 => Some(reply.clone()),
-            _ => None,
-        },
-        |_| false,
-    )
-    .await;
-    assert_eq!(
-        reply.result,
-        Some(reply::Result::Payload(Bytes::from_static(b"ping")))
-    );
+    let (hop, _, window) = next_call(&mut provider).await;
+    assert_eq!(window, WINDOW);
+    provider.send(chunk(hop, WINDOW)).await;
+    let msg = owner.recv().await;
     assert!(
-        chunks_until_quiet(&mut owner, Duration::from_millis(300))
-            .await
-            .is_empty()
+        matches!(msg, Some(Msg::Chunk(chunk)) if chunk.id == 1 && chunk.payload.len() == WINDOW)
     );
-    // Credited: as much more comes.
+
+    // The connection can still answer calls while the stream has no credit.
+    owner.send(call(2, "bus.ping", "")).await;
+    let msg = owner.recv().await;
+    assert!(
+        matches!(msg, Some(Msg::Reply(reply)) if reply.id == 2 && matches!(reply.result, Some(reply::Result::Payload(_))))
+    );
+
     owner.send(credit(1, WINDOW)).await;
-    let mut more = 0;
-    while more < WINDOW {
-        more += expect(
-            &mut owner,
-            |msg| match msg {
-                Msg::Chunk(chunk) if chunk.id == 1 => Some(chunk.payload.len()),
-                _ => None,
-            },
-            |_| false,
-        )
-        .await;
-    }
-    assert_eq!(more, WINDOW);
+    let msg = provider.recv().await;
     assert!(
-        chunks_until_quiet(&mut owner, Duration::from_millis(300))
-            .await
-            .is_empty()
+        matches!(msg, Some(Msg::Credit(credit)) if credit.id == hop && credit.bytes as usize == WINDOW)
     );
-    owner
-        .send(Msg::Cancel(Cancel {
-            id: 1,
-            reason: "enough".into(),
-        }))
-        .await;
+    provider.send(chunk(hop, WINDOW)).await;
+    provider.send(chunk(hop, 1)).await;
+
+    let msg = owner.recv().await;
+    assert!(
+        matches!(msg, Some(Msg::Chunk(chunk)) if chunk.id == 1 && chunk.payload.len() == WINDOW)
+    );
+    // The broker's error follows the allowed chunk on the same lane. If the
+    // broker forwards the extra byte, it arrives in place of this error.
+    let msg = owner.recv().await.expect("credit overrun reply");
+    let (id, code, _) =
+        error_of(&msg).unwrap_or_else(|| panic!("expected credit overrun, got {msg:?}"));
+    assert_eq!((id, code.as_str()), (1, codes::BAD_REPLY));
+    cancelled(&mut provider, hop).await;
 }
 
 #[tokio::test]
@@ -1274,56 +1249,92 @@ async fn a_stream_that_overruns_its_credit_is_ended() {
 #[tokio::test]
 async fn bulk_data_in_the_network_is_bounded_per_connection() {
     let server = start();
-    let _t1 = server.test_runtime("t-1", &[]).await;
+    let mut provider = server
+        .raw_greeted(
+            "provider",
+            vec![
+                MethodSpec::stream("test.bulk", Lane::Bulk),
+                MethodSpec::stream("test.interactive", Lane::Interactive),
+            ],
+        )
+        .await;
     let mut reader = server.raw_greeted("reader", Vec::new()).await;
-    // Two bulk reads of 8 MiB with windows of 4 MiB, and an interactive stream,
-    // none credited.
+    let mut hops = Vec::new();
     for id in [1, 2] {
         reader
-            .send(call_with(id, "test.bulk", "8388608", 4 << 20, 0))
+            .send(call_with(id, "test.bulk", "", 4 << 20, 0))
             .await;
+        let (hop, _, window) = next_call(&mut provider).await;
+        assert!(window >= MIB);
+        hops.push(hop);
     }
-    const FLOOD: usize = 64 << 10;
-    reader
-        .send(call_with(3, "test.flood", "", FLOOD as u32, 0))
-        .await;
-    let mut seen = Vec::new();
-    while count(&seen, 1) + count(&seen, 2) < MIB || count(&seen, 3) < FLOOD {
-        match reader.recv().await {
-            Some(Msg::Chunk(chunk)) => add(&mut seen, chunk.id, chunk.payload.len()),
-            other => panic!("{other:?}"),
-        }
-        assert!(count(&seen, 1) + count(&seen, 2) <= MIB, "{seen:?}");
-    }
-    for (id, bytes) in chunks_until_quiet(&mut reader, Duration::from_millis(300)).await {
-        add(&mut seen, id, bytes);
-    }
-    assert_eq!(count(&seen, 1) + count(&seen, 2), MIB, "{seen:?}");
-    assert_eq!(count(&seen, 3), FLOOD, "{seen:?}");
+    reader.send(call(3, "test.interactive", "")).await;
+    let (interactive, _, _) = next_call(&mut provider).await;
 
-    // Credited what it read: as much again, no more.
-    for id in [1, 2] {
-        if count(&seen, id) > 0 {
-            reader.send(credit(id, count(&seen, id))).await;
+    // Offer more than two connection windows across two streams. Forwarding
+    // the first window replenishes the provider credit for the extra chunk.
+    // The writer's bulk lane is large enough for the entire input.
+    const CHUNK: usize = 64 << 10;
+    for _ in 0..MIB / CHUNK {
+        for &hop in &hops {
+            provider.send(chunk(hop, CHUNK)).await;
         }
     }
-    let before = count(&seen, 1) + count(&seen, 2);
-    let mut more = 0;
-    while more < MIB {
-        match reader.recv().await {
-            Some(Msg::Chunk(chunk)) => {
-                assert!(chunk.id == 1 || chunk.id == 2, "{chunk:?}");
-                more += chunk.payload.len();
+    provider.send(chunk(hops[0], CHUNK)).await;
+    provider.send(chunk(interactive, CHUNK)).await;
+    provider
+        .send(Msg::End(End {
+            id: interactive,
+            payload: Bytes::new(),
+        }))
+        .await;
+
+    for marker in [4, 5] {
+        // This call reaches the provider after the reader's earlier credits
+        // have been processed. Its empty End is queued on the bulk lane
+        // behind forwarded chunks, without consuming or returning credit.
+        reader.send(call(marker, "test.bulk", "")).await;
+        let (hop, _, _) = next_call(&mut provider).await;
+        provider
+            .send(Msg::End(End {
+                id: hop,
+                payload: Bytes::new(),
+            }))
+            .await;
+        let mut bulk = [0; 2];
+        let mut interactive_bytes = 0;
+        within(async {
+            let mut interactive_ended = marker == 5;
+            let mut marker_seen = false;
+            while !(marker_seen && interactive_ended) {
+                match reader.recv().await {
+                    Some(Msg::Chunk(chunk)) if (1..=2).contains(&chunk.id) && !marker_seen => {
+                        bulk[(chunk.id - 1) as usize] += chunk.payload.len();
+                        assert!(
+                            bulk.iter().sum::<usize>() <= MIB,
+                            "over the connection window: {bulk:?}"
+                        );
+                    }
+                    Some(Msg::Chunk(chunk)) if chunk.id == 3 && !interactive_ended => {
+                        interactive_bytes += chunk.payload.len();
+                    }
+                    Some(Msg::End(end)) if end.id == 3 && !interactive_ended => {
+                        interactive_ended = true
+                    }
+                    Some(Msg::End(end)) if end.id == marker => marker_seen = true,
+                    other => panic!("unexpected before bulk marker {marker}: {other:?}"),
+                }
             }
-            other => panic!("{other:?}"),
+        })
+        .await;
+        assert_eq!(bulk, [MIB / 2; 2]);
+        assert_eq!(interactive_bytes, if marker == 4 { CHUNK } else { 0 });
+        if marker == 4 {
+            for id in [1, 2] {
+                reader.send(credit(id, MIB / 2)).await;
+            }
         }
     }
-    assert!(
-        chunks_until_quiet(&mut reader, Duration::from_millis(300))
-            .await
-            .is_empty()
-    );
-    assert_eq!(before + more, 2 * MIB);
 }
 
 #[tokio::test]
@@ -1611,7 +1622,7 @@ async fn an_empty_chunk_is_relayed_and_a_flood_of_tiny_ones_ends_the_stream() {
             provider.send(chunk(hop, 0)).await;
             sent += 1;
         }
-        while let Some(msg) = provider.recv_within(Duration::ZERO).await {
+        while let Some(msg) = provider.try_recv() {
             if matches!(msg, Msg::Cancel(cancel) if cancel.id == hop) {
                 break 'flood;
             }
