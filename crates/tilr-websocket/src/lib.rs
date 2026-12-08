@@ -56,9 +56,8 @@ where
         .await
 }
 
-#[cfg(test)]
-#[path = "../tests/support/mod.rs"]
-mod tls_test_peer;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
 #[cfg(test)]
 mod tests {
@@ -73,10 +72,10 @@ mod tests {
 
     #[tokio::test]
     async fn connect_uses_the_bundled_trust_anchors() {
-        let (url, server) = crate::tls_test_peer::peer_with_bundled_issuer_name().await;
+        let (url, server) = test_support::peer_with_bundled_issuer_name().await;
         let error = connect(url).await.unwrap_err();
         server.await.unwrap();
-        crate::tls_test_peer::assert_bundled_root_was_used(error);
+        test_support::assert_bundled_root_was_used(error);
     }
 
     struct CheckAuthorization;

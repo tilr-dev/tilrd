@@ -8,7 +8,11 @@ repository.workspace = true
 publish = false
 description = "Shared outgoing WebSocket transport with bundled TLS roots"
 
+[features]
+test-support = ["dep:rcgen", "dep:tokio-rustls", "tokio/rt"]
+
 [dependencies]
+rcgen = { version = "0.14", optional = true, default-features = false, features = ["crypto", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio = { version = "1", features = ["net"] }
 # Checked 2026-10-21: 0.30's bundled-roots feature requires webpki-roots ^0.26.0
@@ -16,6 +20,7 @@ tokio = { version = "1", features = ["net"] }
 # Re-check: cargo info tokio-tungstenite --verbose (webpki-roots requirement),
 # then cargo deny check advisories after updating the transport dependency.
 tokio-tungstenite = { version = "0.30", features = ["__rustls-tls"] }
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1.0.10"
 
 [dev-dependencies]

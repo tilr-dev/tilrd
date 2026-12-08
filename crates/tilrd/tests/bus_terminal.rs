@@ -1420,6 +1420,50 @@ mod failpoints {
     }
 
     #[tokio::test]
+    async fn pane_read_observes_a_frame_after_the_initial_snapshot() {
+        let server = start();
+        let pauses = PauseController::bind(&server.dir);
+        let owner = server.owner().await;
+        let pane = create(
+            &owner,
+            80,
+            24,
+            sh("stty -echo; printf ready; read -r line; printf ' changed'; read -r line"),
+        )
+        .await;
+        let mut output = Watching::open(&owner, &pane.pane_id).await.unwrap();
+        output.wait_screen("ready").await;
+
+        let mut request = ReadRequest {
+            pane_id: pane.pane_id.clone(),
+            ..Default::default()
+        };
+        let first = read(&owner, &request).await.unwrap();
+        assert_eq!(first.lines[0], "ready");
+        request.since_seq = Some(first.seq);
+        request.wait_ms = Some(1000);
+        let mut reader = server.raw_greeted("waiting-reader", Vec::new()).await;
+        let point = "bus-pane-read-snapshot-ready";
+        pause(&server, point);
+        send_call(&mut reader, 1, "pane.read", &request).await;
+        let held = pauses.wait(point).await;
+
+        // The supervisor notifies the read before forwarding this frame.
+        raw(&owner, &pane.pane_id, "go\n").await.unwrap();
+        output.wait_screen("ready changed").await;
+        held.release().await;
+
+        let (id, reply) = next_reply(&mut reader).await;
+        assert_eq!(id, 1);
+        let changed = ReadReply::decode(reply.unwrap()).unwrap();
+        assert!(
+            changed.seq > first.seq,
+            "pane.read returned the stale snapshot"
+        );
+        assert_eq!(changed.lines[0], "ready changed");
+    }
+
+    #[tokio::test]
     async fn an_input_whose_reply_was_lost_is_applied_once() {
         let server = start();
         let pauses = PauseController::bind(&server.dir);

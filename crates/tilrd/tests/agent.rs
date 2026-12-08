@@ -386,6 +386,13 @@ async fn the_panes_socket_works_after_a_reload() {
     assert_eq!(&got, b"ok");
 }
 
+fn kill_server_and_wait(server: &mut Server) {
+    let exited = server_owner::watch(server.child.id()).expect("watch server exit");
+    server.child.kill().unwrap();
+    assert!(server_owner::wait(&exited), "killed server did not exit");
+    assert!(server.child.try_wait().unwrap().is_some());
+}
+
 #[tokio::test]
 async fn the_sockets_a_killed_server_left_are_removed_when_the_next_starts() {
     let mut server = Server::start(&[]);
@@ -398,8 +405,7 @@ async fn the_sockets_a_killed_server_left_are_removed_when_the_next_starts() {
     let other_pane = other_client.open_pane().await;
     let live = pane_socket(&other, &mut other_client, other_pane).await;
     let dir = server.dir.clone();
-    server.child.kill().unwrap();
-    server.child.wait().unwrap();
+    kill_server_and_wait(&mut server);
     drop(client);
     // SIGKILL leaves the socket. (Not asserted: where the runtime directory
     // is shared, as under /tmp on macOS, a server another test starts at
@@ -412,6 +418,72 @@ async fn the_sockets_a_killed_server_left_are_removed_when_the_next_starts() {
         "the killed server's directory stays"
     );
     assert!(live.0.exists(), "the live server's socket stays");
+}
+
+#[cfg(feature = "failpoints")]
+#[tokio::test]
+async fn the_owner_can_stop_a_server_while_signal_handlers_are_installed() {
+    use tokio::net::{UnixDatagram, UnixListener};
+    use tokio::time::timeout;
+
+    let dir = Server::scratch_dir();
+    let controller = PauseController::bind(&dir);
+    let signal_path = dir.join("signal.sock");
+    let listener = UnixListener::bind(&signal_path).unwrap();
+    let ready_path = dir.join("ready.sock");
+    let ready = UnixDatagram::bind(&ready_path).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tilrd"));
+    Server::environment(
+        &mut command,
+        &dir,
+        "supervisor-before-signals=pause;supervisor-hold-startup-signals=pause",
+    );
+    command
+        .args(["--listen", "127.0.0.1:0"])
+        .env("TILR_TEST_STARTUP_SIGNAL_GATE", signal_path)
+        .env("NOTIFY_SOCKET", ready_path);
+    let mut next = Server::spawn_owned(command, dir);
+    let before_signals = controller.wait("supervisor-before-signals").await;
+    let (mut signal, _) = timeout(TIMEOUT, listener.accept())
+        .await
+        .expect("server did not connect its signal gate")
+        .unwrap();
+
+    // Close ownership once. The older recorder receives this SIGTERM, then
+    // pauses before storing it. Another SIGTERM would conceal the loss.
+    let stopped = tokio::task::spawn_blocking(move || {
+        next.owner.close();
+        assert!(next.child.try_wait().unwrap().unwrap().success());
+    });
+    let mut entered = [0];
+    timeout(TIMEOUT, signal.read_exact(&mut entered))
+        .await
+        .expect("startup recorder did not receive the owner's SIGTERM")
+        .unwrap();
+    assert_eq!(&entered, b"s");
+    before_signals.release().await;
+
+    // Fixed: startup reaches the signal barrier. Unfixed: startup drains
+    // the still-empty record and reaches READY while the old handler runs.
+    let mut message = [0; 7];
+    tokio::select! {
+        holding = controller.wait("supervisor-hold-startup-signals") => {
+            holding.release().await;
+        }
+        ready = timeout(TIMEOUT, ready.recv(&mut message)) => {
+            assert_eq!(ready.expect("server did not reach startup handoff").unwrap(), message.len());
+            assert_eq!(&message, b"READY=1");
+        }
+    }
+    timeout(TIMEOUT, signal.write_all(b"r"))
+        .await
+        .unwrap()
+        .unwrap();
+
+    timeout(TIMEOUT * 2, stopped)
+        .await
+        .expect("owner did not finish waiting for server exit")
+        .unwrap();
 }
 
 #[tokio::test]
