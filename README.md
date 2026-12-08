@@ -1391,12 +1391,13 @@ and may do only what its token lists (least privilege; design R1-R9 in
   at once, instances get new tokens, outside participants are closed with 4003.
 - **Limits.** A token's blocks are checked when it is first verified (above), so no token
   makes a decision costly; a decision makes at most 1000 facts in 100 iterations and 1000
-  steps (facts matched against a rule's body; and stops after 50 ms of wall clock as a
-  backstop), else it is `denied` with `authorization limit reached`; any error
-  is a denial. A call whose `target` is over 512 bytes is `denied` unread (no participant has
-  such a name); audit lines show at most 128 bytes of a target. Decisions are cached for 1 s,
+  steps (predicate matches and expression operations). Exceeding a work budget produces
+  `denied` with `authorization limit reached`. Descheduling leaves the work budgets
+  unchanged. Any authorization error is a denial. A call whose `target` is over 512 bytes
+  is `denied` unread (no participant has such a name). Audit lines show at most 128 bytes
+  of a target. Decisions are cached for 1 s,
   keyed by a SHA-256 of the request (a revocation drops those of the tokens it ends, a
-  rotation all; a denial by the wall clock is not cached), parsed tokens (1024) until rotation.
+  rotation all), with up to 1024 parsed tokens cached until rotation.
 - **Audit.** `bus audit:` lines on the log target `tilrd::bus::audit`: every denial (who, the
   first 16 hex digits of the token's revocation id, the kind, the method or subject, the
   target, the reason), every control call allowed, and every mint, renewal, revocation and
@@ -1502,6 +1503,8 @@ connection closed as superseded
 supersedes nobody; an empty `client_id` neither supersedes
 nor is superseded. Numbered input without a stable `client_id` returns
 `Error "numbered input requires a stable client_id"` and is not applied.
+An unnumbered resize from a client without a stable `client_id` publishes
+the applied size change in `PaneList` without sending an `InputAck`.
 Numbered input naming no running pane receives `Error "no such pane: <name as sent>"`
 followed by `InputAck` for that exact pane string and delivery sequence. This is a
 terminal rejection: the client reclaims that pane's queued input through that sequence,
@@ -1724,7 +1727,10 @@ Integration test servers use an internal ownership connection
 (`TILR_TEST_OWNER_SOCKET`) independent of their command socket. The harness registers
 a process exit watcher before acknowledging startup. Closing ownership, including
 when the test process receives SIGTERM or SIGKILL, requests normal shutdown of the
-server and its panes. Executable reloads reconnect to the same owner.
+server and its panes. Executable reloads reconnect to the same owner. During startup
+the signal thread finishes any in-flight recorder before tilrd swaps handlers
+and reads the recorded signals. This preserves a shutdown request even if
+the owner closes just as tilrd installs its runtime handlers.
 
 The normal `cleanup_stand` integration test runs panic, startup panic, signal and
 controlled timeout cases against both original and copied executables. To select

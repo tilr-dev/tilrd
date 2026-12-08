@@ -287,6 +287,22 @@ class Server:
         os.kill(self.pid, sig)
 
     def stop(self):
+        child = self.popen
+        if child is None:
+            self._stop_by_pid()
+            return
+        if self.pid != child.pid:
+            # A wrapper owns the daemon; send the daemon its shutdown signal first.
+            self._stop_by_pid()
+        else:
+            child.terminate()
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+
+    def _stop_by_pid(self):
         if not self.pid or not self.alive():
             return
         try:
@@ -878,6 +894,14 @@ class LocalCdn:
         """The checksum file of a release archive."""
         return archive.with_name(archive.name + ".sha256")
 
+    @staticmethod
+    def released(archive: Path) -> dict[str, str]:
+        """The programs of a release archive (tilrd, tilr): name -> sha256 of its content."""
+        import hashlib
+        import tarfile
+        with tarfile.open(archive) as tar:
+            return {m.name: hashlib.sha256(tar.extractfile(m).read()).hexdigest() for m in tar.getmembers()}
+
     def write_checksum(self, archive: Path):
         """(Re)write the checksum file of an archive as it is now."""
         import hashlib
@@ -1172,6 +1196,27 @@ class T:
                 return False
         return [p for p in self.procs(r"(^|/)tilrd( |$)") if not re.search(r"(^|/)tilrd pane ", p.cmdline)
                 and "state-formats" not in p.cmdline and not checking(p.pid)]
+
+    def installed_release(self, bin: Path, archive: Path, user: "User"):
+        """Check that tilrd and tilr of a release archive are installed in `bin`: files with the
+        archive's content, mode 0755, owned by `user`."""
+        import hashlib
+        released = LocalCdn.released(archive)
+        for name in ("tilrd", "tilr"):
+            path = bin / name
+            self.ok(path.is_file(), f"{path} is installed")
+            self.eq(hashlib.sha256(path.read_bytes()).hexdigest(), released[name], f"{name} is the one in the release")
+            st = path.stat()
+            self.eq(oct(st.st_mode & 0o777), "0o755", f"{name} is executable")
+            self.eq(st.st_uid, user.uid, f"{name} belongs to {user.name}")
+
+    def one_tilrd_of(self, user: "User", bin: Path) -> Proc:
+        """Check that exactly one server runs, the tilrd of `bin`, as `user`; that server."""
+        daemons = self.tilrd_daemons()
+        self.eq(len(daemons), 1, "one tilrd")
+        self.has(daemons[0].cmdline, str(bin / "tilrd"))
+        self.eq(os.stat(f"/proc/{daemons[0].pid}").st_uid, user.uid, f"tilrd runs as {user.name}")
+        return daemons[0]
 
     def install(self, exe: str = SERVER_EXE, name: str = "tilrd") -> Path:
         """A copy of the server in a directory of its own, where an update may replace it."""
