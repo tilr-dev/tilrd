@@ -57,7 +57,7 @@ const COMPRESS_THRESHOLD: usize = 256;
 const ZSTD_LEVEL: i32 = 1;
 /// Upper bound for a decompressed body, so a hostile packet cannot blow up
 /// memory.
-const MAX_BODY: usize = 64 << 20;
+pub const MAX_BODY: usize = 64 << 20;
 
 #[derive(Debug)]
 pub enum DecodeError {
