@@ -214,15 +214,22 @@ def main() -> int:
         ap.error(f"report not found: {args.report}")
     specs = specmod.load(REPO / "openspec" / "specs")
     registry = load_registry()
+    report_path = args.report or ITESTS / "results" / "latest" / "report.json"
+    coverage_path = args.out / "coverage.json"
     try:
-        status, meta = last_run(args.report or ITESTS / "results" / "latest" / "report.json",
-                                args.out / "coverage.json")
+        status, meta = last_run(report_path, coverage_path)
     except CoverageInputError as e:
         ap.error(str(e))
     data = build(registry, specs, status, meta)
+    try:
+        markdown_bytes = markdown(data).encode("utf-8")
+    except UnicodeEncodeError as e:
+        if report_path.exists():
+            ap.error(f"cannot read report.json at {report_path}: {e}")
+        raise
     args.out.mkdir(parents=True, exist_ok=True)
-    (args.out / "coverage.json").write_text(json.dumps(data, indent=1) + "\n")
-    (args.out / "coverage.md").write_text(markdown(data))
+    coverage_path.write_text(json.dumps(data, indent=1) + "\n")
+    (args.out / "coverage.md").write_bytes(markdown_bytes)
     reqs = [r for c in data["capabilities"] for r in c["requirements"]]
     print(f"coverage: {sum(r['covered'] for r in reqs)}/{len(reqs)} requirements covered; "
           f"wrote {args.out / 'coverage.md'} and coverage.json")

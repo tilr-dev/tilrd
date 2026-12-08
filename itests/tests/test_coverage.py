@@ -179,8 +179,6 @@ class CoverageRunTest(unittest.TestCase):
         self.out.mkdir()
         old_json = self.out / "coverage.json"
         old_md = self.out / "coverage.md"
-        old_json.write_bytes(b"old json\n")
-        old_md.write_bytes(b"old markdown\n")
         explicit = self.root / "other-worktree" / "report.json"
         local = self.root / "itests" / "results" / "latest" / "report.json"
         bad_reports = [
@@ -190,11 +188,14 @@ class CoverageRunTest(unittest.TestCase):
             (b'{"tests": [{}]}', "missing key 'kind'"),
             (b'{"tests": [{"kind": "scenario"}]}', "missing key 'id'"),
             (b'{"tests": {}}', "tests must be an array"),
+            (b'{"tests": [], "started": "\\ud800"}', "surrogates not allowed"),
         ]
         for report, args in [(explicit, ("--report", str(explicit))), (local, ())]:
             report.parent.mkdir(parents=True)
             for content, reason in bad_reports:
                 with self.subTest(report=report, reason=reason):
+                    old_json.write_bytes(b"old json\n")
+                    old_md.write_bytes(b"old markdown\n")
                     report.write_bytes(content)
                     stderr = io.StringIO()
                     with contextlib.redirect_stderr(stderr):
