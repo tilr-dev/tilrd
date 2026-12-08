@@ -1474,7 +1474,7 @@ before.
 
 Clients may send requests immediately after a valid `Hello`, including a repeated
 `Hello` on the same connection. While waiting for the pane probes, the server
-queues up to 128 packets and 64 MiB per connection. It sends `HelloAck` before
+queues known messages up to 128 packets and 64 MiB per connection. It sends `HelloAck` before
 processing those packets in arrival order. If either limit is exceeded, the
 server sends `Error { message: "too much data before HelloAck" }` and closes the
 connection.

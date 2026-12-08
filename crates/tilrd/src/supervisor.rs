@@ -2467,6 +2467,14 @@ impl Supervisor {
         let Some(client) = self.clients.get_mut(&client_id) else {
             return;
         };
+        let mut envelope = match tilr_proto::decode::<ClientMessage>(&packet) {
+            Ok(envelope) => envelope,
+            Err(err) => return self.send_error(client_id, &format!("bad packet: {err}")),
+        };
+        // A message type this server does not know; see tilr.proto.
+        if envelope.msg.is_none() {
+            return;
+        }
         if let Some(pending) = &mut client.hello_pending {
             if pending.packets.len() >= HELLO_QUEUE_PACKETS
                 || packet.len() > HELLO_QUEUE_BYTES - pending.queued_bytes
@@ -2478,26 +2486,12 @@ impl Supervisor {
             return;
         }
         let greeted = client.greeted;
-        let (packet, input_seq) = match tilr_proto::decode::<ClientMessage>(&packet) {
-            Ok(mut envelope) => {
-                let input_seq = envelope.input_seq;
-                envelope.input_probe = 0;
-                envelope.input_forget = false;
-                envelope.input_identity = self
-                    .clients
-                    .get(&client_id)
-                    .map(|client| client.input_identity.clone())
-                    .unwrap_or_default();
-                (tilr_proto::encode(&envelope), input_seq)
-            }
-            Err(err) => return self.send_error(client_id, &format!("bad packet: {err}")),
-        };
-        let msg = match tilr_proto::decode::<ClientMessage>(&packet) {
-            Ok(ClientMessage { msg: Some(msg), .. }) => msg,
-            // A message type this server does not know; see tilr.proto.
-            Ok(_) => return,
-            Err(err) => return self.send_error(client_id, &format!("bad packet: {err}")),
-        };
+        let input_seq = envelope.input_seq;
+        envelope.input_probe = 0;
+        envelope.input_forget = false;
+        envelope.input_identity = client.input_identity.clone();
+        let packet = tilr_proto::encode(&envelope);
+        let msg = envelope.msg.expect("known message");
         // A client speaking another version of the protocol would be
         // misunderstood in ways nobody notices; it is turned away instead.
         match &msg {
