@@ -1391,12 +1391,12 @@ and may do only what its token lists (least privilege; design R1-R9 in
   at once, instances get new tokens, outside participants are closed with 4003.
 - **Limits.** A token's blocks are checked when it is first verified (above), so no token
   makes a decision costly; a decision makes at most 1000 facts in 100 iterations and 1000
-  steps (facts matched against a rule's body; and stops after 50 ms of wall clock as a
-  backstop), else it is `denied` with `authorization limit reached`; any error
-  is a denial. A call whose `target` is over 512 bytes is `denied` unread (no participant has
+  steps (predicate matches and expression operations). Exceeding a work budget produces
+  `denied` with `authorization limit reached`. Descheduling leaves the work budgets
+  unchanged. Any authorization error is a denial. A call whose `target` is over 512 bytes is `denied` unread (no participant has
   such a name); audit lines show at most 128 bytes of a target. Decisions are cached for 1 s,
   keyed by a SHA-256 of the request (a revocation drops those of the tokens it ends, a
-  rotation all; a denial by the wall clock is not cached), parsed tokens (1024) until rotation.
+  rotation all), with up to 1024 parsed tokens cached until rotation.
 - **Audit.** `bus audit:` lines on the log target `tilrd::bus::audit`: every denial (who, the
   first 16 hex digits of the token's revocation id, the kind, the method or subject, the
   target, the reason), every control call allowed, and every mint, renewal, revocation and

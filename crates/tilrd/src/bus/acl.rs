@@ -23,8 +23,7 @@
 //!   no Datalog (key epoch, revocation of the token and of its minters, the
 //!   instance's connection, expiry, origin), then the decision cache (1 s), then a
 //!   fresh Biscuit authorizer with the request's facts, the deterministic limits of
-//!   1000 facts and 100 iterations (a wall-clock limit of 50 ms is a backstop only,
-//!   and a decision it ends is never cached), and the policies of [`POLICIES`], which
+//!   1000 facts, 100 iterations and 1000 steps, and the policies of [`POLICIES`], which
 //!   read the authority block only: an appended block adds checks, never rights. Any
 //!   error is a denial.
 //! - **Expiry and renewal**: tokens live at most 24 h. A sweeper renews an instance's
@@ -124,9 +123,6 @@ const UNREGISTERED_GRACE: Duration = Duration::from_secs(1);
 /// The most rights facts a token's authority block may hold: with the request's
 /// facts it stays under the run limit of 1000 facts.
 const MAX_RIGHTS_FACTS: usize = 512;
-/// The wall-clock backstop of one decision; the deterministic limits of
-/// [`run_limits`] are the real bound (R7).
-const MAX_TIME: Duration = Duration::from_millis(50);
 /// The control actions (R3, `tilr.bus.v1` `bus.*` header); `server.reload` and
 /// `server.update` are their own actions. `server.command` is no right at all: it is
 /// the owner's on the Unix socket only.
@@ -182,16 +178,16 @@ allow if kind("pane");
 deny if true;
 "#;
 
-/// The run limits of one decision (R7): 1000 facts, 100 iterations and
-/// biscuit-auth's step budget (1000 steps) bound the work the same way on every
-/// machine; the time limit only stops a run that the machine's load stretches far
-/// beyond them, and its denial is not cached.
+/// Bound a decision by Datalog work (R7) so descheduling cannot exhaust its budget.
 fn run_limits() -> AuthorizerLimits {
     AuthorizerLimits {
         max_facts: 1000,
         max_iterations: 100,
-        max_time: MAX_TIME,
-        ..AuthorizerLimits::default()
+        max_steps: 1000,
+        // Biscuit requires a deadline. Use its maximum serializable duration as
+        // an effectively disabled timer. Duration::MAX would overflow Instant
+        // when Biscuit computes the deadline.
+        max_time: Duration::from_nanos(u64::MAX),
     }
 }
 
@@ -602,9 +598,9 @@ const UNREADABLE: &str = "an appended block does not read";
 /// fact, no rule, no scope, no public key), at most [`MAX_BLOCK_CHECKS`] queries,
 /// each reading only [`REQUEST_FACTS`] with at most [`MAX_CHECK_PREDICATES`]
 /// predicates, and at most [`MAX_BLOCK_OPS`] expression operations, none of them a
-/// closure over values (`.all`, `.any`), a regex or an extern function. Biscuit
-/// checks its time limit only between checks, so one check must never be costly:
-/// with one binding per check and a bounded expression it never is. Anything it does
+/// closure over values (`.all`, `.any`), a regex or an extern function. These
+/// restrictions keep each check to one binding and bound expression work along
+/// with Biscuit's step budget. Anything it does
 /// not know is refused: a field the schema does not have, a schema version above
 /// biscuit-auth's, an unknown kind or operation.
 /// `symbols`: the token's symbol table up to the block before; the block's own are
@@ -1743,9 +1739,8 @@ impl Acl {
         result.map_err(Denied::new)
     }
 
-    /// A fresh Biscuit authorizer for one request (R6, R7); whether its result may
-    /// be cached (not when the wall-clock backstop ended it: the load of the
-    /// moment, not the token, decided).
+    /// Decide with a fresh Biscuit authorizer (R6, R7). If the library reports a
+    /// timeout, keep that transient error out of the decision cache.
     fn datalog(
         &self,
         parsed: &Parsed,
@@ -4782,36 +4777,72 @@ mod tests {
     }
 
     #[test]
-    fn a_timeout_is_denied_and_never_cached() {
+    fn descheduling_does_not_deny_a_valid_request() {
         let mut f = fixture("s");
-        assert_eq!(run_limits().max_time, Duration::from_millis(50));
-        assert_eq!(run_limits().max_facts, 1000);
-        assert_eq!(run_limits().max_iterations, 100);
-        assert_eq!(run_limits().max_steps, 1000);
-        let p = holder(minted(&f, &rights(|r| r.call = strings(&["test.*"]))));
-        let echo = call("test.echo", "");
-        // A machine so loaded that the backstop ends the run: denied this once.
+        let token = f
+            .acl
+            .mint_instance(
+                &Identity::Instance("provider".into()),
+                &rights(|r| r.call = strings(&["test.*"])),
+                7,
+                true,
+                "",
+            )
+            .unwrap();
+        let p = holder(token);
         let acl = Arc::get_mut(&mut f.acl).unwrap();
-        acl.policies =
-            AuthorizerBuilder::new()
-                .code(POLICIES)
-                .unwrap()
-                .set_limits(AuthorizerLimits {
-                    max_time: Duration::ZERO,
-                    ..run_limits()
-                });
+        acl.policies = acl
+            .policies
+            .clone()
+            .check("check if true.extern::pause()")
+            .unwrap()
+            .register_extern_func(
+                "pause".into(),
+                biscuit_auth::datalog::ExternFunc::new(Arc::new(|value, _| {
+                    // Hold an in-flight check past the old deadline without
+                    // relying on machine load or doing extra Datalog work.
+                    let deadline = Instant::now() + Duration::from_millis(50);
+                    while Instant::now() <= deadline {
+                        std::hint::spin_loop();
+                    }
+                    Ok(value)
+                })),
+            );
+        f.acl.authorize(&p, None, &call("test.echo", "")).unwrap();
+        assert_eq!(lock(&f.acl.decisions).len(), 1);
+    }
+
+    #[test]
+    fn token_checks_exceeding_the_step_budget_are_denied() {
+        let f = fixture("s");
+        let token = minted(&f, &rights(|r| r.call = strings(&["test.*"])));
+        let predicates = ["kind(\"call\")"; MAX_CHECK_PREDICATES].join(", ");
+        let checks = format!("check if {predicates};\n").repeat(MAX_BLOCK_CHECKS);
+        let mut credential = tilr_bus::Credential::from_bytes(token.bytes);
+        // Each check has one binding. The blocks individually fit the token's
+        // shape limits, but evaluating them together costs over 1000 steps.
+        for _ in 0..4 {
+            credential = credential.attenuate(&checks).unwrap();
+        }
+        let bytes = credential.as_bytes();
+        let parsed = f.acl.verify(bytes).unwrap();
+        let request = call("test.echo", "");
+        let owner = Principal::tilrd();
+        let facts = request_facts(&request).unwrap();
+        assert!(matches!(
+            f.acl
+                .datalog_run(&parsed, &owner.identity.to_string(), &owner.origin, &facts),
+            Err(TokenError::RunLimit(
+                biscuit_auth::error::RunLimit::TooManySteps
+            ))
+        ));
         assert_eq!(
-            f.acl.authorize(&p, None, &echo).unwrap_err().reason,
+            f.acl
+                .authorize(&owner, Some(bytes), &request)
+                .unwrap_err()
+                .reason,
             "authorization limit reached"
         );
-        assert!(lock(&f.acl.decisions).is_empty());
-        let acl = Arc::get_mut(&mut f.acl).unwrap();
-        acl.policies = AuthorizerBuilder::new()
-            .code(POLICIES)
-            .unwrap()
-            .set_limits(run_limits());
-        assert!(f.acl.authorize(&p, None, &echo).is_ok());
-        assert_eq!(lock(&f.acl.decisions).len(), 1);
     }
 
     #[test]
