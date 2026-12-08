@@ -175,6 +175,40 @@ class CoverageRunTest(unittest.TestCase):
         self.assertEqual(old_json.read_text(), "old json")
         self.assertEqual(old_md.read_text(), "old markdown")
 
+    def test_unreadable_run_report_fails_without_writing(self):
+        self.out.mkdir()
+        old_json = self.out / "coverage.json"
+        old_md = self.out / "coverage.md"
+        explicit = self.root / "other-worktree" / "report.json"
+        local = self.root / "itests" / "results" / "latest" / "report.json"
+        bad_reports = [
+            (b'{"tests": [', "Expecting value"),
+            (b"\xff", "invalid start byte"),
+            (b"{}", "missing key 'tests'"),
+            (b'{"tests": [{}]}', "missing key 'kind'"),
+            (b'{"tests": [{"kind": "scenario"}]}', "missing key 'id'"),
+            (b'{"tests": {}}', "tests must be an array"),
+            (b'{"tests": [], "started": "\\ud800"}', "surrogates not allowed"),
+        ]
+        for report, args in [(explicit, ("--report", str(explicit))), (local, ())]:
+            report.parent.mkdir(parents=True)
+            for content, reason in bad_reports:
+                with self.subTest(report=report, reason=reason):
+                    old_json.write_bytes(b"old json\n")
+                    old_md.write_bytes(b"old markdown\n")
+                    report.write_bytes(content)
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stderr(stderr):
+                        with self.assertRaises(SystemExit) as error:
+                            self.generate(*args)
+
+                    self.assertEqual(error.exception.code, 2)
+                    self.assertIn(f"cannot read report.json at {report}", stderr.getvalue())
+                    self.assertIn(reason, stderr.getvalue())
+                    self.assertNotIn("Traceback", stderr.getvalue())
+                    self.assertEqual(old_json.read_bytes(), b"old json\n")
+                    self.assertEqual(old_md.read_bytes(), b"old markdown\n")
+
     def test_unreadable_previous_coverage_fails_without_writing(self):
         self.out.mkdir()
         old_json = self.out / "coverage.json"
