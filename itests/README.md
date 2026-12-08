@@ -84,8 +84,14 @@ Check the stand and the real UC-033 runner path in an isolated network namespace
 
 ```sh
 docker run --rm --network none -v "$PWD":/src:ro -w /src python:3.12-slim \
-  python3 -m unittest discover -s itests/tests -v
+  python3 -m unittest discover -s itests/tests -p test_port_stand.py -v
 ```
+
+The image has Python only: the command selects `test_port_stand.py`, which needs no
+cargo, git or network. The other tests under `itests/tests` need host tools
+(`test_fresh.py` and `test_build.py` run cargo, `test_coverage.py` runs git) and fail
+in this image. `tests/test_readme.py` runs this command as written (skipped without a
+running docker) and checks that it passes and reaches the UC-033 runner test.
 
 ## Controlled UC-043 echo delay
 
@@ -199,6 +205,8 @@ The deterministic regression in `tests/test_fresh.py` uses a dependency-free Car
 build script to generate Rust from a schema, fails between the two target builds,
 then restores old source mtimes to model a new mount. Run it with
 `python3 -m unittest discover -s itests/tests -p test_fresh.py` from the repo root.
+`tests/test_build.py` (the build packager, run on a dependency-free Cargo workspace)
+also needs cargo on the host: `python3 -m unittest discover -s itests/tests -p test_build.py`.
 
 Checked by building three trees in a row with `./dt call --commit X --source DIR server`:
 A, then B (A with one more value in `enum FsChange` of tilr.proto and nothing else),

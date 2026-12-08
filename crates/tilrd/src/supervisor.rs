@@ -2471,11 +2471,11 @@ impl Supervisor {
             Ok(envelope) => envelope,
             Err(err) => return self.send_error(client_id, &format!("bad packet: {err}")),
         };
-        // A message type this server does not know; see tilr.proto.
-        if envelope.msg.is_none() {
-            return;
-        }
         if let Some(pending) = &mut client.hello_pending {
+            // Unknown message types do not consume queue space.
+            if envelope.msg.is_none() {
+                return;
+            }
             if pending.packets.len() >= HELLO_QUEUE_PACKETS
                 || packet.len() > HELLO_QUEUE_BYTES - pending.queued_bytes
             {
@@ -2486,15 +2486,17 @@ impl Supervisor {
             return;
         }
         let greeted = client.greeted;
-        let input_seq = envelope.input_seq;
         envelope.input_probe = 0;
         envelope.input_forget = false;
         envelope.input_identity = client.input_identity.clone();
+        if prost::Message::encoded_len(&envelope) > tilr_proto::MAX_BODY {
+            return self.send_error(client_id, "bad packet: stamped packet body exceeds limit");
+        }
         let packet = tilr_proto::encode(&envelope);
-        let msg = match tilr_proto::decode::<ClientMessage>(&packet) {
-            Ok(ClientMessage { msg: Some(msg), .. }) => msg,
-            Ok(_) => return,
-            Err(err) => return self.send_error(client_id, &format!("bad packet: {err}")),
+        let input_seq = envelope.input_seq;
+        let Some(msg) = envelope.msg else {
+            // A message type this server does not know; see tilr.proto.
+            return;
         };
         // A client speaking another version of the protocol would be
         // misunderstood in ways nobody notices; it is turned away instead.
