@@ -1293,6 +1293,8 @@ async fn serve_websocket<S>(
     let drained = events.clone();
     let (mut window, acks) = outbox::BulkWindow::new();
     let mut writer = tokio::spawn(async move {
+        #[cfg(feature = "failpoints")]
+        let mut pause_bulk = crate::fail::armed("client-before-first-bulk-write");
         let how = loop {
             let open = window.open();
             let (message, outgoing) = tokio::select! {
@@ -1318,6 +1320,10 @@ async fn serve_websocket<S>(
                 }
                 _ => None,
             };
+            #[cfg(feature = "failpoints")]
+            if outgoing.as_ref().is_some_and(Outgoing::bulk) && std::mem::take(&mut pause_bulk) {
+                crate::fail::point_async("client-before-first-bulk-write".into()).await;
+            }
             let send = sink.send(message);
             tokio::pin!(send);
             tokio::select! {
@@ -2136,6 +2142,10 @@ impl Supervisor {
         if let Some(execs) = &mut self.execs
             && execs.stop_all(exec::End::Reload).await
         {
+            #[cfg(feature = "failpoints")]
+            if crate::fail::armed("reload-before-client-flush") {
+                crate::fail::point_async("reload-before-client-flush".into()).await;
+            }
             self.flush_clients().await;
         }
 
