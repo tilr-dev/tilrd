@@ -11,7 +11,7 @@
 //! | `test.whoami` | its identity; the owner's connections answer their client name |
 //! | `test.from` | the caller's identity (`from`) |
 //! | `test.env` | JSON `{"env": {...}, "fds": [...]}`: its environment and the descriptors open when it started |
-//! | `test.sleep` | `slept` after `<ms>` (default 10000); an abort is recorded |
+//! | `test.sleep` | `slept` after `<ms>` (default 10000); `pending` waits for cancellation, and an abort is recorded |
 //! | `test.started` | `started` once the handler of call `<id>` of `test.sleep`, `test.count`, `test.flood` or `test.bulk` has started, so a cancel sent after it finds it running |
 //! | `test.nested` | `<wait_ms> <method> [<target>]`: waits, then calls `method` with the time left and answers its reply |
 //! | `test.deadline` | the `timeout_ms` it was called with |
@@ -28,10 +28,13 @@
 //!
 //! Environment: `TEST_CLIENT_NAME` (else `TILR_INSTANCE`, else `test-runtime`) is the
 //! client name; `TEST_SUBSCRIBE` names patterns (comma-separated) to subscribe to at
-//! start; `TEST_NO_HELLO` set: connect (or keep descriptor 3) and never say `Hello`;
+//! start; `TEST_NO_HELLO` set: connect and wait for EOF on the instance socket (or
+//! keep inherited descriptor 3 open), without sending `Hello`;
+//! `TEST_RECORD_CREDIT_WAIT` set: record the first pending flood write at zero credit;
 //! `TEST_STDERR` is written to stderr at start. It exits 0 when its connection ends,
 //! unless `test.close_bus` closed it.
 
+use std::future::{pending, poll_fn};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::Duration;
@@ -136,7 +139,20 @@ fn json_string(text: &str) -> String {
 /// The descriptors open now, probed without opening any.
 fn open_fds() -> Vec<i32> {
     (0..1024)
-        .filter(|fd| std::fs::metadata(format!("/dev/fd/{fd}")).is_ok())
+        .filter(|&fd| {
+            loop {
+                // SAFETY: F_GETFD takes only the integer descriptor.
+                if unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0 {
+                    return true;
+                }
+                let error = std::io::Error::last_os_error();
+                match error.raw_os_error() {
+                    Some(libc::EBADF) => return false,
+                    Some(libc::EINTR) => continue,
+                    _ => panic!("F_GETFD failed for descriptor {fd}: {error}"),
+                }
+            }
+        })
         .collect()
 }
 
@@ -166,9 +182,16 @@ async fn env(_: Request) -> Result<String, BusError> {
 }
 
 async fn sleep(request: Request) -> Result<&'static str, BusError> {
-    let ms: u64 = number(&request, 10_000)?;
+    let ms = if text(&request) == "pending" {
+        None
+    } else {
+        Some(number(&request, 10_000)?)
+    };
     let guard = OnAbort::start(request.id, format!("aborted test.sleep {}", request.id));
-    tokio::time::sleep(Duration::from_millis(ms)).await;
+    match ms {
+        Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+        None => pending().await,
+    }
     guard.disarm();
     Ok("slept")
 }
@@ -218,10 +241,25 @@ async fn flood(
     );
     let chunk = chunk.min(out.window() as usize).max(1);
     let block = Bytes::from(vec![b'x'; chunk]);
+    let mut record_wait = std::env::var_os("TEST_RECORD_CREDIT_WAIT").is_some();
     let mut sent = 0u64;
     while sent < total {
         let len = (total - sent).min(chunk as u64) as usize;
-        out.write(block.slice(..len)).await?;
+        let payload = block.slice(..len);
+        if record_wait && out.credit() == 0 {
+            let mut write = std::pin::pin!(out.write(payload));
+            poll_fn(|cx| {
+                let result = write.as_mut().poll(cx);
+                if record_wait && result.is_pending() {
+                    record(format!("waiting for credit {}", request.id));
+                    record_wait = false;
+                }
+                result
+            })
+            .await?;
+        } else {
+            out.write(payload).await?;
+        }
         sent += len as u64;
     }
     guard.disarm();
@@ -350,7 +388,7 @@ fn options(client_name: &str) -> ConnectOptions {
 
 fn hold_forever() -> ! {
     loop {
-        std::thread::sleep(Duration::from_secs(3600));
+        std::thread::park();
     }
 }
 
@@ -364,10 +402,13 @@ fn main() {
         eprintln!("{line}");
     }
     if std::env::var_os("TEST_NO_HELLO").is_some() {
-        // Descriptor 3 stays open as inherited; a socket is connected and kept.
-        let _stream = std::env::var(tilr_bus::env::BUS_SOCK)
-            .ok()
-            .and_then(|path| std::os::unix::net::UnixStream::connect(path).ok());
+        if let Some(path) = std::env::var_os(tilr_bus::env::BUS_SOCK) {
+            let mut stream = std::os::unix::net::UnixStream::connect(path).unwrap();
+            std::io::copy(&mut stream, &mut std::io::sink()).unwrap();
+            eprintln!("no-Hello runtime observed EOF");
+            return;
+        }
+        // Descriptor 3 stays open as inherited.
         hold_forever();
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()

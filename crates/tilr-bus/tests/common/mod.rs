@@ -3,6 +3,8 @@
 
 #![allow(dead_code)] // Each test file uses part of the harness.
 
+use std::future::Future;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -17,6 +19,30 @@ use tokio_tungstenite::tungstenite::handshake::server::{
 use tokio_tungstenite::tungstenite::{Message as WsMessage, http::HeaderValue};
 
 pub const WAIT: Duration = Duration::from_secs(10);
+
+/// Bound the whole test even when the expected event never arrives.
+pub async fn within<T>(test: impl Future<Output = T>) -> T {
+    tokio::time::timeout(WAIT, test)
+        .await
+        .expect("test exceeded its deadline")
+}
+
+pub struct TestDir(pub PathBuf);
+
+impl TestDir {
+    pub fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("tilr-bus-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 pub fn env(msg: Msg) -> Envelope {
     Envelope { msg: Some(msg) }
@@ -89,6 +115,13 @@ impl Peer {
             link: Link::Stream(stream, BytesMut::new()),
             headers: Vec::new(),
         }
+    }
+
+    pub async fn shutdown_write(&mut self) {
+        let Link::Stream(stream, _) = &mut self.link else {
+            panic!("not a stream socket");
+        };
+        within(stream.shutdown()).await.unwrap();
     }
 
     /// Accept one WebSocket connection on `listener`, agreeing on `tilr.bus.v1`.
@@ -183,11 +216,6 @@ impl Peer {
             .expect("connection closed")
             .msg
             .expect("an envelope of a known kind")
-    }
-
-    /// Whether nothing arrives for a while.
-    pub async fn quiet(&mut self, wait: Duration) -> bool {
-        tokio::time::timeout(wait, self.recv_inner()).await.is_err()
     }
 
     /// Take the client's Hello and answer `ack`.
