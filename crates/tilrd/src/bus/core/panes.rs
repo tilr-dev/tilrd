@@ -2095,6 +2095,13 @@ fn read(
         let answer = match change {
             None => first,
             Some(change) => {
+                #[cfg(feature = "failpoints")]
+                {
+                    const SNAPSHOT_READY: &str = "bus-pane-read-snapshot-ready";
+                    if crate::fail::armed(SNAPSHOT_READY) {
+                        crate::fail::point_async(SNAPSHOT_READY.into()).await;
+                    }
+                }
                 let wait = Wait {
                     core: &core,
                     ctx: &ctx,
@@ -2203,7 +2210,9 @@ impl Wait<'_> {
             if latest.seq > since || !latest.alive {
                 return latest;
             }
-            if let Some(exit_code) = change.borrow_and_update().exit {
+            // Inspect the exit without marking a frame newer than our snapshot
+            // as seen. changed() consumes the notification before we refresh.
+            if let Some(exit_code) = change.borrow().exit {
                 latest.alive = false;
                 latest.exit_code = Some(exit_code);
                 return latest;
