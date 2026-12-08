@@ -14,8 +14,8 @@ categories = ["network-programming", "encoding"]
 [dependencies]
 tilr-websocket.workspace = true
 base64 = "0.23"
-# `Credential::attenuate` (feature `attenuate`, design R5): exact version and features, as tilrd.
-biscuit-auth = { version = "=6.0.0", default-features = false, features = ["datalog-macro"], optional = true }
+# `Credential::attenuate` (feature `attenuate`, design R5): exact version, as tilrd.
+biscuit-auth = { version = "=7.0.0-rc.1", default-features = false, optional = true }
 bytes.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 libc = "0.2"

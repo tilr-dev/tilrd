@@ -22,14 +22,13 @@ tilr-proto.workspace = true
 tilr-bus = { path = "../tilr-bus", features = ["attenuate"] }
 tilr-screen.workspace = true
 anyhow.workspace = true
-# Bus rights (design R1): exact version, without PEM and full regex. On 2026-11-18 biscuit-auth
-# 6.0.0 does not build without `datalog-macro` (E0432 `super::ToAnyParam`; recheck: a scratch
-# crate with `biscuit-auth = { version = "=6.0.0", default-features = false }`, `cargo check`).
-# When a stable 7.x builds: drop the pin and `datalog-macro`, and the two ignores in deny.toml.
-biscuit-auth = { version = "=6.0.0", default-features = false, features = ["datalog-macro"] }
-# The prost of biscuit-auth's protobuf schema (already in the tree through it): an
-# appended block is decoded from its signed bytes, never read from printed source.
-biscuit-prost = { package = "prost", version = "0.10", default-features = false }
+# Bus rights (design R1): exact version, without PEM and full regex. 7.0.0-rc.1, not 6.0.0:
+# 6.0.0 pins ed25519-dalek 2 and with it curve25519-dalek 4 (RUSTSEC-2026-0620, fixed in
+# 5.1.0); as of 2026-12-07 no stable 7.x is out (https://crates.io/crates/biscuit-auth/versions).
+# `unsafe-protobuf-access`: its protobuf schema; an appended block is decoded from its signed
+# bytes with it (and the workspace prost, the one biscuit-auth uses), never from printed source.
+# When a stable 7.x is out: move the pin to it.
+biscuit-auth = { version = "=7.0.0-rc.1", default-features = false, features = ["unsafe-protobuf-access"] }
 base64 = "0.23"
 bytes.workspace = true
 clap = { version = "4", features = ["derive", "env"] }

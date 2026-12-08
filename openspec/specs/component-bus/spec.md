@@ -9,6 +9,7 @@ Verified by `crates/tilrd/tests/bus.rs` and the unit tests of `crates/tilrd/src/
 ## Requirements
 
 ### Requirement: Hello comes first and names a version
+**ID**: component-bus-hello-comes-first-and-names-a-version
 `Hello` MUST be the first envelope on a connection, with `protocol_version` 1, and SHALL be answered with `HelloAck` (`protocol_version`, `identity`, `connection_id` growing across reloads, the limits, `server_id`, an instance's `credential`). Any other envelope first, another version, or a wrong `access_token`, `instance_token` or `credential` SHALL get `ConnectionError` (`expected_hello`, `unsupported_version`, `denied`) and the connection closed; nothing SHALL be sent before `HelloAck`.
 
 **Verified by**: `bus::hello_comes_first_and_names_a_version`, `bus::the_first_thing_a_participant_hears_is_its_hello_ack`.
@@ -26,6 +27,7 @@ Verified by `crates/tilrd/tests/bus.rs` and the unit tests of `crates/tilrd/src/
 - **THEN** the first envelope it receives is `HelloAck`
 
 ### Requirement: Unknown envelopes are ignored and bad ones reported
+**ID**: component-bus-unknown-envelopes-are-ignored-and-bad-ones-reported
 Both sides SHALL ignore envelope variants and fields they do not know. On a WebSocket, a message whose flag, compression or protobuf does not decode SHALL be answered with `ConnectionError{code: "bad_frame"}` and the connection MUST stay open; on an instance transport it SHALL close the connection.
 
 **Verified by**: `bus::unknown_envelopes_are_ignored_and_bad_ones_reported`, unit test `codec::tests::unknown_envelope_variants_are_ignored`.
@@ -35,6 +37,7 @@ Both sides SHALL ignore envelope variants and fields they do not know. On a WebS
 - **THEN** it receives `ConnectionError` with code `bad_frame`, then the reply to `pane.list`
 
 ### Requirement: The broker sets who is calling
+**ID**: component-bus-the-broker-sets-who-is-calling
 The broker SHALL set `from` of every forwarded call, event and stream to the sender's identity (`tilrd`, `owner`, `instance:<name>` or `token:<name>`), whatever the sender wrote, and SHALL accept a `Reply`, `Chunk` or `End` only from the connection the call was sent to.
 
 **Verified by**: `bus::from_is_always_the_callers_identity`.
@@ -44,6 +47,7 @@ The broker SHALL set `from` of every forwarded call, event and stream to the sen
 - **THEN** `t-2` sees `from` `instance:t-1`
 
 ### Requirement: Calls are routed by target or by method
+**ID**: component-bus-calls-are-routed-by-target-or-by-method
 A `Call` with a `target` SHALL go to that participant; one without SHALL go to a live, non-draining provider of the method, chosen by the method's `select`: in turn in connection order for `ROUND_ROBIN`, the provider that sent `Activate` last (else the last connected) for `LAST_ACTIVE`. Methods in the namespaces `bus`, `pane`, `server`, `fs`, `exec` and `clipboard` SHALL be provided by `tilrd` only; a `Hello` providing one MUST be refused with `ConnectionError{code: "reserved"}`.
 
 **Verified by**: `bus::calls_go_round_robin_over_the_providers`, `bus::last_active_goes_to_the_provider_that_activated_last`, `bus::reserved_namespaces_cannot_be_provided`.
@@ -61,6 +65,7 @@ A `Call` with a `target` SHALL go to that participant; one without SHALL go to a
 - **THEN** it receives `ConnectionError` with code `reserved` and is restarted with backoff
 
 ### Requirement: Calls between two participants keep their order
+**ID**: component-bus-calls-between-two-participants-keep-their-order
 Calls, and the cancellations of streams, sent by one connection to one provider connection SHALL be delivered in the order they were sent.
 
 **Verified by**: `bus::calls_between_two_participants_keep_their_order`.
@@ -70,6 +75,7 @@ Calls, and the cancellations of streams, sent by one connection to one provider 
 - **THEN** `t-2` records them in the order sent
 
 ### Requirement: Events reach the subscribers connected now
+**ID**: component-bus-events-reach-the-subscribers-connected-now
 An `Event` SHALL be delivered at most once to every connection holding, when it is emitted, an allowed subscription whose pattern matches its subject (segments, `*` for one, a trailing `>` for one or more), in emit order per emitter, with `from` set by the broker; a subscriber that falls behind SHALL lose events, counted, and keep its connection. The broker MUST NOT store events: a later subscriber SHALL NOT receive earlier events.
 
 **Verified by**: `bus::events_reach_the_subscribers_connected_now`, `bus::a_lagging_subscriber_loses_events_not_its_connection`, unit test `events::tests::patterns_match_as_nats_subjects` (crates/tilrd/src/bus/events.rs).
@@ -87,6 +93,7 @@ An `Event` SHALL be delivered at most once to every connection holding, when it 
 - **THEN** it is still connected, it received fewer events than were emitted, and `tilrd_bus_events_dropped_total` counted the rest
 
 ### Requirement: A stream is a call answered in chunks
+**ID**: component-bus-a-stream-is-a-call-answered-in-chunks
 A call to a method whose `MethodSpec.kind` is `STREAM` SHALL be answered by any number of `Chunk` envelopes followed by one `End` or an error `Reply`, all with the call's id, in order; a `Reply` with a payload to a stream SHALL reach the caller as `bad_reply`. The caller MAY end it with `Cancel`; the provider SHALL then receive `Cancel` and later chunks SHALL be dropped. A stream SHALL be authorized as a call.
 
 **Verified by**: `bus::a_stream_is_a_call_answered_in_chunks`.
@@ -100,6 +107,7 @@ A call to a method whose `MethodSpec.kind` is `STREAM` SHALL be answered by any 
 - **THEN** the test runtime records the cancel and no `End` arrives
 
 ### Requirement: The sender learns why a call failed
+**ID**: component-bus-the-sender-learns-why-a-call-failed
 A call SHALL be answered `not_found` when its target does not provide the method or the method is not known, `unavailable` when its target is not connected or a known method has no live, non-draining provider, or the provider goes away before replying, `timeout` at its deadline and `denied` when not allowed; the message SHALL name the participant or method. A method is known while a connection provides it, or when the configuration names it, it is a client method, `ui.notify` or `ui.pick_file`.
 
 **Verified by**: `bus::a_failed_call_says_why`, unit test `a_draining_provider_is_unavailable` (crates/tilrd/src/bus/broker.rs).
@@ -113,6 +121,7 @@ A call SHALL be answered `not_found` when its target does not provide the method
 - **THEN** the reply is `unavailable` with `no provider of ui.notify is connected`
 
 ### Requirement: A call is answered busy when a queue is full
+**ID**: component-bus-a-call-is-answered-busy-when-a-queue-is-full
 A call SHALL be answered `busy` when its caller has 256 (`max_in_flight`) calls and streams pending, counting finished streams whose end still waits behind held chunks; when the callee's interactive lane holds 768 envelopes or 24 MiB unwritten; or when it opens a relayed bulk stream that would pass the reader's relay budget (16 MiB). A callee is not closed for being busy.
 
 **Verified by**: `bus::a_full_queue_is_answered_busy`, `bus::a_reader_that_never_credits_cannot_grow_the_relay`.
@@ -126,6 +135,7 @@ A call SHALL be answered `busy` when its caller has 256 (`max_in_flight`) calls 
 - **THEN** the calls past 768 queued are answered `busy` naming the method, and the provider stays connected
 
 ### Requirement: Deadlines and cancellation reach the callee
+**ID**: component-bus-deadlines-and-cancellation-reach-the-callee
 A call's deadline SHALL be `min(Call.timeout_ms, call_timeout_ms)` (10 s unless configured; `timeout_ms` 0 takes `call_timeout_ms`, and 0 there means none); a stream's SHALL be its own `timeout_ms` only, none if 0. A forwarded call SHALL carry the time left in `timeout_ms`; at the deadline, on the caller's `Cancel` or when the caller's connection ends, the callee SHALL get `Cancel{id}` and a later `Reply`, `Chunk` or `End` SHALL be dropped.
 
 **Verified by**: `bus::a_nested_call_gets_the_time_that_is_left_and_a_cancel`, `bus::late_answers_after_a_timeout_or_a_cancel_are_dropped`, unit tests `a_native_call_past_its_deadline_is_answered_timeout_and_cancelled`, `a_producer_waiting_in_caught_up_returns_when_its_readers_connection_ends` (crates/tilrd/src/bus/broker.rs).
@@ -139,6 +149,7 @@ A call's deadline SHALL be `min(Call.timeout_ms, call_timeout_ms)` (10 s unless 
 - **THEN** `t-2` receives `Cancel` with that call's id
 
 ### Requirement: A lagging subscriber loses events, not its connection
+**ID**: component-bus-a-lagging-subscriber-loses-events-not-its-connection
 An event SHALL be dropped for a subscriber whose interactive lane has held a packet over 250 ms, or holds 768 envelopes or 24 MiB unwritten; dropped events SHALL be counted in `tilrd_bus_events_dropped_total`, and the connection MUST NOT be closed for it.
 
 **Verified by**: `bus::a_lagging_subscriber_loses_events_not_its_connection`.
@@ -148,6 +159,7 @@ An event SHALL be dropped for a subscriber whose interactive lane has held a pac
 - **THEN** it is still connected, it received fewer events than were emitted, and the metric counted the rest
 
 ### Requirement: Streams are paced by the reader's credit
+**ID**: component-bus-streams-are-paced-by-the-reader-s-credit
 A provider SHALL send at most as many bytes of `Chunk.payload`, counted as carried in the envelope (compressed when `content_encoding` is set), as the caller granted (`Call.window`, else `HelloAck.stream_window`, 1 MiB; at most 16 MiB) plus what it returned with `Credit`; the broker MUST end a stream whose provider overruns its credit with `bad_reply` and send the provider `Cancel`. A stream whose reader does not credit SHALL stall only that stream.
 
 **Verified by**: `bus::streams_are_paced_by_the_readers_credit`, `bus::a_stream_that_overruns_its_credit_is_ended`.
@@ -161,6 +173,7 @@ A provider SHALL send at most as many bytes of `Chunk.payload`, counted as carri
 - **THEN** the caller gets `bad_reply` and the provider receives `Cancel`
 
 ### Requirement: The end of a stream comes after its chunks
+**ID**: component-bus-the-end-of-a-stream-comes-after-its-chunks
 The end of a stream (`End`, an error, `unavailable`, `timeout`) SHALL reach its reader after every chunk of it the broker queued or holds, on the stream's lane, and SHALL NOT wait for credit.
 
 **Verified by**: `bus::the_end_of_a_relayed_bulk_stream_waits_behind_held_chunks`, unit test `the_end_of_a_native_stream_needs_no_credit` (crates/tilrd/src/bus/broker.rs).
@@ -170,6 +183,7 @@ The end of a stream (`End`, an error, `unavailable`, `timeout`) SHALL reach its 
 - **THEN** the reader receives every chunk, then `End`
 
 ### Requirement: Bulk data in the network is bounded per connection
+**ID**: component-bus-bulk-data-in-the-network-is-bounded-per-connection
 Across all bulk streams to one connection at most `HelloAck.connection_window` (1 MiB) payload bytes SHALL be sent and not yet credited by the reader; further bulk chunks SHALL wait, while interactive traffic to that connection SHALL keep flowing. When a bulk stream ends, what it sent and the reader did not credit SHALL go back to the window.
 
 **Verified by**: `bus::bulk_data_in_the_network_is_bounded_per_connection`, `bus::a_bulk_stream_that_ends_uncredited_gives_the_window_back`, unit tests `a_native_bulk_stream_waits_for_the_connection_window`, `caught_up_waits_for_the_connection_window` (crates/tilrd/src/bus/broker.rs).
@@ -179,6 +193,7 @@ Across all bulk streams to one connection at most `HelloAck.connection_window` (
 - **THEN** it receives at most 1 MiB of chunks in all, and its `pane.output` frames still arrive
 
 ### Requirement: The relay is bounded per reader
+**ID**: component-bus-the-relay-is-bounded-per-reader
 The provider of a relayed bulk stream SHALL be given `min(Call.window, 1 MiB)` and then credit as its chunks go on to the reader, never past the reader's credit. What the broker has granted and holds of the relayed bulk streams one connection reads SHALL stay within 16 MiB, each held chunk counted as at least 1 KiB (an empty one too); a chunk that would pass it ends its stream `bad_reply`, and a chunk that cannot be relayed ends it `too_large`, with `Cancel` to the provider.
 
 **Verified by**: `bus::a_reader_that_never_credits_cannot_grow_the_relay`, `bus::an_empty_chunk_is_relayed_and_a_flood_of_tiny_ones_ends_the_stream`, `bus::a_chunk_too_large_to_relay_ends_its_stream`.
@@ -192,6 +207,7 @@ The provider of a relayed bulk stream SHALL be given `min(Call.window, 1 MiB)` a
 - **THEN** an empty chunk is relayed like any other, and the stream ends `bad_reply` before 65536 of them are taken
 
 ### Requirement: Interactive traffic goes ahead of bulk traffic
+**ID**: component-bus-interactive-traffic-goes-ahead-of-bulk-traffic
 Each connection's outbound queue SHALL have an interactive lane (replies and chunks of `INTERACTIVE` methods, events, credits, cancels) of at most 1024 envelopes or 32 MiB unwritten, and a bulk lane (chunks and replies of `BULK` methods) of at most 1024 envelopes or 4 MiB, written only when the interactive lane is empty. A connection whose interactive lane is at either bound when an envelope must be queued SHALL be closed 4001 `too slow`, seen if it reads within the 1 s close deadline, else not.
 
 **Verified by**: `bus::interactive_traffic_goes_ahead_of_bulk_traffic`, `bus::a_reader_that_stops_reading_large_interactive_chunks_is_closed_too_slow`, `bus::a_reader_that_never_reads_sees_its_too_slow_connection_end_without_a_code`, unit test `interactive_packets_go_ahead_of_bulk_ones` (crates/tilrd/src/outbox.rs).
@@ -209,6 +225,7 @@ Each connection's outbound queue SHALL have an interactive lane (replies and chu
 - **THEN** its connection ends without a close code, before all of it reached it
 
 ### Requirement: A Hello provides at most 1024 methods
+**ID**: component-bus-a-hello-provides-at-most-1024-methods
 A `Hello` that provides more than 1024 methods SHALL be refused with `ConnectionError{code: "bad_request"}` naming how many it provides, and the connection closed; one that provides 1024 SHALL be greeted.
 
 **Verified by**: `bus::a_hello_provides_at_most_1024_methods`.
@@ -218,6 +235,7 @@ A `Hello` that provides more than 1024 methods SHALL be refused with `Connection
 - **THEN** it receives `ConnectionError` with code `bad_request` whose message says `1025 methods`
 
 ### Requirement: A slow participant does not hold up the others
+**ID**: component-bus-a-slow-participant-does-not-hold-up-the-others
 Calls, events and streams between participants SHALL be routed while another participant is slow to read or to reply.
 
 **Verified by**: `bus::a_slow_participant_does_not_hold_up_the_others`.
@@ -227,6 +245,7 @@ Calls, events and streams between participants SHALL be routed while another par
 - **THEN** every call is answered within the usual time
 
 ### Requirement: A drain ends at its deadline
+**ID**: component-bus-a-drain-ends-at-its-deadline
 Draining a connection, and draining the broker, SHALL wait for the calls in flight until they are answered or the drain's timeout passes, whichever comes first, woken only when the broker's state changes (no polling, no busy loop). At the timeout, the calls still in flight SHALL be answered `unavailable` and their callees SHALL get `Cancel`.
 
 **Verified by**: unit tests `draining_a_connection_ends_at_its_deadline_without_spinning`, `the_broker_drain_ends_at_its_deadline_without_spinning` (crates/tilrd/src/bus/broker.rs).
@@ -240,6 +259,7 @@ Draining a connection, and draining the broker, SHALL wait for the calls in flig
 - **THEN** the drain returns after 50 ms, having looked at the state only a few times; the caller gets `unavailable` and `p-1` gets `Cancel`
 
 ### Requirement: One protocol on every transport
+**ID**: component-bus-one-protocol-on-every-transport
 The server SHALL speak `tilr.bus.v1` (`crates/tilr-bus/proto/bus.proto`) on the TCP port and on the Unix socket over WebSocket with the subprotocol `tilr.bus.v1`, one `Envelope` per binary message after a flag byte (`0` plain, `1` zstd), and on instance transports (descriptor 3, instance sockets) as a u32 big-endian length followed by an `Envelope`.
 
 **Verified by**: `bus::every_transport_speaks_the_same_envelopes`, unit test `codec::tests::small_envelopes_stay_plain` (crates/tilr-bus/src/codec.rs).
@@ -249,6 +269,7 @@ The server SHALL speak `tilr.bus.v1` (`crates/tilr-bus/proto/bus.proto`) on the 
 - **THEN** each gets `x` back
 
 ### Requirement: Envelopes are limited to 16 MiB
+**ID**: component-bus-envelopes-are-limited-to-16-mib
 An `Envelope` longer than `HelloAck.max_frame` (16 MiB) after decompression, in either direction, MUST close the connection as a protocol error.
 
 **Verified by**: `bus::a_frame_over_the_limit_closes_the_connection`, unit test `codec::tests::a_frame_over_the_limit_is_refused` (crates/tilr-bus/src/codec.rs).
@@ -258,6 +279,7 @@ An `Envelope` longer than `HelloAck.max_frame` (16 MiB) after decompression, in 
 - **THEN** its connection is closed and the instance is restarted
 
 ### Requirement: Instances come from bus.toml
+**ID**: component-bus-instances-come-from-bus-toml
 The server SHALL read `bus.toml` in its configuration directory at start and on `bus.reload_config`, with only the keys `call_timeout_ms`, `drain_ms`, `[modules.<name>]` (`command`, `cwd`, `env`) and `[instances.<name>]` (`module`, `connect`, `autostart`, `rights`, `env`), and SHALL start every instance whose `autostart` is not false. A missing file SHALL mean no instances.
 
 **Verified by**: `bus::an_instance_from_bus_toml_is_started_and_answers`.
@@ -271,6 +293,7 @@ The server SHALL read `bus.toml` in its configuration directory at start and on 
 - **THEN** it is listed as `stopped` and no process runs for it until `bus.start`
 
 ### Requirement: A bad bus.toml does not stop the server
+**ID**: component-bus-a-bad-bus-toml-does-not-stop-the-server
 A `bus.toml` with an unknown key (including the old `calls`, whose message SHALL name `rights`), a wrong type, an instance naming no module, an empty `command`, a duplicate or reserved instance name (`owner`, `tilrd`, `bus…`) or a socket path over the platform limit (104 bytes macOS, 108 Linux) SHALL be logged naming the file and the reason; at start the server SHALL serve panes as usual with no instances, and `bus.reload_config` SHALL answer `bad_config` and change nothing.
 
 **Verified by**: `bus::a_bad_bus_toml_leaves_panes_working`, `bus::reloading_a_bad_bus_toml_changes_nothing`, `bus::a_socket_path_that_is_too_long_is_a_config_error`.
@@ -288,6 +311,7 @@ A `bus.toml` with an unknown key (including the old `calls`, whose message SHALL
 - **THEN** it exits 1 with `bad_config: ` and `t-1` keeps running with the same pid
 
 ### Requirement: A spawned instance inherits its connection
+**ID**: component-bus-a-spawned-instance-inherits-its-connection
 An instance with `connect = "fd"` (the default) SHALL be started in its own session with stdin `/dev/null`, its bus connection as descriptor 3, and the environment of the server (without the pane variables) plus the module's and then the instance's `env`, plus `TILR_BUS_FD=3`, `TILR_INSTANCE=<name>` and `TILR_CONFIG_DIR=<config dir>`; no other descriptor of the server SHALL be open in it.
 
 **Verified by**: `bus::an_instance_gets_its_connection_and_names`.
@@ -297,6 +321,7 @@ An instance with `connect = "fd"` (the default) SHALL be started in its own sess
 - **THEN** it shows `TILR_BUS_FD=3`, `TILR_INSTANCE=t-1`, the instance's `env` over the module's, and descriptors 0, 1, 2 and 3 only
 
 ### Requirement: The instance socket takes one token once
+**ID**: component-bus-the-instance-socket-takes-one-token-once
 An instance with `connect = "socket"` SHALL get `TILR_BUS_SOCK` (`<runtime dir>/bus/<name>.sock`, mode 0600, in a 0700 directory) and `TILR_BUS_TOKEN` (32 hex characters, new for each process start); the server SHALL bind the first `Hello` whose `instance_token` is that token to the instance and MUST refuse any other connection to that socket, closing it; a connection that sends no valid `Hello` within 10 seconds SHALL be closed.
 
 **Verified by**: `bus::a_socket_instance_connects_once_with_its_token`.
@@ -306,6 +331,7 @@ An instance with `connect = "socket"` SHALL get `TILR_BUS_SOCK` (`<runtime dir>/
 - **THEN** that connection is closed without `HelloAck` and the instance stays `up`
 
 ### Requirement: A crashed or disconnected instance is restarted with backoff
+**ID**: component-bus-a-crashed-or-disconnected-instance-is-restarted-with-backoff
 An instance whose process exits on its own, whose connection ends while its process lives, or that has not said `Hello` 30 seconds after it was started SHALL have its process group killed and be started again after a pause of 200 ms doubling up to 5 s, reset after it has run 10 s; `bus.instances` SHALL count the restarts.
 
 **Verified by**: `bus::a_crashed_instance_is_restarted_with_backoff`, `bus::an_instance_that_loses_its_connection_is_restarted`, `bus::an_instance_that_never_says_hello_is_restarted`, `bus::an_instances_own_processes_end_with_it`.
@@ -319,6 +345,7 @@ An instance whose process exits on its own, whose connection ends while its proc
 - **THEN** its process is killed and a new process says `Hello`
 
 ### Requirement: Stopping, starting and reloading instances
+**ID**: component-bus-stopping-starting-and-reloading-instances
 `bus.stop {instance, drain_ms?}` SHALL drain the instance up to `drain_ms`, send SIGTERM to its group and SIGKILL after 3 s, and keep it `stopped` until `bus.start {instance}`, which SHALL answer once it said `Hello`. `bus.reload {instance | module | all}` SHALL restart them one at a time, each drained and waited for until `Hello`, answering old and new pids or `spawn_failed`, `start_failed`, `start_timeout`. A caller acting on itself SHALL get its reply first.
 
 **Verified by**: `bus::an_instance_is_stopped_and_started`, `bus::an_instance_is_stopped_with_sigterm`, `bus::a_module_is_reloaded_one_instance_at_a_time`, `bus::a_reload_answers_a_start_error`, `bus::reloading_a_module_takes_the_right_over_every_instance`, `bus::control_rights_are_checked_for_each_instance`, `bus::a_reload_of_the_server_does_not_wait_for_a_long_drain`.
@@ -332,6 +359,7 @@ An instance whose process exits on its own, whose connection ends while its proc
 - **THEN** it receives the reply before its process is stopped
 
 ### Requirement: Reloading bus.toml applies the difference
+**ID**: component-bus-reloading-bus-toml-applies-the-difference
 `bus.reload_config` SHALL read `bus.toml` again, stop removed instances, start added ones, reload instances whose module or entry changed (including `rights`), keep the others running with their pids, keep manually stopped instances stopped, and apply `call_timeout_ms` to new calls.
 
 **Verified by**: `bus::reloading_bus_toml_applies_the_difference`, `bus::call_timeout_ms_of_bus_toml_bounds_every_call`.
@@ -341,6 +369,7 @@ An instance whose process exits on its own, whose connection ends while its proc
 - **THEN** `t-2` is up, `t-1` has a new pid, `t-3` no longer runs, and an unchanged `t-4` keeps its pid
 
 ### Requirement: call_timeout_ms bounds every call
+**ID**: component-bus-call-timeout-ms-bounds-every-call
 The server SHALL hand `call_timeout_ms` of `bus.toml` to the broker at start and on each `bus.reload_config` that applies the file, for the calls made from then on: a call's deadline SHALL be `min(Call.timeout_ms, call_timeout_ms)`, a call that names none SHALL get `call_timeout_ms`, and 0 SHALL mean no default deadline.
 
 **Verified by**: `bus::call_timeout_ms_of_bus_toml_bounds_every_call`.
@@ -350,6 +379,7 @@ The server SHALL hand `call_timeout_ms` of `bus.toml` to the broker at start and
 - **THEN** both first calls are answered `timeout` and the last `slept`
 
 ### Requirement: Methods of configured instances are known
+**ID**: component-bus-methods-of-configured-instances-are-known
 The methods an instance provided since the server started, and those its `rights.provide` names exactly (without `*`), SHALL be known to the broker: a call of one while no live, non-draining provider is connected SHALL be answered `unavailable`, not `not_found`, also before the instance first ran.
 
 **Verified by**: `bus::a_method_of_a_configured_instance_is_unavailable_while_it_is_down`, `bus::an_instance_is_stopped_and_started`.
@@ -359,6 +389,7 @@ The methods an instance provided since the server started, and those its `rights
 - **THEN** the reply is `unavailable`; a call of `nobody.provides` is `not_found`
 
 ### Requirement: Listing participants and methods
+**ID**: component-bus-listing-participants-and-methods
 `bus.instances` SHALL list every configured instance with its name, module, transport, state (`down`, `starting`, `up`, `draining`, `stopped`), pid, restarts and provided methods, and the outside participants connected now with their identity and `client_name`; `bus.methods` SHALL list each method with its kind, lane and the live, non-draining providers.
 
 **Verified by**: `bus::participants_and_methods_are_listed`.
@@ -368,6 +399,7 @@ The methods an instance provided since the server started, and those its `rights
 - **THEN** `t-1` is not listed as a provider, and `tilrd` is listed for `pane.output` with kind `STREAM` and lane `INTERACTIVE`
 
 ### Requirement: An instance's output goes to the server log
+**ID**: component-bus-an-instance-s-output-goes-to-the-server-log
 Each line an instance writes to stdout or stderr SHALL appear in the server's log as `bus <name>: <line>`.
 
 **Verified by**: `bus::an_instances_output_is_in_the_server_log`.
@@ -377,6 +409,7 @@ Each line an instance writes to stdout or stderr SHALL appear in the server's lo
 - **THEN** the server log has a line ending with `bus t-1: hello log`
 
 ### Requirement: A greeted participant is callable
+**ID**: component-bus-a-greeted-participant-is-callable
 A greeted connection SHALL be entered as a connection and as the provider of the methods its `Hello` names, with its `HelloAck` queued as its first envelope, before it is announced up. Once the participant has its `HelloAck`, or anybody saw it up (`bus.start`, `bus.reload`, the `participant greeted` log line), its methods SHALL be routed to it, listed by `bus.methods` and known to the broker.
 
 **Verified by**: `bus::a_participant_is_callable_once_it_has_its_hello_ack`, `bus::a_started_instance_is_callable_and_listed_when_bus_start_returns`.
@@ -394,6 +427,7 @@ A greeted connection SHALL be entered as a connection and as the provider of the
 - **THEN** `bus.start` has not answered and `t-1` is `starting`, while another participant greets and answers a call of the owner; once `bus.start` answers, `bus.methods` lists `instance:t-1` as the provider of `test.echo`, a call of `test.echo` is answered by `t-1`, and once `t-1` is stopped a call of `test.echo` is `unavailable`
 
 ### Requirement: A draining instance is offered no calls before it is listed draining
+**ID**: component-bus-a-draining-instance-is-offered-no-calls-before-it-is-listed-draining
 An instance being stopped or reloaded SHALL be offered no new calls by method before `bus.instances` lists it `draining`: whoever sees it `draining` sees a call of its methods not routed to it.
 
 **Verified by**: `bus::a_draining_instance_is_offered_no_calls_before_it_is_listed_draining`.
@@ -403,6 +437,7 @@ An instance being stopped or reloaded SHALL be offered no new calls by method be
 - **THEN** a call of `test.echo` is `unavailable`, `bus.methods` does not list `instance:t-1` as its provider, and `bus.stop` answers once `t-1` is released
 
 ### Requirement: Payloads are bytes the broker does not read
+**ID**: component-bus-payloads-are-bytes-the-broker-does-not-read
 The broker SHALL pass `payload`, `content_type` and `content_encoding` of calls, replies, chunks and events between participants unchanged, byte for byte, including empty and non-UTF-8 payloads. Methods of `tilrd` SHALL take and give the protobuf messages of `crates/tilr-bus/proto/tilr/` (`application/x-protobuf`), and a request with `content_type` `application/json` SHALL be answered in the proto3 JSON mapping.
 
 **Verified by**: `bus::payloads_pass_byte_for_byte`, `bus::core_methods_answer_json_to_json`.

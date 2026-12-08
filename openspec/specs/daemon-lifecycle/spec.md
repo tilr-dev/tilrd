@@ -7,6 +7,7 @@ Defines tilrd as a long-running daemon: what it listens on (TCP port and Unix so
 ## Requirements
 
 ### Requirement: Foreground service with its log on stderr
+**ID**: daemon-lifecycle-foreground-service-with-its-log-on-stderr
 `tilrd` with no subcommand SHALL run in the foreground until stopped and SHALL write its log to stderr, with colors only when stderr is a terminal and `NO_COLOR` is unset or empty. Once it listens it SHALL log `listening on ws://<addr>` for the TCP port and `Unix socket for local clients` with the socket's path. An error that stops it at start SHALL end it with exit status 1 and the error on stderr; a stop on SIGTERM SHALL exit 0.
 
 **Verified by**: itests `UC-016` (`uc_016.py::tilr_attaches_to_a_tilrd_running_in_the_foreground`) and `local::a_server_that_stops_removes_its_socket_and_lock`.
@@ -17,6 +18,7 @@ Defines tilrd as a long-running daemon: what it listens on (TCP port and Unix so
 - **AND** SIGTERM makes tilrd exit 0 and the attached `tilr` print `[tilrd stopped]`
 
 ### Requirement: TCP port defaults to loopback 7890
+**ID**: daemon-lifecycle-tcp-port-defaults-to-loopback-7890
 The server SHALL listen for WebSocket clients on `--listen ADDR`, else `$TILR_LISTEN`, else `127.0.0.1:7890`, both when run by hand and when started by `tilr`. `--no-listen` SHALL turn the TCP port off and log `no TCP port: no tilr Cloud tunnel`. An address such as `0.0.0.0:7890` or `[::]:7890` SHALL be served as given (dual stack where the system allows it); what such clients must present is in the `access-control` spec.
 
 **Verified by**: `local::the_socket_is_the_users_alone_and_asks_no_token`, `local::no_listen_serves_the_socket_alone`, `client::the_first_tilr_starts_a_detached_server_and_the_next_one_uses_it` and itests `UC-030` (`uc_030.py::a_tilrd_tilr_starts_listens_on_loopback_only`, `uc_030.py::a_bare_tilrd_listens_on_loopback_only`), `UC-032` (`uc_032.py::ipv6_loopback_serves_ipv6_only`, `uc_032.py::dual_stack_serves_both_loopbacks`).
@@ -30,6 +32,7 @@ The server SHALL listen for WebSocket clients on `--listen ADDR`, else `$TILR_LI
 - **THEN** its log has no `listening on ws://` line and says `no TCP port`, and `tilrd ps` over the socket works
 
 ### Requirement: A taken port
+**ID**: daemon-lifecycle-a-taken-port
 When the TCP address cannot be bound, a server started without `--lock-fd` (by hand or by a service manager) SHALL stop before taking the Unix socket, with exit status 1 and an error naming the address, leaving no socket. A server started by `tilr` (with `--lock-fd`) SHALL instead log a warning and go on with the Unix socket alone, with no TCP port and no Cloud tunnel.
 
 **Verified by**: `local::a_tcp_port_that_is_taken_stops_the_server_with_a_clear_error`, `client::a_server_tilr_starts_goes_on_without_tcp_when_the_port_is_taken` and itests `UC-033` (`uc_033.py::a_taken_port_is_a_clear_error`, `uc_033.py::a_bare_tilrd_next_to_a_running_one_says_the_default_port_is_taken`, `uc_033.py::a_tilrd_tilr_starts_goes_on_without_the_taken_port`).
@@ -47,6 +50,7 @@ When the TCP address cannot be bound, a server started without `--lock-fd` (by h
 - **THEN** the command succeeds, `tilrd.log` has `127.0.0.1:7890 is taken: …; serving the Unix socket only (no Tilr app, remote clients or tilr Cloud tunnel through this server)` and no `listening on ws://` line
 
 ### Requirement: Unix socket location
+**ID**: daemon-lifecycle-unix-socket-location
 The Unix socket SHALL be `--socket PATH`, else `$TILR_SOCKET`, else `tilrd.sock` in the runtime directory: `$TILR_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/tilr`, else `tilr-<euid>` in the temporary directory (`/tmp` on Linux, `$TMPDIR` on macOS); empty variables SHALL count as unset. Next to the socket SHALL be its lock file `<socket>.lock` and, for a server `tilr` started, its log `<socket stem>.log` (`tilrd.log`).
 
 **Verified by**: `local::the_socket_is_the_users_alone_and_asks_no_token` and itests `UC-005` (`uc_005.py::on_a_clean_system_tilr_makes_its_directories_private`), `UC-010` (`uc_010.py::tilr_without_a_running_daemon_starts_tilrd_detached_and_connects`).
@@ -56,6 +60,7 @@ The Unix socket SHALL be `--socket PATH`, else `$TILR_SOCKET`, else `tilrd.sock`
 - **THEN** `/tmp/tilr-<uid>/` holds `tilrd.sock`, `tilrd.sock.lock` and `tilrd.log`
 
 ### Requirement: Runtime directory and socket modes
+**ID**: daemon-lifecycle-runtime-directory-and-socket-modes
 The server SHALL make the socket's directory 0700 when it creates it; for the default socket path it SHALL also set an existing runtime directory to 0700 and SHALL refuse it with `<dir> belongs to another user` when another uid owns it (`tilr` does the same before starting a server). The socket SHALL be 0600, the lock file 0600 with the holding server's pid in it, and `tilrd.log` 0600. The per-connection peer-uid check is in the `access-control` spec.
 
 **Verified by**: `local::the_socket_is_the_users_alone_and_asks_no_token` and itests `UC-005` (`uc_005.py::on_a_clean_system_tilr_makes_its_directories_private`), `UC-034` (`uc_034.py::another_user_cannot_use_the_socket`).
@@ -69,6 +74,7 @@ The server SHALL make the socket's directory 0700 when it creates it; for the de
 - **THEN** it fails with `Permission denied`
 
 ### Requirement: Socket required or optional
+**ID**: daemon-lifecycle-socket-required-or-optional
 The Unix socket SHALL be served unless `--no-socket` (which conflicts with `--socket`); `--no-socket` with `--no-listen` SHALL fail with `nothing to listen on: --no-socket and --no-listen`. A socket named with `--socket`, or the only way in (`--no-listen`), SHALL be required: failing to take it stops the server with `the Unix socket <path>: <why>`. Otherwise failing to take it SHALL only log `no Unix socket for local clients: <why>` and the server SHALL serve TCP alone.
 
 **Verified by**: `local::no_listen_serves_the_socket_alone` and `local::with_a_tcp_port_a_socket_in_use_is_only_a_warning`, and itests `UC-037` (`uc_037.py::a_socket_path_longer_than_sun_path_is_a_clear_error`).
@@ -82,6 +88,7 @@ The Unix socket SHALL be served unless `--no-socket` (which conflicts with `--so
 - **THEN** it exits non-zero
 
 ### Requirement: Socket path length
+**ID**: daemon-lifecycle-socket-path-length
 A socket path longer than a Unix socket address holds (107 bytes on Linux, 103 on macOS) SHALL be refused before anything is created or started, by both `tilr` and `tilrd`, with `the socket path <path> is N bytes, longer than a Unix socket's M: set TILR_SOCKET (or TILR_RUNTIME_DIR, or XDG_RUNTIME_DIR) to a shorter one`.
 
 **Verified by**: `local::a_socket_path_too_long_is_a_clear_error`, `client::a_socket_path_too_long_is_a_clear_error` and itests `UC-037` (`uc_037.py::a_socket_path_longer_than_sun_path_is_a_clear_error`).
@@ -92,6 +99,7 @@ A socket path longer than a Unix socket address holds (107 bytes on Linux, 103 o
 - **AND** a bare `tilrd --listen 127.0.0.1:0` serves TCP and logs `no Unix socket for local clients` with that message
 
 ### Requirement: One server per socket
+**ID**: daemon-lifecycle-one-server-per-socket
 A server SHALL hold an exclusive `flock` on `<socket>.lock` for as long as it runs, a reload included (see the `reload` spec), and SHALL write its pid into it. A server that cannot take the lock SHALL not touch the socket and SHALL fail (or, where the socket is optional, warn) with `another tilrd (pid N) serves it`. A lock file replaced between opening and locking SHALL be retried up to 5 times.
 
 **Verified by**: `local::of_servers_started_at_once_one_serves_the_socket` and `local::a_reload_keeps_the_socket_and_its_lock`.
@@ -101,6 +109,7 @@ A server SHALL hold an exclusive `flock` on `<socket>.lock` for as long as it ru
 - **THEN** exactly one keeps running, the lock file holds its pid, and the others exit non-zero saying `another tilrd`
 
 ### Requirement: What is found at the socket path
+**ID**: daemon-lifecycle-what-is-found-at-the-socket-path
 Holding the lock, a server SHALL remove a socket at its path that belongs to the user and refuses connections (left by a server killed with SIGKILL), logging `removing the socket of a server that is gone`, and listen there. It SHALL remove nothing and fail when the path holds a file that is not a socket, a socket of another uid, or a socket some program accepts on. `tilr` SHALL refuse a non-socket file at the path the same way before starting anything.
 
 **Verified by**: `local::a_socket_left_by_a_killed_server_is_replaced`, `local::a_file_at_the_path_is_left_alone_with_a_clear_error`, `local::another_programs_listener_at_the_path_is_left_alone_with_a_clear_error`, `client::a_socket_left_by_a_killed_server_is_replaced_by_the_next_tilr`, `client::a_file_in_the_way_is_left_alone_with_a_clear_error` and itests `UC-014` (`uc_014.py::after_a_sigkill_the_next_tilr_replaces_the_socket_and_starts_a_new_daemon`), `UC-015` (`uc_015.py::another_programs_listener_at_the_socket_is_left_alone`, `uc_015.py::a_file_that_is_not_a_socket_is_left_alone`).
@@ -122,6 +131,7 @@ Holding the lock, a server SHALL remove a socket at its path that belongs to the
 - **THEN** tilrd fails with `<path> belongs to uid N, not to this user (nothing was removed)`
 
 ### Requirement: tilr starts tilrd detached
+**ID**: daemon-lifecycle-tilr-starts-tilrd-detached
 When a command that starts the server (see the `tilr-cli` spec) finds nothing accepting on the local socket, `tilr` SHALL make the socket's directory (0700), take the socket's lock itself and start `tilrd --socket <socket> --lock-fd <fd>` with the locked descriptor inherited, which the server adopts as its lock. The server SHALL run detached: a grandchild of `tilr`, leading a session of its own with no controlling terminal. `tilr` SHALL wait up to 15 s for the socket to accept connections.
 
 **Verified by**: `client::the_first_tilr_starts_a_detached_server_and_the_next_one_uses_it` and itests `UC-010` (`uc_010.py::tilr_without_a_running_daemon_starts_tilrd_detached_and_connects`).
@@ -144,6 +154,7 @@ When a command that starts the server (see the `tilr-cli` spec) finds nothing ac
 - **THEN** `tilr` fails with `tilrd stopped before it listened on <socket>:` or `no tilrd listens on <socket> after 15s; its log (<log>):`, followed by the last lines of the log
 
 ### Requirement: Concurrent starts start one server
+**ID**: daemon-lifecycle-concurrent-starts-start-one-server
 Of several `tilr` started at once with no server running, only the one that takes the lock SHALL start a tilrd; the others SHALL wait for the socket and use that server, and no second tilrd SHALL even be started.
 
 **Verified by**: `client::tilr_started_many_times_at_once_starts_one_server` and itests `UC-012` (`uc_012.py::tilr_started_eight_times_at_once_starts_one_daemon`, `uc_012.py::two_terminals_running_tilr_at_once_share_one_daemon`).
@@ -153,6 +164,7 @@ Of several `tilr` started at once with no server running, only the one that take
 - **THEN** all succeed, `tilr ls -q` lists all six panes, and the log has one `Unix socket for local clients` line and no `another tilrd`
 
 ### Requirement: Ready notification for a service manager
+**ID**: daemon-lifecycle-ready-notification-for-a-service-manager
 When `$NOTIFY_SOCKET` is set, the server SHALL send the datagram `READY=1` to it (a path, or `@name` in the abstract namespace on Linux) once it listens and has resumed any reloaded state; a failure to send SHALL only be logged.
 
 **Verified by**: `local::a_service_manager_is_told_when_the_server_is_ready` and itests `UC-020` (`uc_020.py::service_install_writes_a_notify_user_unit_and_enables_it`).
@@ -162,6 +174,7 @@ When `$NOTIFY_SOCKET` is set, the server SHALL send the datagram `READY=1` to it
 - **THEN** that socket receives exactly `READY=1`
 
 ### Requirement: SIGHUP is ignored and panes have their own sessions
+**ID**: daemon-lifecycle-sighup-is-ignored-and-panes-have-their-own-sessions
 The server SHALL catch SIGHUP and keep running, logging `SIGHUP ignored: the server keeps running without its terminal` on the first one only; reloading is SIGUSR1's, not SIGHUP's. Each pane process SHALL run in a session of its own (`setsid`), so a hang-up or Ctrl-C sent to the terminal the server was started from does not reach the panes or their shells.
 
 **Verified by**: `reconnect::a_server_started_from_a_terminal_outlives_the_terminal_hanging_up` and itests `UC-013` (`uc_013.py::tilr_in_an_ssh_session_leaves_tilrd_and_its_shell_when_the_session_drops`, `uc_013.py::tilrd_started_from_an_ssh_login_shell_survives_the_session_dropping`, `uc_013.py::tilrd_started_with_setsid_keeps_its_panes_when_the_ssh_session_drops`).
@@ -172,6 +185,7 @@ The server SHALL catch SIGHUP and keep running, logging `SIGHUP ignored: the ser
 - **AND** SIGTERM to the server afterwards still ends the shell and the server
 
 ### Requirement: Stopping
+**ID**: daemon-lifecycle-stopping
 SIGTERM and SIGINT SHALL stop the server: it SHALL stop accepting work, log `shutting down, closing N pane(s)`, remove the agent sockets, end running execs (reason `shutdown`, see the `exec` spec), close its pipes to the pane processes so each pane process exits and its pty closes (hanging up its shell), remove the host socket, remove the Unix socket (only if it is still a socket) and the lock file (only if it is still the file it locked), then let go of the lock and exit 0.
 
 **Verified by**: `local::a_server_that_stops_removes_its_socket_and_lock`, `client::kill_server_ends_the_shells_and_removes_the_socket` and itests `UC-017` (`uc_017.py::kill_server_leaves_no_process_and_no_socket`).
@@ -181,6 +195,7 @@ SIGTERM and SIGINT SHALL stop the server: it SHALL stop accepting work, log `shu
 - **THEN** no tilrd, pane process or program in a pane is left, `tilrd.sock` and `tilrd.sock.lock` are gone, and `tilr ls` says `no tilrd runs`
 
 ### Requirement: No shell outlives the server
+**ID**: daemon-lifecycle-no-shell-outlives-the-server
 When the server stops or its supervisor dies, a program in a pane that ignores SIGHUP SHALL NOT be left running: each pane process SHALL send SIGHUP to its shell's process group and the pty's foreground process group, SIGKILL what is left of them 2 s later, then exit; a stopping server SHALL wait up to 3 s for its pane processes. Background jobs in other groups (`nohup cmd &`) SHALL be left.
 
 **Verified by**: `panes::a_shell_ignoring_sighup_is_ended_when_the_server_stops`, `panes::a_foreground_program_ignoring_sighup_is_ended_when_the_server_stops`, `panes::a_nohup_background_job_is_left_when_the_server_stops`; itests `UC-086` (`uc_086.py::a_shell_ignoring_sighup_does_not_outlive_the_server`).
@@ -198,6 +213,7 @@ When the server stops or its supervisor dies, a program in a pane that ignores S
 - **THEN** that `sleep` is still running after the server and its pane process have exited
 
 ### Requirement: State directory
+**ID**: daemon-lifecycle-state-directory
 What outlives a restart SHALL be kept in the state directory: `$TILR_STATE_DIR`, else `$XDG_STATE_HOME/tilr`, else `~/.local/state/tilr`, created 0700 (its parents as usual) when missing. The server's id SHALL be the UUID in `server-id` there (0600), made on first start and written aside and hard-linked into place so concurrent starts agree; a server that cannot keep it SHALL warn and use an id that lasts until it stops. The token file kept there is the `access-control` spec's.
 
 **Verified by**: itests `UC-005` (`uc_005.py::on_a_clean_system_tilr_makes_its_directories_private`).
@@ -207,6 +223,7 @@ What outlives a restart SHALL be kept in the state directory: `$TILR_STATE_DIR`,
 - **THEN** `~/.local/state/tilr` is 0700 and the files in it are 0600
 
 ### Requirement: Lock and log files are not opened through links
+**ID**: daemon-lifecycle-lock-and-log-files-are-not-opened-through-links
 The server and `tilr` SHALL open the socket's lock file (`<socket>.lock`) and `tilr` the server's log (`tilrd.log`) without following a symbolic link (`O_NOFOLLOW`), and SHALL refuse one that is not a regular file of the user's; the lock file MUST NOT be truncated before the lock is held.
 
 **Verified by**: `client::a_symlinked_lock_file_is_refused` (crates/tilr/tests/client.rs, the lock and the log), `local::a_symlinked_lock_file_is_refused` (crates/tilrd/tests/local.rs).
@@ -220,6 +237,7 @@ The server and `tilr` SHALL open the socket's lock file (`<socket>.lock`) and `t
 - **THEN** `tilr` fails with that error and the link target is unchanged
 
 ### Requirement: An existing state directory is made private
+**ID**: daemon-lifecycle-an-existing-state-directory-is-made-private
 At start the server SHALL set an existing state directory owned by its euid to 0700 and SHALL NOT use one owned by another user (`<dir> belongs to another user`), before it reads or writes `server-id`, the token or the Cloud link there.
 
 **Verified by**: `auth::an_existing_state_directory_is_made_private`.
@@ -229,6 +247,7 @@ At start the server SHALL set an existing state directory owned by its euid to 0
 - **THEN** the directory is 0700 and the server keeps its id and token
 
 ### Requirement: Signals while the server starts
+**ID**: daemon-lifecycle-signals-while-the-server-starts
 From the moment the server binds its TCP port or claims its Unix socket until its signal handlers are in place, SIGTERM, SIGINT, SIGHUP and SIGUSR1 MUST NOT end the server by their default action: each SHALL be recorded and acted on once the handlers are in place, SIGTERM and SIGINT as a stop (see Stopping: the Unix socket and its lock file removed, exit 0), SIGHUP ignored, SIGUSR1 one reload.
 
 **Verified by**: `local::a_sigterm_while_the_server_starts_stops_it_cleanly`, `local::a_sigint_while_the_server_starts_stops_it_cleanly`, `local::a_sighup_while_the_server_starts_is_ignored`.
@@ -246,6 +265,7 @@ From the moment the server binds its TCP port or claims its Unix socket until it
 - **THEN** it keeps running and serves a client after the sleep, and the log has `SIGHUP ignored`
 
 ### Requirement: The commands the Tilr app runs keep their output
+**ID**: daemon-lifecycle-the-commands-the-tilr-app-runs-keep-their-output
 `tilrd ps --url <ws url> --server-version` SHALL print the server's `HelloAck.server_version` on one line and exit 0; `tilrd token` SHALL print the token (see `access-control`); `tilrd state-formats` SHALL print one `<name> <version>` line per format it reads. These commands MAY stay hidden from `--help`, and a change to their output is a change to the Tilr app's contract.
 
 **Verified by**: `panes::ps_lists_the_panes_of_a_running_server` and `panes::ps_server_version_fails_when_nothing_listens` (`ps --url --server-version`), `auth::the_token_is_kept_for_the_user_only_and_across_restarts` (`token`), `reload::an_executable_that_reads_another_state_format_is_not_reloaded_into` (`state-formats`).
@@ -259,6 +279,7 @@ From the moment the server binds its TCP port or claims its Unix socket until it
 - **THEN** it exits non-zero within 5 s and prints no version
 
 ### Requirement: Log filter from RUST_LOG
+**ID**: daemon-lifecycle-log-filter-from-rust-log
 `tilrd` (the supervisor and the pane processes) SHALL take its log filter from `RUST_LOG` in tracing's directive syntax, and SHALL log at `info` when `RUST_LOG` is unset or empty. An invalid `RUST_LOG` SHALL give `info` and one line `RUST_LOG ignored: <reason>`.
 
 **Verified by**: `local::rust_log_sets_the_log_level`.

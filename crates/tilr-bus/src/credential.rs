@@ -49,12 +49,12 @@ impl Credential {
 
 #[cfg(test)]
 mod tests {
-    use biscuit_auth::{AuthorizerBuilder, AuthorizerLimits, Biscuit, KeyPair};
+    use biscuit_auth::{AuthorizerBuilder, AuthorizerLimits, Biscuit, PrivateKey};
 
     use super::*;
 
     /// A token minted here, with a key made for the test.
-    fn minted(root: &KeyPair) -> Credential {
+    fn minted(root: &PrivateKey) -> Credential {
         let token = Biscuit::builder()
             .code(r#"participant("token:t"); call("test.echo"); call("test.whoami");"#)
             .unwrap()
@@ -63,7 +63,7 @@ mod tests {
         Credential::from_bytes(token.to_vec().unwrap())
     }
 
-    fn allowed(root: &KeyPair, credential: &Credential, method: &str, target: &str) -> bool {
+    fn allowed(root: &PrivateKey, credential: &Credential, method: &str, target: &str) -> bool {
         let token = Biscuit::from(credential.as_bytes().as_ref(), root.public()).unwrap();
         let mut authorizer = AuthorizerBuilder::new()
             .fact(biscuit_auth::builder::fact(
@@ -91,7 +91,7 @@ mod tests {
 
     #[test]
     fn an_attenuated_credential_keeps_the_signature_and_only_narrows() {
-        let root = KeyPair::new();
+        let root = PrivateKey::new();
         let token = minted(&root);
         let narrowed = token
             .attenuate(r#"check if target("instance:t-2");"#)
@@ -107,12 +107,12 @@ mod tests {
         assert!(!allowed(&root, &widened, "other.echo", ""));
         assert!(allowed(&root, &widened, "test.echo", ""));
         // Another root key does not verify it.
-        assert!(Biscuit::from(narrowed.as_bytes().as_ref(), KeyPair::new().public()).is_err());
+        assert!(Biscuit::from(narrowed.as_bytes().as_ref(), PrivateKey::new().public()).is_err());
     }
 
     #[test]
     fn attenuating_refuses_what_is_not_a_token_or_a_block() {
-        let root = KeyPair::new();
+        let root = PrivateKey::new();
         let not_a_token = Credential::from_bytes(&b"not a token"[..]);
         assert_eq!(
             not_a_token.attenuate("check if true;").unwrap_err().code(),
