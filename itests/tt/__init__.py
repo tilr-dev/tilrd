@@ -26,6 +26,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import pwd
 import re
 import shlex
 import shutil
@@ -572,15 +573,28 @@ class Session:
         import pty
         import struct
         import termios
+        credentials = {}
+        if user is not None:
+            account = pwd.getpwuid(user)
+            credentials = {
+                "user": user,
+                "group": account.pw_gid,
+                "extra_groups": os.getgrouplist(account.pw_name, account.pw_gid),
+            }
         self.t, self.name = t, name
         self.master, slave = pty.openpty()
-        # A terminal of 100x30, as a window has.
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
-        os.set_blocking(self.master, False)
-        # setsid -c: a new session whose controlling terminal is stdin (the pty).
-        self.p = subprocess.Popen(["setsid", "-c", *argv], stdin=slave, stdout=slave, stderr=slave,
-                                  env=env, close_fds=True, user=user)
-        os.close(slave)
+        try:
+            # A terminal of 100x30, as a window has.
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+            os.set_blocking(self.master, False)
+            # setsid -c: a new session whose controlling terminal is stdin (the pty).
+            self.p = subprocess.Popen(["setsid", "-c", *argv], stdin=slave, stdout=slave, stderr=slave,
+                                      env=env, close_fds=True, **credentials)
+        except BaseException:
+            os.close(self.master)
+            raise
+        finally:
+            os.close(slave)
         self.pid = self.p.pid
         self.output = b""
 
@@ -914,7 +928,6 @@ class User:
     XDG_RUNTIME_DIR, no ~/.config), commands run as it with a clean login environment."""
 
     def __init__(self, t: "T", name: str, shell: str = "/bin/bash"):
-        import pwd
         self.t, self.name, self.shell = t, name, shell
         t.run("useradd", "-m", "-s", shell, name, check=True, quiet=True)
         pw = pwd.getpwnam(name)
