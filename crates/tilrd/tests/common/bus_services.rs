@@ -131,7 +131,7 @@ pub(super) async fn wait_fifo_marker(reader: &AsyncFd<File>, writer: File) -> bo
     let mut marker = [0];
     let result = read_fifo(reader, &mut marker).await;
     drop(writer);
-    matches!(result, Ok(1)) && marker == [b'x']
+    matches!(result, Ok(1)) && marker == *b"x"
 }
 
 /// The first receiver hears when the program writes a marker to the FIFO;
