@@ -69,7 +69,9 @@ context: |
   --features tilrd/failpoints; cargo nextest run --workspace --features tilrd/failpoints --locked
   on ubuntu-latest and macos-15; a smoke test of `tilrd --version` and `tilr --version`
   (`<name> X.Y.Z-<sha> (<platform>)`) and `--help`; MSRV 1.99 (`rust-version` in Cargo.toml, cargo check with the failpoints
-  feature); cargo-deny (deny.toml); gitleaks over the whole history.
+  feature); cargo-deny (deny.toml); gitleaks: on pull requests and merge queue groups only the
+  new commits (`<event base>..HEAD`), on pushes to `release/**` and nightly or manual runs on
+  `main` the whole history of `HEAD`.
   Cargo.lock is committed and every cargo command runs with --locked. Clippy findings are
   fixed, not silenced; an #[allow] names the lint and says why. No --no-verify.
   Build needs Zig 0.15.2 and protoc, the tests cargo-nextest (scripts/install-tools.sh),
