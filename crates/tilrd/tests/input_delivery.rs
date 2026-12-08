@@ -210,6 +210,109 @@ async fn a_pending_hello_is_superseded_before_the_pane_answers() {
     assert_eq!(new.list_panes().await.len(), 1);
 }
 
+// @spec protocol/messages-after-hello-are-processed-in-order
+#[tokio::test]
+async fn pipelined_requests_wait_for_each_hello_ack() {
+    let server = server();
+    let pauses = PauseController::bind(&server.dir);
+    let mut owner = Client::connect(&server).await;
+    let pane = owner.open_pane().await;
+    let point = format!("input-before-probe:{pane}");
+    let mut client = Client::connect_silent(&server).await;
+    client.client_id = "pipelined".into();
+
+    // Exercise both the first Hello and a repeated Hello on this connection.
+    for first_nonce in [42, 44] {
+        pause(&server, &point);
+        client.hello_as(PROTOCOL_VERSION).await;
+        let held = pauses.wait(&point).await;
+        client.ping(first_nonce).await;
+        client.ping(first_nonce + 1).await;
+
+        // The WebSocket's automatic Pong proves its reader has queued both
+        // preceding binary frames on the supervisor event channel. A probe
+        // reply sent after release therefore cannot overtake either request.
+        let mark = Bytes::from_static(b"pipelined requests received");
+        client.ws.send(Message::Ping(mark.clone())).await.unwrap();
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                match client.ws.next().await {
+                    Some(Ok(Message::Pong(payload))) if payload == mark => break,
+                    Some(Ok(Message::Binary(packet))) => {
+                        let reply = tilr_proto::decode::<ServerMessage>(&packet).unwrap().msg;
+                        assert!(
+                            !matches!(
+                                reply,
+                                Some(
+                                    server_message::Msg::HelloAck(_)
+                                        | server_message::Msg::Pong(_)
+                                        | server_message::Msg::Error(_)
+                                )
+                            ),
+                            "unexpected reply while the probe is held: {reply:?}"
+                        );
+                    }
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    other => panic!("expected WebSocket Pong, got {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("WebSocket did not acknowledge the pipelined requests");
+        clear(&server);
+        held.release().await;
+
+        let reply = client.next().await;
+        assert!(
+            matches!(
+                reply,
+                Some(server_message::Msg::HelloAck(ref ack))
+                    if ack.applied_input.iter().any(|entry| entry.pane_id == pane.to_string())
+            ),
+            "expected HelloAck from the held probe, got {reply:?}"
+        );
+        for nonce in [first_nonce, first_nonce + 1] {
+            let reply = client.next().await;
+            assert!(
+                matches!(reply, Some(server_message::Msg::Pong(ref pong)) if pong.nonce == nonce),
+                "expected Pong {nonce}, got {reply:?}"
+            );
+        }
+    }
+}
+
+// @spec protocol/messages-after-hello-are-processed-in-order
+#[tokio::test]
+async fn pipelined_requests_are_bounded_while_hello_waits() {
+    let server = server();
+    let pauses = PauseController::bind(&server.dir);
+    let mut owner = Client::connect(&server).await;
+    let pane = owner.open_pane().await;
+    let point = format!("input-before-probe:{pane}");
+    pause(&server, &point);
+
+    let mut client = Client::connect_silent(&server).await;
+    client.client_id = "pipelined".into();
+    client.hello_as(PROTOCOL_VERSION).await;
+    let held = pauses.wait(&point).await;
+    for nonce in 0..129 {
+        client.ping(nonce).await;
+    }
+
+    let reply = client.next().await;
+    assert!(
+        matches!(
+            reply,
+            Some(server_message::Msg::Error(ref error))
+                if error.message == "too much data before HelloAck"
+        ),
+        "expected the pending Hello queue refusal, got {reply:?}"
+    );
+    assert!(client.next().await.is_none());
+    clear(&server);
+    held.release().await;
+}
+
 // @spec protocol/hello-input-probes-are-bounded
 #[tokio::test]
 async fn a_stuck_pane_does_not_block_other_panes_hello() {
