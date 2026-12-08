@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use tilr_bus::bus::{Envelope, Hello, HelloAck, MethodSpec, envelope::Msg};
 use tilr_bus::{Bus, BusError, ConnectOptions, Credential, Transport, codec};
 use tokio::net::UnixStream;
@@ -421,12 +421,9 @@ impl Raw {
         bounded(&format!("waiting for {what}"), self.recv_inner()).await
     }
 
-    /// The next envelope within `wait`; `None` if none came (or it closed).
-    pub async fn recv_within(&mut self, wait: Duration) -> Option<Msg> {
-        tokio::time::timeout(wait, self.recv_inner())
-            .await
-            .ok()
-            .flatten()
+    /// Take an envelope that is already ready.
+    pub fn try_recv(&mut self) -> Option<Msg> {
+        self.recv_inner().now_or_never().flatten()
     }
 
     async fn recv_inner(&mut self) -> Option<Msg> {

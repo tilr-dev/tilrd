@@ -589,16 +589,21 @@ pub fn run(options: Options) -> Result<()> {
             // The handlers are in place before anything else can happen;
             // then come the signals held across the exec that started this
             // process, if one did.
+            #[cfg(feature = "failpoints")]
+            reload::prepare_startup_signal_gate()?;
             crate::fail::point("supervisor-before-signals")?;
             use tokio::signal::unix::{SignalKind, signal};
-            let term = signal(SignalKind::terminate()).context("install SIGTERM handler")?;
-            let int = signal(SignalKind::interrupt()).context("install SIGINT handler")?;
-            let usr1 = signal(SignalKind::user_defined1()).context("install SIGUSR1 handler")?;
-            let hup = signal(SignalKind::hangup()).context("install SIGHUP handler")?;
+            let ((term, int, usr1, hup), held) = reload::install_runtime_signals(|| {
+                Ok((
+                    signal(SignalKind::terminate()).context("install SIGTERM handler")?,
+                    signal(SignalKind::interrupt()).context("install SIGINT handler")?,
+                    signal(SignalKind::user_defined1()).context("install SIGUSR1 handler")?,
+                    signal(SignalKind::hangup()).context("install SIGHUP handler")?,
+                ))
+            })?;
             tokio::spawn(shutdown_signal(term, int, events_tx.clone()));
             tokio::spawn(reload_signal(usr1, events_tx.clone()));
             tokio::spawn(hangup_signal(hup));
-            let held = reload::take_held_record();
             let during = if state.is_some() {
                 "during the reload"
             } else {
@@ -1293,6 +1298,8 @@ async fn serve_websocket<S>(
     let drained = events.clone();
     let (mut window, acks) = outbox::BulkWindow::new();
     let mut writer = tokio::spawn(async move {
+        #[cfg(feature = "failpoints")]
+        let mut pause_bulk = crate::fail::armed("client-before-first-bulk-write");
         let how = loop {
             let open = window.open();
             let (message, outgoing) = tokio::select! {
@@ -1318,6 +1325,10 @@ async fn serve_websocket<S>(
                 }
                 _ => None,
             };
+            #[cfg(feature = "failpoints")]
+            if outgoing.as_ref().is_some_and(Outgoing::bulk) && std::mem::take(&mut pause_bulk) {
+                crate::fail::point_async("client-before-first-bulk-write".into()).await;
+            }
             let send = sink.send(message);
             tokio::pin!(send);
             tokio::select! {
@@ -2136,6 +2147,10 @@ impl Supervisor {
         if let Some(execs) = &mut self.execs
             && execs.stop_all(exec::End::Reload).await
         {
+            #[cfg(feature = "failpoints")]
+            if crate::fail::armed("reload-before-client-flush") {
+                crate::fail::point_async("reload-before-client-flush".into()).await;
+            }
             self.flush_clients().await;
         }
 
@@ -2402,7 +2417,7 @@ impl Supervisor {
                 pending.ack.applied_input.push(applied);
             }
             self.finish_input_hello(ack.probe - 1);
-        } else {
+        } else if !ack.identity.is_empty() {
             let clients: Vec<_> = self
                 .clients
                 .iter()
