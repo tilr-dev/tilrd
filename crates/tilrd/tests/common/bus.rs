@@ -20,6 +20,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 
+use super::bus_streams::bounded;
 use super::{Server, TIMEOUT};
 
 /// How a [`BusServer`] is started.
@@ -224,9 +225,8 @@ impl BusServer {
     }
 
     /// Until the server's log so far satisfies `done`, woken by each line it logs
-    /// (`Server::log_changed`). Not bounded: race it with something that is, or
-    /// use [`wait_logged_event`](Self::wait_logged_event).
-    pub async fn logged_event(&self, done: impl Fn(&[String]) -> bool) {
+    /// (`Server::log_changed`). Its caller bounds the wait.
+    async fn logged_event(&self, done: impl Fn(&[String]) -> bool) {
         loop {
             let changed = self.log_changed.notified();
             tokio::pin!(changed);
@@ -256,15 +256,24 @@ impl BusServer {
                 .count()
         };
         let before = resumed(&self.log_lines());
-        self.signal("-USR1");
-        self.wait_logged_event("no reload", |lines| resumed(lines) > before)
-            .await;
+        let pid = i32::try_from(self.server.child.id()).expect("server PID fits pid_t");
+        // SAFETY: kill takes scalar arguments and pid identifies the owned child.
+        let result = unsafe { libc::kill(pid, libc::SIGUSR1) };
+        assert_eq!(
+            result,
+            0,
+            "signal server {pid} to reload: {}",
+            std::io::Error::last_os_error()
+        );
+        self.wait_logged_event("the server to resume after reload", |lines| {
+            resumed(lines) > before
+        })
+        .await;
     }
 
     /// Kill the server outright.
     pub fn kill(&mut self) {
-        let _ = self.server.child.kill();
-        let _ = self.server.child.wait();
+        kill_and_reap(&mut self.server.child, "bus server");
     }
 
     /// A raw client on the Unix socket that offered `tilr.bus.v1` and has said
@@ -283,7 +292,10 @@ impl BusServer {
             ..Hello::default()
         }))
         .await;
-        match raw.recv().await {
+        match raw
+            .recv_expecting(&format!("HelloAck for {client_name}"))
+            .await
+        {
             Some(Msg::HelloAck(ack)) => raw.ack = Some(ack),
             other => panic!("{client_name}: expected HelloAck, got {other:?}"),
         }
@@ -299,8 +311,37 @@ pub struct TestRuntime {
 
 impl Drop for TestRuntime {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        kill_and_reap(&mut self.child, &self.name);
+    }
+}
+
+/// Kill a test child, then wait for its exit event before reaping it.
+fn kill_and_reap(child: &mut Child, name: &str) {
+    let pid = child.id();
+    let result = (|| {
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        let watcher = super::server_owner::watch(pid);
+        child.kill()?;
+        if watcher
+            .as_ref()
+            .is_some_and(|watcher| !super::server_owner::wait(watcher))
+            || child.try_wait()?.is_none()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "child did not exit",
+            ));
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        assert!(
+            std::thread::panicking(),
+            "waiting for {name} (PID {pid}) to exit after kill: {error}"
+        );
+        eprintln!("waiting for {name} (PID {pid}) to exit after kill: {error}");
     }
 }
 
@@ -315,7 +356,12 @@ pub struct Raw {
 
 impl Raw {
     pub async fn connect_unix(socket: &Path) -> Self {
-        let stream = UnixStream::connect(socket).await.expect("connect");
+        let stream = bounded(
+            &format!("connecting to the raw Unix socket {}", socket.display()),
+            UnixStream::connect(socket),
+        )
+        .await
+        .expect("connect to the raw Unix socket");
         let mut request = "ws://localhost/".into_client_request().unwrap();
         request.headers_mut().insert(
             "sec-websocket-protocol",
@@ -325,10 +371,15 @@ impl Raw {
         let config = WebSocketConfig::default()
             .max_message_size(Some(max))
             .max_frame_size(Some(max));
-        let (ws, response) =
-            tokio_tungstenite::client_async_with_config(request, stream, Some(config))
-                .await
-                .expect("handshake");
+        let (ws, response) = bounded(
+            &format!(
+                "waiting for the raw WebSocket handshake on {}",
+                socket.display()
+            ),
+            tokio_tungstenite::client_async_with_config(request, stream, Some(config)),
+        )
+        .await
+        .expect("raw WebSocket handshake");
         assert_eq!(
             response
                 .headers()
@@ -352,15 +403,22 @@ impl Raw {
 
     /// One binary WebSocket message as is.
     pub async fn send_raw(&mut self, message: Vec<u8>) {
-        self.ws.send(Message::Binary(message.into())).await.unwrap();
+        bounded(
+            "sending a raw WebSocket message",
+            self.ws.send(Message::Binary(message.into())),
+        )
+        .await
+        .expect("send a raw WebSocket message");
     }
 
     /// The next envelope, `None` once the connection closed; waits up to
     /// [`TIMEOUT`].
     pub async fn recv(&mut self) -> Option<Msg> {
-        tokio::time::timeout(TIMEOUT, self.recv_inner())
-            .await
-            .expect("nothing from the server in time")
+        self.recv_expecting("the next raw bus envelope").await
+    }
+
+    pub(super) async fn recv_expecting(&mut self, what: &str) -> Option<Msg> {
+        bounded(&format!("waiting for {what}"), self.recv_inner()).await
     }
 
     /// The next envelope within `wait`; `None` if none came (or it closed).
@@ -393,27 +451,33 @@ impl Raw {
 
     /// Wait for the next envelope `pick` takes, skipping others.
     pub async fn wait_for<T>(&mut self, mut pick: impl FnMut(&Msg) -> Option<T>) -> T {
-        loop {
-            match self.recv().await {
-                Some(msg) => {
-                    if let Some(found) = pick(&msg) {
-                        return found;
+        bounded("waiting for a matching raw bus envelope", async {
+            loop {
+                match self.recv_inner().await {
+                    Some(msg) => {
+                        if let Some(found) = pick(&msg) {
+                            return found;
+                        }
                     }
+                    None => panic!("closed while waiting"),
                 }
-                None => panic!("closed while waiting"),
             }
-        }
+        })
+        .await
     }
 
     /// Whether the connection closes (with nothing else but `skip`ped envelopes).
     pub async fn closes(&mut self) -> bool {
-        loop {
-            match self.recv().await {
-                None => return true,
-                Some(Msg::ConnectionError(_)) => continue,
-                Some(_) => return false,
+        bounded("waiting for the raw bus connection to close", async {
+            loop {
+                match self.recv_inner().await {
+                    None => return true,
+                    Some(Msg::ConnectionError(_)) => continue,
+                    Some(_) => return false,
+                }
             }
-        }
+        })
+        .await
     }
 }
 

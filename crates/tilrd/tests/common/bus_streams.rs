@@ -48,14 +48,17 @@ pub fn error_of(msg: &Msg) -> Option<(u64, String, String)> {
 /// Chunk payload bytes per stream id that reach `raw` until nothing comes for
 /// `quiet`; anything but a chunk fails.
 pub async fn chunks_until_quiet(raw: &mut Raw, quiet: Duration) -> Vec<(u64, usize)> {
-    let mut seen: Vec<(u64, usize)> = Vec::new();
-    while let Some(msg) = raw.recv_within(quiet).await {
-        match msg {
-            Msg::Chunk(chunk) => add(&mut seen, chunk.id, chunk.payload.len()),
-            other => panic!("expected a chunk, got {other:?}"),
+    bounded("waiting for the raw chunk stream to go quiet", async {
+        let mut seen: Vec<(u64, usize)> = Vec::new();
+        while let Some(msg) = raw.recv_within(quiet).await {
+            match msg {
+                Msg::Chunk(chunk) => add(&mut seen, chunk.id, chunk.payload.len()),
+                other => panic!("expected a chunk, got {other:?}"),
+            }
         }
-    }
-    seen
+        seen
+    })
+    .await
 }
 
 /// Add `bytes` to the count of `id`.
@@ -76,7 +79,11 @@ pub fn count(seen: &[(u64, usize)], id: u64) -> usize {
 /// `tilrd_bus_events_dropped_total{subject}` from `GET /metrics`; 0 when absent.
 pub async fn events_dropped(server: &BusServer, subject: &str) -> u64 {
     let url = format!("/metrics?token={}", server.token());
-    let (status, text) = http_get(server, &url, &[]).await;
+    let (status, text) = bounded(
+        &format!("scraping dropped bus events for {subject}"),
+        http_get(server, &url, &[]),
+    )
+    .await;
     assert_eq!(status, 200, "{text}");
     let series = format!("tilrd_bus_events_dropped_total{{subject=\"{subject}\"}}");
     sample(&text, &series).map_or(0, |value| value as u64)
@@ -139,27 +146,32 @@ pub async fn send_within_credit(
     total: usize,
     size: usize,
 ) -> usize {
-    let mut sent = 0;
-    while sent < total {
-        let len = size.min(total - sent);
-        while credit < len {
-            match provider
-                .wait_for(|msg| match msg {
-                    Msg::Credit(credit) if credit.id == hop => Some(Some(credit.bytes as usize)),
-                    Msg::Cancel(cancel) if cancel.id == hop => Some(None),
-                    _ => None,
-                })
-                .await
-            {
-                Some(bytes) => credit += bytes,
-                None => return sent,
+    bounded(&format!("sending {total} bytes for stream {hop}"), async {
+        let mut sent = 0;
+        while sent < total {
+            let len = size.min(total - sent);
+            while credit < len {
+                match provider
+                    .wait_for(|msg| match msg {
+                        Msg::Credit(credit) if credit.id == hop => {
+                            Some(Some(credit.bytes as usize))
+                        }
+                        Msg::Cancel(cancel) if cancel.id == hop => Some(None),
+                        _ => None,
+                    })
+                    .await
+                {
+                    Some(bytes) => credit += bytes,
+                    None => return sent,
+                }
             }
+            provider.send(chunk(hop, len)).await;
+            credit -= len;
+            sent += len;
         }
-        provider.send(chunk(hop, len)).await;
-        credit -= len;
-        sent += len;
-    }
-    sent
+        sent
+    })
+    .await
 }
 
 /// A `bus.ping` round trip: once it is answered, the broker has handled what
@@ -179,7 +191,12 @@ pub async fn ping(raw: &mut Raw, id: u64) {
 /// call, a stream or an event that a regression leaves pending fails instead of
 /// hanging the run.
 pub async fn within<F: std::future::Future>(future: F) -> F::Output {
+    bounded("test bus operation", future).await
+}
+
+/// `future`, failing the test when it is not done within [`TIMEOUT`].
+pub async fn bounded<F: std::future::Future>(what: &str, future: F) -> F::Output {
     tokio::time::timeout(TIMEOUT, future)
         .await
-        .expect("not done in time")
+        .unwrap_or_else(|_| panic!("{what}: not done within {TIMEOUT:?}"))
 }

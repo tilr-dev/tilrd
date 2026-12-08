@@ -9,17 +9,21 @@
     reason = "each test binary that declares `mod common` uses some of these"
 )]
 
+use std::fs::{File, OpenOptions};
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 use prost::Message;
 use tilr_bus::bus::{MethodInfo, MethodsReply, MethodsRequest};
 use tilr_bus::exec::{ExecExit, RunChunk, RunRequest, run_chunk};
-use tilr_bus::{Bus, BusError, CallOptions, ChunkStream, StreamOptions};
+use tilr_bus::{Bus, BusError, ChunkStream, StreamOptions};
+use tokio::io::{Interest, unix::AsyncFd};
 use tokio::sync::oneshot;
 
-use super::bus_streams::within;
+pub use super::bus_panes::call;
+use super::bus_streams::bounded;
 
 /// What a stream gave: its chunks' payloads, then its `End` payload or error.
 pub struct Streamed {
@@ -29,35 +33,41 @@ pub struct Streamed {
 
 /// Read a stream to its end.
 pub async fn read_all(mut stream: ChunkStream) -> Streamed {
-    let mut chunks = Vec::new();
-    loop {
-        match within(stream.next()).await {
-            Some(Ok(chunk)) => chunks.push(chunk.bytes().expect("chunk payload")),
-            Some(Err(err)) => {
-                return Streamed {
-                    chunks,
-                    end: Err(err),
-                };
-            }
-            None => {
-                let end = stream.end_payload().cloned().unwrap_or_default();
-                return Streamed {
-                    chunks,
-                    end: Ok(end),
-                };
+    bounded("waiting for the bus stream to end", async {
+        let mut chunks = Vec::new();
+        loop {
+            match stream.next().await {
+                Some(Ok(chunk)) => chunks.push(chunk.bytes().expect("chunk payload")),
+                Some(Err(err)) => {
+                    return Streamed {
+                        chunks,
+                        end: Err(err),
+                    };
+                }
+                None => {
+                    let end = stream.end_payload().cloned().unwrap_or_default();
+                    return Streamed {
+                        chunks,
+                        end: Ok(end),
+                    };
+                }
             }
         }
-    }
+    })
+    .await
 }
 
 /// Open the stream `method` with `request` and a `window` (0: the default),
 /// and read it to its end.
 pub async fn stream_all(bus: &Bus, method: &str, request: &impl Message, window: u32) -> Streamed {
-    let stream = within(bus.stream(
+    let stream = bounded(
         method,
-        request.encode_to_vec(),
-        StreamOptions::default().window(window),
-    ))
+        bus.stream(
+            method,
+            request.encode_to_vec(),
+            StreamOptions::default().window(window),
+        ),
+    )
     .await;
     match stream {
         Ok(stream) => read_all(stream).await,
@@ -70,43 +80,83 @@ pub async fn stream_all(bus: &Bus, method: &str, request: &impl Message, window:
 
 /// `bus.methods` as the owner.
 pub async fn methods(bus: &Bus) -> Vec<MethodInfo> {
-    within(bus.call_typed::<_, MethodsReply>(
-        "bus.methods",
-        &MethodsRequest {},
-        CallOptions::default(),
-    ))
-    .await
-    .expect("bus.methods")
-    .methods
+    call::<_, MethodsReply>(bus, "bus.methods", &MethodsRequest {})
+        .await
+        .expect("bus.methods")
+        .methods
 }
 
-/// [`super::bus_panes::call`], bounded.
-pub async fn call<Req: Message, Resp: Message + Default>(
-    bus: &Bus,
-    method: &str,
-    request: &Req,
-) -> Result<Resp, BusError> {
-    within(super::bus_panes::call(bus, method, request)).await
+fn make_fifo(path: &Path) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let name = CString::new(path.as_os_str().as_bytes()).expect("FIFO path contains a NUL");
+    // SAFETY: name is a valid NUL-terminated path that stays alive during the call.
+    let result = unsafe { libc::mkfifo(name.as_ptr(), 0o666) };
+    assert_eq!(
+        result,
+        0,
+        "mkfifo {}: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
 }
 
-/// A FIFO at `path` a program is to hold open: the first receiver hears once
-/// a writer opened it (the program holds it), the second once every writer
-/// closed it (the program and whatever it left are gone).
+/// Open both ends without waiting for a pane or program to open its own writer.
+pub(super) fn open_fifo(path: &Path) -> (AsyncFd<File>, File) {
+    make_fifo(path);
+    let reader = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .expect("open the FIFO for reading");
+    let writer = OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .expect("open the FIFO for writing");
+    // SAFETY: File owns the nonblocking descriptor and keeps it unchanged until drop.
+    let reader = unsafe { AsyncFd::register(reader) }.expect("watch the FIFO");
+    (reader, writer)
+}
+
+pub(super) async fn read_fifo(reader: &AsyncFd<File>, buf: &mut [u8]) -> std::io::Result<usize> {
+    reader
+        .async_io(Interest::READABLE, |mut file| file.read(buf))
+        .await
+}
+
+/// Release the guard writer once the program has opened its own writer and sent the marker.
+pub(super) async fn wait_fifo_marker(reader: &AsyncFd<File>, writer: File) -> bool {
+    let mut marker = [0];
+    let result = read_fifo(reader, &mut marker).await;
+    drop(writer);
+    matches!(result, Ok(1)) && marker == *b"x"
+}
+
+/// The first receiver hears when the program writes a marker to the FIFO;
+/// the second hears after all of the program's writers close.
 pub fn fifo_held(path: &Path) -> (oneshot::Receiver<()>, oneshot::Receiver<()>) {
-    let made = std::process::Command::new("mkfifo")
-        .arg(path)
-        .status()
-        .expect("mkfifo");
-    assert!(made.success(), "mkfifo {}", path.display());
-    let (opened_tx, opened) = oneshot::channel();
-    let (closed_tx, closed) = oneshot::channel();
-    let fifo = path.to_owned();
-    // A thread of its own: the open waits for the writer, the read for its end.
-    std::thread::spawn(move || {
-        if let Ok(mut file) = std::fs::File::open(&fifo) {
-            let _ = opened_tx.send(());
-            let _ = file.read_to_end(&mut Vec::new());
-            let _ = closed_tx.send(());
+    let (reader, writer) = open_fifo(path);
+    let (mut opened_tx, opened) = oneshot::channel();
+    let (mut closed_tx, closed) = oneshot::channel();
+    tokio::spawn(async move {
+        let opened_by_program = tokio::select! {
+            _ = async { tokio::join!(opened_tx.closed(), closed_tx.closed()); } => return,
+            opened = wait_fifo_marker(&reader, writer) => opened,
+        };
+        if !opened_by_program {
+            return;
+        }
+        let _ = opened_tx.send(());
+        let mut extra = [0];
+        tokio::select! {
+            _ = closed_tx.closed() => {},
+            result = read_fifo(&reader, &mut extra) => {
+                if matches!(result, Ok(0)) {
+                    let _ = closed_tx.send(());
+                }
+            }
         }
     });
     (opened, closed)
@@ -118,7 +168,10 @@ pub fn holding(fifo: &Path) -> Vec<String> {
     vec![
         "/bin/sh".into(),
         "-c".into(),
-        format!("exec 3>'{}'; sleep 1000 & exec sleep 1000", fifo.display()),
+        format!(
+            "exec 3>'{}'; printf x >&3; sleep 1000 & exec sleep 1000",
+            fifo.display()
+        ),
     ]
 }
 
@@ -181,7 +234,7 @@ pub async fn run(bus: &Bus, argv: &[&str]) -> Ran {
 
 /// The first chunk of an `exec.run` stream: its `started`.
 pub async fn started(stream: &mut ChunkStream) -> (u64, u32) {
-    let chunk = within(stream.next())
+    let chunk = bounded("waiting for the first exec.run chunk", stream.next())
         .await
         .expect("the stream ended before started")
         .expect("exec.run did not start");

@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use tilr_bus::proto::tilr::bus::v1 as wire;
 use tilr_bus::{Bus, BusError, CallOptions, ConnectOptions, Credential, Transport};
 
+use super::bus_panes::call;
+use super::bus_streams::bounded;
+
 use super::Server;
 use super::bus::{BusOptions, BusServer, TestRuntime};
 
@@ -72,23 +75,22 @@ pub async fn try_mint(
     name: &str,
     rights: Rights,
 ) -> Result<(Credential, wire::TokenReply), BusError> {
-    let reply: wire::TokenReply = minter
-        .call_typed(
-            "bus.token",
-            &wire::TokenRequest {
-                name: name.into(),
-                call: rights.call,
-                provide: rights.provide,
-                emit: rights.emit,
-                subscribe: rights.subscribe,
-                control: rights.control,
-                pane: rights.pane,
-                origin: rights.origin,
-                ttl_ms: rights.ttl_ms,
-            },
-            CallOptions::default(),
-        )
-        .await?;
+    let reply: wire::TokenReply = call(
+        minter,
+        "bus.token",
+        &wire::TokenRequest {
+            name: name.into(),
+            call: rights.call,
+            provide: rights.provide,
+            emit: rights.emit,
+            subscribe: rights.subscribe,
+            control: rights.control,
+            pane: rights.pane,
+            origin: rights.origin,
+            ttl_ms: rights.ttl_ms,
+        },
+    )
+    .await?;
     Ok((Credential::from_bytes(reply.credential.clone()), reply))
 }
 
@@ -139,7 +141,7 @@ pub async fn calls(
     payload: &str,
     options: CallOptions,
 ) -> Result<String, BusError> {
-    bus.call(method, payload.to_owned(), options)
+    bounded(method, bus.call(method, payload.to_owned(), options))
         .await
         .map(|reply| String::from_utf8_lossy(&reply.payload).into_owned())
 }

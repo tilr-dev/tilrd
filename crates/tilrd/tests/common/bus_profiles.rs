@@ -11,10 +11,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use tilr_bus::pane::{
     CreateRequest, ListReply, PaneInfo, ProfileInfo, ProfilesReply, ProfilesRequest,
 };
-use tilr_bus::{Bus, BusError, CallOptions};
+use tilr_bus::{Bus, BusError};
 
 use super::bus::{BusOptions, BusServer};
 pub use super::bus_panes::Sink;
+use super::bus_panes::call;
 
 /// A new directory for profile files, in a tree that passes the server's check of the
 /// directories above a profile (owned by the user or root, not writable by group or
@@ -106,8 +107,7 @@ pub fn write_profile(server: &ProfileServer, name: &str, text: &str) -> PathBuf 
 
 /// `pane.profiles`.
 pub async fn profiles(bus: &Bus) -> Vec<ProfileInfo> {
-    let reply: ProfilesReply = bus
-        .call_typed("pane.profiles", &ProfilesRequest {}, CallOptions::default())
+    let reply: ProfilesReply = call(bus, "pane.profiles", &ProfilesRequest {})
         .await
         .expect("pane.profiles");
     reply.profiles
@@ -120,7 +120,8 @@ pub async fn create(
     command: &[&str],
     cwd: &str,
 ) -> Result<PaneInfo, BusError> {
-    bus.call_typed(
+    call(
+        bus,
         "pane.create",
         &CreateRequest {
             cols: 80,
@@ -129,19 +130,13 @@ pub async fn create(
             cwd: cwd.to_owned(),
             profile: profile.to_owned(),
         },
-        CallOptions::default(),
     )
     .await
 }
 
 /// `pane.list`.
 pub async fn list_panes(bus: &Bus) -> Vec<PaneInfo> {
-    let reply: ListReply = bus
-        .call_typed(
-            "pane.list",
-            &tilr_bus::pane::ListRequest {},
-            CallOptions::default(),
-        )
+    let reply: ListReply = call(bus, "pane.list", &tilr_bus::pane::ListRequest {})
         .await
         .expect("pane.list");
     reply.panes

@@ -1684,8 +1684,8 @@ fn logged_for<'a>(reader: &common::bus::Raw, message: &'a str) -> impl Fn(&[Stri
 }
 
 /// Wait for the server to log `message` for `reader`'s connection while the
-/// provider sends: until [`TIMEOUT`] after it has sent all at the latest, so a
-/// slow machine stretches the wait and a server that never logs it fails.
+/// provider sends. If sending finishes first, allow up to [`TIMEOUT`] to see the
+/// message after it finishes.
 /// Returns how the sending ended, if it did meanwhile.
 async fn logged_while_sending(
     server: &BusServer,
@@ -1694,14 +1694,13 @@ async fn logged_while_sending(
     message: &str,
 ) -> Option<Result<(), tokio::task::JoinError>> {
     let logged = logged_for(reader, message);
+    let what = format!("the reader: no {message:?}");
     let sent = tokio::select! {
-        () = server.logged_event(&logged) => None,
+        () = server.wait_logged_event(&what, &logged) => None,
         sent = &mut *sending => Some(sent),
     };
     if sent.is_some() {
-        server
-            .wait_logged_event(&format!("the reader: no {message:?}"), &logged)
-            .await;
+        server.wait_logged_event(&what, &logged).await;
     }
     sent
 }
@@ -3827,4 +3826,43 @@ async fn a_reader_that_never_reads_sees_its_too_slow_connection_end_without_a_co
         None => within(sending).await,
     }
     .expect("the provider sent all");
+}
+
+#[tokio::test]
+async fn raw_connect_unix_times_out_waiting_for_websocket_handshake() {
+    use std::panic::AssertUnwindSafe;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::UnixListener;
+
+    let dir = common::bus_rights::Scratch(common::Server::scratch_dir());
+    let socket = dir.0.join("bus.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let mut connecting =
+        std::pin::pin!(AssertUnwindSafe(common::bus::Raw::connect_unix(&socket)).catch_unwind());
+    let peer = async {
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let mut first_byte = [0];
+        peer.read_exact(&mut first_byte).await.unwrap();
+        peer
+    };
+    let _peer = tokio::select! {
+        peer = within(peer) => peer,
+        _ = &mut connecting => panic!("client finished before the listener stalled the handshake"),
+    };
+
+    // The peer has received the start of the handshake and stays open without replying.
+    tokio::time::pause();
+    let result = tokio::time::timeout(TIMEOUT * 2, connecting)
+        .await
+        .expect("Raw::connect_unix did not enforce its handshake timeout");
+    let Err(panic) = result else {
+        panic!("Raw::connect_unix succeeded without a handshake response");
+    };
+    let message = panic
+        .downcast_ref::<String>()
+        .expect("handshake timeout message");
+    assert!(
+        message.contains("waiting for the raw WebSocket handshake"),
+        "{message}"
+    );
 }

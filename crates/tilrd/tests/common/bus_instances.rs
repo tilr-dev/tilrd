@@ -5,7 +5,6 @@
 //!
 //! Owner: `bus-instances`.
 
-use std::future::Future;
 use std::path::{Path, PathBuf};
 
 use tilr_bus::bus::{
@@ -17,6 +16,7 @@ use tilr_bus::{Bus, BusError, CallOptions};
 
 use super::TIMEOUT;
 use super::bus::{BusServer, test_runtime_path};
+pub use super::bus_streams::bounded;
 
 /// A TOML basic string.
 pub fn toml_string(text: &str) -> String {
@@ -126,20 +126,16 @@ pub fn alive(pid: u32) -> bool {
     unsafe { libc::kill(pid as i32, 0) == 0 }
 }
 
-/// `future`, failing the test when it is not done within [`TIMEOUT`].
-pub async fn bounded<F: Future>(what: &str, future: F) -> F::Output {
-    tokio::time::timeout(TIMEOUT, future)
-        .await
-        .unwrap_or_else(|_| panic!("{what}: not done within {TIMEOUT:?}"))
-}
-
 /// Wait until the process `pid` has exited (it may not be a child of the test), woken
 /// by its exit: a pidfd on Linux, a kqueue `NOTE_EXIT` on macOS.
 pub async fn wait_gone(pid: u32, what: &str) {
     let what = format!("{what} ({pid}) lives");
-    let exited = tokio::task::spawn_blocking(move || exited_within(pid, TIMEOUT))
-        .await
-        .unwrap();
+    let exited = bounded(
+        &what,
+        tokio::task::spawn_blocking(move || exited_within(pid, TIMEOUT)),
+    )
+    .await
+    .unwrap();
     assert!(exited, "{what}");
 }
 
