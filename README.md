@@ -1381,16 +1381,18 @@ and may do only what its token lists (least privilege; design R1-R9 in
 - **Revocation and rotation.** `bus.revoke` (a token, or the `revocation_id` that
   `bus.token` answered) refuses it, its renewals (also one its holder made before) and every
   token attenuated from or minted with them from the next call on (revoking an attenuated
-  token refuses it and what is attenuated from it only),
+  token refuses it and what is attenuated from it only: the id of its last block, in both
+  forms when a holder signed that block with a P-256 key, so neither form of an ECDSA
+  signature gets past it),
   also after a restart (`<state dir>/bus-revoked`, 0600, kept until the token's expiry), and
   closes connections that said `Hello` with it (4003). An instance's token is revoked when
   its connection ends. A `bus-revoked` that does not read makes the server refuse every token
   and is never written over: fix or remove it and restart. `bus.rotate_key` makes a new root key: every earlier token is refused
   at once, instances get new tokens, outside participants are closed with 4003.
 - **Limits.** A token's blocks are checked when it is first verified (above), so no token
-  makes a decision costly; a decision makes at most 1000 facts in 100 iterations (and stops
-  after 50 ms of wall clock as a backstop), else it is `denied` with `authorization limit
-  reached`; any error
+  makes a decision costly; a decision makes at most 1000 facts in 100 iterations and 1000
+  steps (facts matched against a rule's body; and stops after 50 ms of wall clock as a
+  backstop), else it is `denied` with `authorization limit reached`; any error
   is a denial. A call whose `target` is over 512 bytes is `denied` unread (no participant has
   such a name); audit lines show at most 128 bytes of a target. Decisions are cached for 1 s,
   keyed by a SHA-256 of the request (a revocation drops those of the tokens it ends, a
