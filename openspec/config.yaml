@@ -83,7 +83,7 @@ context: |
   The pinned shared workflow creates the GitHub Release; caller jobs build, sign,
   notarize and publish archives. Tag versions stamp binaries through TILR_BUILD_VERSION,
   and must be numerically at least the Cargo workspace version. Cargo files remain unchanged.
-  Candidates publish beta; stable releases publish latest/install.sh and propose a desktop pin.
+  Candidates publish beta; stable releases publish latest/install.sh.
   GitHub generates stable release notes from earlier stable tags.
 
   Secrets: assume the repo is public: no tokens, keys, .env files or personal data in code,
