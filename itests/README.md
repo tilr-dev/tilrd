@@ -46,6 +46,20 @@ The module lives in `itests/` of the tilrd repository; its context is the reposi
 root. Dagger 0.21 parses any `.env` above the module as dotenv: keep shell scripts out of
 `.env` files there.
 
+## Local server shutdown regression
+
+On Linux, build the test binaries and run the test from the repository root.
+Set the binary directory to `$CARGO_TARGET_DIR/debug` if you use a custom Cargo
+target directory.
+
+```sh
+cargo build --locked -p tilrd -p tilr-driver
+PATH="${CARGO_TARGET_DIR:-$PWD/target}/debug:$PATH" python3 -m unittest -v itests/tests/test_server_stop.py
+```
+
+The test calls `Server.stop()` directly and checks that it reaps its daemon child
+and that the pane process and shell exit, without container runner cleanup.
+
 ## Occupied-port stand
 
 To reproduce the initial EADDRINUSE of UC-033 deterministically:

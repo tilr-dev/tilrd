@@ -287,6 +287,22 @@ class Server:
         os.kill(self.pid, sig)
 
     def stop(self):
+        child = self.popen
+        if child is None:
+            self._stop_by_pid()
+            return
+        if self.pid != child.pid:
+            # A wrapper owns the daemon; send the daemon its shutdown signal first.
+            self._stop_by_pid()
+        else:
+            child.terminate()
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+
+    def _stop_by_pid(self):
         if not self.pid or not self.alive():
             return
         try:
