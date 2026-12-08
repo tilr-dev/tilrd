@@ -1505,6 +1505,24 @@ fn wait_for_probe_exit(child: &mut std::process::Child, timeout: Duration) -> bo
     }
 }
 
+fn read_probe_output(mut pipe: impl Read + AsRawFd) -> Vec<u8> {
+    let fd = pipe.as_raw_fd();
+    // SAFETY: both fcntl calls operate on the pipe owned by this function.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    assert_ne!(flags, -1, "{}", std::io::Error::last_os_error());
+    assert_eq!(
+        unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    let mut bytes = Vec::new();
+    if let Err(error) = pipe.read_to_end(&mut bytes) {
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock, "{error}");
+    }
+    bytes
+}
+
 fn finish_probe(mut child: std::process::Child, timeout: Duration) -> (bool, Output) {
     let timed_out = !wait_for_probe_exit(&mut child, timeout);
     if timed_out {
@@ -1524,9 +1542,15 @@ fn finish_probe(mut child: std::process::Child, timeout: Duration) -> (bool, Out
             "probe did not exit after SIGKILL"
         );
     }
-    // Both paths have reaped the probe. The scripts use only shell builtins,
-    // so no descendants can keep their output pipes open.
-    (timed_out, child.wait_with_output().unwrap())
+    // try_wait has reaped the probe, so all of its output is available.
+    // Avoid waiting for EOF: on macOS, a concurrent fork can inherit a pipe
+    // writer before Rust sets CLOEXEC.
+    let output = Output {
+        status: child.wait().unwrap(),
+        stdout: read_probe_output(child.stdout.take().unwrap()),
+        stderr: read_probe_output(child.stderr.take().unwrap()),
+    };
+    (timed_out, output)
 }
 
 // @spec test-client-lifetime/test-owned-client-lifetime
