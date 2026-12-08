@@ -1764,6 +1764,9 @@ four hold supervisor event processing; socket tasks keep running. Configure only
 the hits needed and release each before awaiting another supervisor response.
 The test client's `pause_reads` acknowledges the pause on return; its handle's
 `resume` permits reads again, while sending remains possible throughout.
+`cloud-link-read` (in `cloud.rs`) holds the Cloud connection loop between noting when the
+link file changed and reading it; `check-successor-before-startup` holds a resume check
+child before it runs.
 Without it those tests are left out and the rest runs. A release is built without it.
 Tests can also set `TILR_TEST_TIME_FILE` to a file containing Unix microseconds and replace
 that file atomically between protocol events. The supervisor reads it for pane timestamps,
