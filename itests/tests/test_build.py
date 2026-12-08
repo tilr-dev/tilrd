@@ -18,14 +18,14 @@ BUILD = next(ast.literal_eval(node.value) for node in ast.parse(MODULE.read_text
 
 
 class BuildTest(unittest.TestCase):
-    def test_build_script_stdout_survives_without_the_build_cache(self):
+    def test_runtime_artifacts_survive_without_the_build_cache(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source = root / "source"
             source.mkdir()
             (source / "Cargo.toml").write_text(
-                '[workspace]\nmembers = ["tilrd", "tilr", "tilr-driver"]\nresolver = "2"\n')
-            for name in ("tilrd", "tilr", "tilr-driver"):
+                '[workspace]\nmembers = ["tilrd", "tilr", "tilr-driver", "tilr-bus"]\nresolver = "2"\n')
+            for name in ("tilrd", "tilr", "tilr-driver", "tilr-bus"):
                 crate = source / name
                 (crate / "src").mkdir(parents=True)
                 (crate / "Cargo.toml").write_text(
@@ -44,6 +44,23 @@ class BuildTest(unittest.TestCase):
                     '    .into_iter().find(|p| p.exists()).expect("build script stdout");\n'
                     'let output = std::fs::read_to_string(path).unwrap();\n'
                     'assert!(output.contains("cargo:rerun-if-changed=build.rs"));\n}\n')
+
+            examples = source / "tilr-bus/examples"
+            examples.mkdir()
+            (examples / "test_runtime.rs").write_text(
+                'fn main() { println!("test runtime fixture"); }\n')
+            for crate, profile in (
+                ("tilr-bus", 'std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().to_path_buf()'),
+                ("tilrd", 'std::path::Path::new(env!("CARGO_BIN_EXE_tilrd")).parent().unwrap().to_path_buf()'),
+            ):
+                (source / crate / "tests/runtime.rs").write_text(
+                    '#[test]\nfn runs_packaged_example() {\n'
+                    f'let profile = {profile};\n'
+                    'let example = profile.join("examples/test_runtime");\n'
+                    'let output = std::process::Command::new(&example).output()\n'
+                    '    .unwrap_or_else(|err| panic!("{}: {err}", example.display()));\n'
+                    'assert!(output.status.success());\n'
+                    'assert_eq!(output.stdout, b"test runtime fixture\\n");\n}\n')
 
             # Relocate only the stand's absolute paths; execute the whole BUILD,
             # including its real cargo commands and JSON handling, unchanged.
@@ -86,11 +103,22 @@ class BuildTest(unittest.TestCase):
                         shutil.copytree(snapshot, root / "target")
                         manifest = json.loads((root / "out/manifest.json").read_text())
                         suites = [s for s in manifest["suites"] if s["suite"].endswith("/build_script")]
-                        self.assertEqual(len(suites), 3)
+                        self.assertEqual(len(suites), 4)
+                        runtime_suites = [s for s in manifest["suites"] if s["suite"].endswith("/runtime")]
+                        self.assertEqual({s["suite"] for s in runtime_suites},
+                                         {"tilr-bus/runtime", "tilrd/runtime"})
+                        # Mirror the Rust runtime's second mount of the example.
+                        example = root / "out/examples/test_runtime"
+                        if example.exists():
+                            runtime_example = root / "target/debug/examples/test_runtime"
+                            runtime_example.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(example, runtime_example)
+                        suites.extend(runtime_suites)
                         for suite in suites:
                             run = subprocess.run([suite["exe"]], cwd=source,
                                                  capture_output=True, text=True)
                             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                            self.assertIn("1 passed", run.stdout)
                     finally:
                         shutil.rmtree(root / "target", ignore_errors=True)
                         cache.rename(root / "target")
