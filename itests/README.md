@@ -238,7 +238,7 @@ $TT_SERVICE_CDN           http://cdn:8080, the fake CDN, for cases with services
 
 ## tilr-driver
 
-`crates/tilr-driver`: a client with one long-lived WebSocket connection, JSON lines in
+`crates/tilr-driver`: a client with a long-lived `tilr.v1` WebSocket connection, JSON lines in
 (commands) and out (events). Every event has `ev` and `t` (ms since the driver started,
 monotonic); a command's answer carries its `id` and `cmd`; a failed command answers
 `{"ev": "error", "message"}` and the driver carries on. It keeps a plain-text model of
@@ -247,7 +247,7 @@ every subscribed pane's screen from the frames.
 | Command | Arguments | Answer |
 | --- | --- | --- |
 | `connect` | `url`, `token`, `origin`, `features` (`Hello.features`, what the client serves: `host-events`, `agent`; default none), `timeout_ms`, `client_id` (`Hello.client_id`; default: the driver's own, made up when it starts and kept across its reconnects) | `connected` with `server_version`, `features`, `seq_base`, `fs_max_bytes`, `clipboard_max_bytes`, `client_id` |
-| `create_pane` | `cols`, `rows`, `cwd`, `command`, `subscribe` (default true) | `pane_created` with `pane`, `info` |
+| `create_pane` | `cols`, `rows`, `cwd`, `command`, `profile` (optional), `subscribe` (default true), `timeout_ms` | `pane_created` with `pane`, `info` |
 | `subscribe` / `unsubscribe` / `close_pane` | `pane` | `ok` |
 | `input` / `paste` | `pane`, `text` (raw bytes, escapes are JSON's) | `ok` with the input `seq` |
 | `key` | `pane`, `key`: `enter`, `esc`, `up`, `f5`, `ctrl-c`, `alt-x`, `shift-tab`, `q`, any character (`ctrl-с`: Cyrillic, as a Russian layout sends it); several space-separated | `ok` |
@@ -279,6 +279,12 @@ every subscribed pane's screen from the frames.
 | `latency` | `reset` | `latency`: `count`, `pending`, `unanswered`, `p50_ms` `p90_ms` `p99_ms` `max_ms` of input → first frame carrying its seq (`Frame.last_input_seq`) |
 | `frames` | `since` (index), `pane`, `reset` | `frames`: the last 20000 frames (`t`, `pane`, `seq`, `full`, `rows`, `bytes`, `input_seq`, the pane's `FrameTiming`), `seen`, `bytes`, `max_gap_ms` |
 | `quit` | | `bye` |
+
+When `profile` is supplied to `create_pane`, the driver opens a separate
+`tilr.bus.v1` WebSocket to the connected server and calls `pane.create`.
+The reply's `info` includes the server-reported `profile` and `sandboxed`.
+The driver uses its existing `tilr.v1` connection to subscribe to the pane
+and send subsequent terminal commands.
 
 Unsolicited events: `disconnected` (`reason`; `superseded`: the server closed it with 4000
 because a newer connection of the same client id took over, and it is not reconnected), `dead` (keepalive saw `timeout_ms` of
