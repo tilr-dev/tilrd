@@ -759,6 +759,8 @@ fn the_layout_release_sh_writes_is_what_tilrd_update_reads() {
     let cdn = serve_files(f.dir.join("dist/cdn"));
     let output = Command::new(&exe)
         .args(["update", "--cdn", &cdn])
+        .env_remove("TILR_CONFIG")
+        .env("TILR_CONFIG_DIR", f.dir.join("config"))
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
