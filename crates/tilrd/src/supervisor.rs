@@ -2450,6 +2450,9 @@ impl Supervisor {
         envelope.input_probe = 0;
         envelope.input_forget = false;
         envelope.input_identity = client.input_identity.clone();
+        if prost::Message::encoded_len(&envelope) > tilr_proto::MAX_BODY {
+            return self.send_error(client_id, "bad packet: stamped packet body exceeds limit");
+        }
         let packet = tilr_proto::encode(&envelope);
         let input_seq = envelope.input_seq;
         let Some(msg) = envelope.msg else {
