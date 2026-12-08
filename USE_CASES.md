@@ -556,7 +556,8 @@ pane process. The server's counters are at `GET /metrics`.
 | Test-process panic (including before startup output is parsed), SIGTERM and forced timeout stop owned supervisors, panes and shells, for original and copied executables | `cleanup_stand::owned_servers_exit_after_panic_signal_and_timeout` |
 | A panicking client test stops its copied daemon even after its command socket is removed | `client::a_panicking_test_stops_its_copied_daemon_without_a_command_socket` |
 | Dropping a live terminal client, normally or during panic, terminates and reaps it | `client::terminal_drop_reaps_its_client_even_during_panic` |
-| An executed child inherits no extra tty descriptors while another test terminal exists | `client::terminal_children_do_not_inherit_pty_descriptors` |
+| An executed child inherits no extra tty descriptors while another test PTY is open | `client::terminal_children_do_not_inherit_pty_descriptors` |
+| A hung descriptor probe is killed and reaped at its deadline, with its output preserved | `client::hung_pty_descriptor_probe_is_killed_and_reaped` |
 
 ## Not covered
 
