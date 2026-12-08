@@ -1492,9 +1492,9 @@ test uses it for another client within one run (a second tab, a spoof), never to
 for an earlier process. Such a new process starts with an empty input queue; while a pane
 has accepted more of that identity's input than it applied, the new process numbers its
 input from the applied counter, and the pane can drop it as duplicates without an error:
-input is lost silently. When a `Hello` names the `client_id` of a connection still open, under the same
-access token and on the same transport (the Unix socket, or TCP: neither speaks for the
-other), the server closes that older connection at once with close code 4000
+input is lost silently. When a `Hello` names the `client_id` of a connection still open,
+under the same access token and on the same transport (the Unix socket, or TCP: neither
+speaks for the other), the server closes that older connection at once with close code 4000
 (`superseded`): it is the same client come back (from another network, after a reload of
 its page), and the old connection is what the network it left still holds, a ghost viewer
 otherwise until the client timeout. The new connection subscribes again and receives a
