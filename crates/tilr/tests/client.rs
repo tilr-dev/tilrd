@@ -1571,12 +1571,12 @@ fn a_server_closing_on_subscribe_is_retried_with_backoff() {
     let machine = Machine::new();
     let mut script = vec![Serve::ThenClose];
     script.extend([Serve::CloseOnSubscribe; 4]);
-    script.push(Serve::Fully);
+    script.extend([Serve::ThenClose, Serve::CloseOnSubscribe, Serve::Fully]);
     let server = FakeServer::start(script);
     let mut terminal = attach_to_fake(&machine, &server);
     terminal.expect("fake screen 6");
     let at: Vec<Instant> = server.accepted_at.try_iter().collect();
-    assert_eq!(at.len(), 6);
+    assert!(at.len() >= 6, "{} connections", at.len());
     // No frame came on connections 2 to 5, so each loss is a failed attempt:
     // the waits after them double from 0.1 s. A wait only adds to a gap.
     for (n, wait_ms) in [(2, 100), (3, 200), (4, 400), (5, 800)] {
@@ -1593,6 +1593,12 @@ fn a_server_closing_on_subscribe_is_retried_with_backoff() {
         "{:?}",
         terminal.seen
     );
+    // Connection 6 sent a frame, so the counter starts again: the loss on
+    // Subscribe of connection 7 is attempt 1.
+    terminal.expect("fake screen 8");
+    let served = terminal.seen.find("fake screen 6").unwrap();
+    let after = &terminal.seen[served..];
+    assert!(after.contains("reconnecting… (attempt 1;"), "{after:?}");
     terminal.write("\x1dd");
     terminal.expect("[detached from pane");
     assert!(terminal.child.wait().unwrap().success());
