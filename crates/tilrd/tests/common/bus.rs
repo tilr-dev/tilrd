@@ -256,9 +256,19 @@ impl BusServer {
                 .count()
         };
         let before = resumed(&self.log_lines());
-        self.signal("-USR1");
-        self.wait_logged_event("no reload", |lines| resumed(lines) > before)
-            .await;
+        let pid = i32::try_from(self.server.child.id()).expect("server PID fits pid_t");
+        // SAFETY: kill takes scalar arguments and pid identifies the owned child.
+        let result = unsafe { libc::kill(pid, libc::SIGUSR1) };
+        assert_eq!(
+            result,
+            0,
+            "signal server {pid} to reload: {}",
+            std::io::Error::last_os_error()
+        );
+        self.wait_logged_event("the server to resume after reload", |lines| {
+            resumed(lines) > before
+        })
+        .await;
     }
 
     /// Kill the server outright.

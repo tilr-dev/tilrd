@@ -1980,7 +1980,7 @@ mod services {
         // A child of the program holds the FIFO open, and says so: it goes with
         // the group.
         let script = format!(
-            "{{ echo held; exec sleep 100; }} 3>'{}' & wait",
+            "{{ printf x >&3; echo held; exec sleep 100; }} 3>'{}' & wait",
             fifo.display()
         );
         let mut stream = owner
@@ -2257,7 +2257,10 @@ mod services {
         // The program opens the FIFO once it has written everything.
         let fifo = server.dir.join("written");
         let (mut written, _) = fifo_held(&fifo);
-        let script = format!("head -c {TOTAL} /dev/zero; exec 3>'{}'", fifo.display());
+        let script = format!(
+            "head -c {TOTAL} /dev/zero; exec 3>'{}'; printf x >&3",
+            fifo.display()
+        );
         let mut stream = within(
             owner.stream(
                 "exec.run",

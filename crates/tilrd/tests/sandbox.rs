@@ -104,10 +104,7 @@ async fn a_sandboxed_profile_starts_a_sandboxed_pane() {
     boxed.profile("box", "[env]\nAPI_TOKEN = \"tok-123\"", "");
     let bus = boxed.owner().await;
     let mut out = boxed.out("token");
-    let command = format!(
-        "printf %s \"$API_TOKEN\" > '{}'; exec cat",
-        out.path.display()
-    );
+    let command = format!("{}; exec cat", out.redirect("printf %s \"$API_TOKEN\""));
     let pane = create(&bus, "box", &["/bin/sh", "-c", &command], "")
         .await
         .unwrap();
@@ -274,7 +271,7 @@ async fn network_follows_the_profile() {
          c, _ = s.accept(); print('accepted', flush=True)\n",
     );
     let mut out = boxed.out("serve.out");
-    let command = format!("{serve} > '{}' 2>&1", out.path.display());
+    let command = out.redirect(&serve);
     create(&bus, "server", &["/bin/sh", "-c", &command], "")
         .await
         .unwrap();
@@ -599,8 +596,8 @@ async fn a_sandboxed_panes_leftovers_are_removed() {
     let start = async |bus: &Bus| {
         let mut out = boxed.out("made");
         let command = format!(
-            "echo x > \"$TMPDIR/x\" && echo made > '{}'; exec cat",
-            out.path.display()
+            "echo x > \"$TMPDIR/x\" && {}; exec cat",
+            out.redirect("echo made")
         );
         let pane = create(bus, "box", &["/bin/sh", "-c", &command], "")
             .await

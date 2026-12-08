@@ -6,7 +6,6 @@
 
 #![allow(dead_code, reason = "each test binary uses some of the helpers")]
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use tilr_bus::Bus;
@@ -14,6 +13,7 @@ use tilr_bus::pane::PaneInfo;
 use tokio::sync::watch;
 
 use super::bus_profiles::{ProfileServer, create, start_full, write_profile};
+use super::bus_services::{open_fifo, read_fifo, wait_fifo_marker};
 #[cfg(target_os = "linux")]
 use super::bus_streams::bounded;
 
@@ -81,7 +81,7 @@ impl Boxed {
     /// printed once the script ended.
     pub async fn run(&self, bus: &Bus, profile: &str, script: &str) -> (PaneInfo, String) {
         let mut out = self.out("run.out");
-        let command = format!("( {script} ) > '{}' 2>&1", out.path.display());
+        let command = out.redirect(script);
         let pane = create(bus, profile, &["/bin/sh", "-c", &command], "")
             .await
             .expect("pane.create");
@@ -101,22 +101,36 @@ pub struct Out {
 
 impl Out {
     pub fn new(path: PathBuf) -> Self {
-        super::bus_services::make_fifo(&path);
         let (tx, seen) = watch::channel((Vec::new(), false));
-        let fifo = path.clone();
-        // A thread of its own: the open waits for the writer, the reads for its bytes;
-        // the test process ends it if no writer comes.
-        std::thread::spawn(move || {
-            let Ok(mut file) = std::fs::File::open(&fifo) else {
-                return;
+        let (reader, writer) = open_fifo(&path);
+        tokio::spawn(async move {
+            let opened = tokio::select! {
+                _ = tx.closed() => return,
+                opened = wait_fifo_marker(&reader, writer) => opened,
             };
+            if !opened {
+                return;
+            }
             let mut buf = [0u8; 64 << 10];
-            while let Ok(n @ 1..) = file.read(&mut buf) {
-                tx.send_modify(|(seen, _)| seen.extend_from_slice(&buf[..n]));
+            loop {
+                let result = tokio::select! {
+                    _ = tx.closed() => return,
+                    result = read_fifo(&reader, &mut buf) => result,
+                };
+                match result {
+                    Ok(0) => break,
+                    Ok(n) => tx.send_modify(|(seen, _)| seen.extend_from_slice(&buf[..n])),
+                    Err(_) => return,
+                }
             }
             tx.send_modify(|(_, ended)| *ended = true);
         });
         Self { path, seen }
+    }
+
+    /// Redirect the marker and then the script's output to this FIFO.
+    pub fn redirect(&self, script: &str) -> String {
+        format!("( printf x; {script} ) > '{}' 2>&1", self.path.display())
     }
 
     fn text(&self) -> String {

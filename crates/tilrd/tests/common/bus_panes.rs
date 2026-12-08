@@ -9,7 +9,6 @@
     reason = "each test binary that declares `mod common` uses some of these"
 )]
 
-use std::io::Read;
 use std::path::PathBuf;
 
 use bytes::Bytes;
@@ -22,6 +21,7 @@ use tilr_bus::{Bus, BusError, CallOptions, ChunkStream, StreamOptions, Subscript
 use tokio::sync::watch;
 
 use super::TIMEOUT;
+use super::bus_services::{open_fifo, read_fifo};
 use super::bus_streams::bounded;
 
 /// The command of a test pane: a plain `sh` with the prompt `$ `.
@@ -259,17 +259,21 @@ pub struct Sink {
 
 impl Sink {
     pub fn new(path: PathBuf) -> Self {
-        super::bus_services::make_fifo(&path);
         let (tx, seen) = watch::channel(Vec::new());
-        let fifo = path.clone();
-        // A thread of its own: the open waits for the writer, the reads for its
-        // bytes; the test process ends it.
-        std::thread::spawn(move || {
-            let Ok(mut file) = std::fs::File::open(&fifo) else {
-                return;
-            };
+        let (reader, writer) = open_fifo(&path);
+        // Keep a writer open so the reader can wait for output before the pane
+        // opens its own writer, and between separate writes.
+        tokio::spawn(async move {
+            let _writer = writer;
             let mut buf = [0u8; 64 << 10];
-            while let Ok(n @ 1..) = file.read(&mut buf) {
+            loop {
+                let result = tokio::select! {
+                    _ = tx.closed() => return,
+                    result = read_fifo(&reader, &mut buf) => result,
+                };
+                let Ok(n @ 1..) = result else {
+                    return;
+                };
                 tx.send_modify(|seen| seen.extend_from_slice(&buf[..n]));
             }
         });
