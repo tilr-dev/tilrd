@@ -385,39 +385,6 @@ async fn a_client_that_vanishes_without_closing_is_dropped() {
 }
 
 #[tokio::test]
-async fn a_client_that_still_sends_but_no_longer_hears_the_server_is_dropped() {
-    let server = Server::start(&["--client-timeout", "1"]);
-    let mut stays = Client::connect(&server).await;
-    let pane_id = stays.open_pane().await;
-    let mut deaf = Client::connect(&server).await;
-    deaf.subscribe(pane_id).await;
-    deaf.wait_for(|msg| matches!(msg, server_message::Msg::Frame(_)).then_some(()))
-        .await;
-    while stays.pushed_pane_list().await[0].viewers != 2 {}
-
-    // The way from the server to `deaf` is cut: it reads nothing, so it
-    // answers no ping, but what it sends (its own pings) still arrives.
-    let talking = async {
-        for nonce in 0..u64::MAX {
-            let ping = ClientMessage::from(Msg::Ping(Ping { nonce }));
-            let _ = deaf
-                .ws
-                .send(Message::Binary(tilr_proto::encode(&ping)))
-                .await;
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    };
-    let dropped = async { while stays.pushed_pane_list().await[0].viewers != 1 {} };
-    tokio::select! {
-        () = talking => unreachable!(),
-        () = dropped => {}
-    }
-    server.wait_logged("client stopped answering pings").await;
-    assert!(!server.logged("client went silent"));
-    assert_eq!(stays.run(pane_id, "true").await, 0);
-}
-
-#[tokio::test]
 async fn an_idle_client_that_is_still_there_stays_connected() {
     let server = Server::start(&["--client-timeout", "1"]);
     let mut client = Client::connect(&server).await;

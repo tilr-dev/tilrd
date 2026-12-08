@@ -1265,6 +1265,24 @@ async fn serve_websocket<S>(
     if !local {
         limit_unsent(socket);
     }
+    serve_main_websocket(connection, ws, client_timeout, shared_metrics, events).await;
+}
+
+async fn serve_main_websocket<S>(
+    connection: Connection,
+    ws: tokio_tungstenite::WebSocketStream<S>,
+    client_timeout: Option<Duration>,
+    shared_metrics: Arc<metrics::Shared>,
+    events: mpsc::UnboundedSender<Event>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Connection {
+        id,
+        peer: addr,
+        local,
+        socket,
+    } = connection;
     let (mut sink, mut source) = ws.split();
     let (tx, mut outbox) = outbox::channel();
     let (closer, mut closing) = mpsc::unbounded_channel();
@@ -3950,10 +3968,9 @@ mod tests {
         );
     }
 
-    /// The fake pane lets the test supply old delta after observing Subscribe.
-    #[tokio::test]
-    async fn a_subscriber_gets_full_before_delta_and_keeps_its_own_input_echo() {
-        let (events, _) = mpsc::unbounded_channel();
+    fn supervisor_with_pane(
+        events: mpsc::UnboundedSender<Event>,
+    ) -> (Supervisor, PaneId, mpsc::UnboundedReceiver<ToPane>) {
         let mut supervisor = Supervisor {
             events,
             listener: None,
@@ -3980,7 +3997,7 @@ mod tests {
             bus: bus::core::CoreState::default(),
         };
         let pane_id = PaneId::new_v4();
-        let (to_pane, mut commands) = mpsc::unbounded_channel();
+        let (to_pane, commands) = mpsc::unbounded_channel();
         supervisor.panes.insert(
             pane_id,
             Pane {
@@ -4005,22 +4022,34 @@ mod tests {
                 probe_killed: false,
             },
         );
-        let mut viewers = Vec::new();
-        for id in [1, 2] {
-            let (tx, rx) = outbox::channel();
-            let (close, _) = mpsc::unbounded_channel();
-            supervisor
-                .on_event(Event::ClientConnected {
-                    id,
-                    addr: Peer::Unix(None),
-                    local: true,
-                    tx,
-                    close,
-                })
-                .await;
-            supervisor.clients.get_mut(&id).unwrap().greeted = true;
-            viewers.push(rx);
-        }
+        (supervisor, pane_id, commands)
+    }
+
+    async fn test_viewer(supervisor: &mut Supervisor, id: ClientId) -> outbox::Outbox {
+        let (tx, rx) = outbox::channel();
+        let (close, _) = mpsc::unbounded_channel();
+        supervisor
+            .on_event(Event::ClientConnected {
+                id,
+                addr: Peer::Unix(None),
+                local: true,
+                tx,
+                close,
+            })
+            .await;
+        supervisor.clients.get_mut(&id).unwrap().greeted = true;
+        rx
+    }
+
+    /// The fake pane lets the test supply old delta after observing Subscribe.
+    #[tokio::test]
+    async fn a_subscriber_gets_full_before_delta_and_keeps_its_own_input_echo() {
+        let (events, _) = mpsc::unbounded_channel();
+        let (mut supervisor, pane_id, mut commands) = supervisor_with_pane(events);
+        let mut viewers = [
+            test_viewer(&mut supervisor, 1).await,
+            test_viewer(&mut supervisor, 2).await,
+        ];
         let subscribe = tilr_proto::encode(&ClientMessage::from(Msg::Subscribe(Subscribe {
             pane_id: pane_id.to_string(),
         })));
@@ -4100,6 +4129,149 @@ mod tests {
             assert_eq!(following.len(), 1);
             assert!(!following[0].full);
             assert_eq!(following[0].last_input_seq, seq_base(1) + 11);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_still_sends_but_no_longer_hears_the_server_is_dropped() {
+        check_unread_client(10, ClientDrop::NoPong).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_whose_ping_sender_stalls_is_dropped_as_silent() {
+        check_unread_client(1, ClientDrop::Silent).await;
+    }
+
+    async fn check_unread_client(pings: u32, expected: ClientDrop) {
+        use tokio::time::{advance, timeout};
+        use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+        use tracing::instrument::WithSubscriber;
+
+        let client_timeout = Duration::from_secs(1);
+        let ping_interval = Duration::from_millis(100);
+        let wait_limit = Duration::from_secs(2);
+        let (events, mut incoming) = mpsc::unbounded_channel();
+        let (mut supervisor, pane_id, _commands) = supervisor_with_pane(events.clone());
+        let mut observer = test_viewer(&mut supervisor, 1).await;
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let mut client = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        let connection = tokio::spawn(serve_main_websocket(
+            Connection {
+                id: 2,
+                peer: Peer::Unix(None),
+                local: true,
+                socket: -1,
+            },
+            server,
+            Some(client_timeout),
+            Arc::clone(&supervisor.metrics),
+            events,
+        ));
+        let connected = timeout(wait_limit, incoming.recv()).await.unwrap().unwrap();
+        assert!(matches!(connected, Event::ClientConnected { id: 2, .. }));
+        supervisor.on_event(connected).await;
+        supervisor.clients.get_mut(&2).unwrap().greeted = true;
+
+        let subscribe = tilr_proto::encode(&ClientMessage::from(Msg::Subscribe(Subscribe {
+            pane_id: pane_id.to_string(),
+        })));
+        for id in [1, 2] {
+            supervisor
+                .on_client_packet(id, subscribe.clone(), Instant::now())
+                .await;
+        }
+        assert_eq!(supervisor.pane_list(0).panes[0].viewers, 2);
+        while observer.try_recv().is_some() {}
+
+        // A stall is one Ping followed by a full second without traffic.
+        // Otherwise each receipt proves that the reader updated its last-heard
+        // time before the test advances again. The client never reads or pongs.
+        for nonce in 0..pings {
+            let packet = tilr_proto::encode(&ClientMessage::from(Msg::Ping(tilr_proto::Ping {
+                nonce: u64::from(nonce),
+            })));
+            let event = timeout(wait_limit, async {
+                client.send(Message::Binary(packet.clone())).await.unwrap();
+                incoming.recv().await.unwrap()
+            })
+            .await
+            .expect("client Ping did not reach the server");
+            assert!(
+                matches!(&event, Event::ClientPacket { id: 2, packet: got, .. } if *got == packet)
+            );
+            supervisor.on_event(event).await;
+            if nonce + 1 < pings {
+                advance(ping_interval).await;
+            }
+        }
+        advance(client_timeout - ping_interval * (pings - 1)).await;
+        let gone = timeout(wait_limit, incoming.recv())
+            .await
+            .expect("client was not dropped")
+            .unwrap();
+        match gone {
+            Event::ClientGone { id: 2, why } => assert_eq!(why, Some(expected)),
+            _ => panic!("expected client 2 to be dropped"),
+        }
+        let log = LivenessLog::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        supervisor.on_event(gone).with_subscriber(subscriber).await;
+        let entries = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            entries.contains("client stopped answering pings"),
+            expected == ClientDrop::NoPong
+        );
+        assert_eq!(
+            entries.contains("client went silent"),
+            expected == ClientDrop::Silent
+        );
+
+        let outgoing = observer
+            .try_recv()
+            .expect("viewer count update was not sent");
+        let reply = tilr_proto::decode::<ServerMessage>(&outgoing.packet).unwrap();
+        let Some(server_message::Msg::PaneList(list)) = reply.msg else {
+            panic!("expected the updated pane list");
+        };
+        assert_eq!(list.panes[0].viewers, 1);
+        assert_eq!(supervisor.panes[&pane_id].subscribers, HashSet::from([1]));
+
+        // Observe the close only after the outcome is fixed. No read can
+        // answer a server Ping while liveness is still being decided.
+        timeout(wait_limit, async {
+            loop {
+                match client.next().await.unwrap().unwrap() {
+                    Message::Close(Some(frame)) => {
+                        assert_eq!(u16::from(frame.code), close::TIMEOUT);
+                        assert_eq!(frame.reason, close::TIMEOUT_REASON);
+                        client.flush().await.unwrap();
+                        break;
+                    }
+                    Message::Ping(_) | Message::Binary(_) => {}
+                    other => panic!("unexpected message before timeout close: {other:?}"),
+                }
+            }
+            connection.await.unwrap();
+        })
+        .await
+        .expect("timeout close handshake did not finish");
+    }
+
+    #[derive(Clone, Default)]
+    struct LivenessLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LivenessLog {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
         }
     }
 
