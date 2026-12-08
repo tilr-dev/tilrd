@@ -1958,9 +1958,24 @@ fn deploy_removes_staging_left_by_an_interrupted_install() {
     let bin = deploy_ssh(&machine, deploy_uname());
     let installed = machine.dir.join(".local/bin");
     let stale = installed.join(".tilr-deploy.aB3dEf90");
-    let active = installed.join(format!(".tilr-deploy.{}.aB3dEf90", std::process::id()));
+    let owner = std::process::id();
+    let identity = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "LC_ALL=C TZ=UTC0 ps -p \"$1\" -o lstart= | cksum",
+            "sh",
+        ])
+        .arg(owner.to_string())
+        .output()
+        .unwrap();
+    assert!(identity.status.success());
+    let identity = String::from_utf8(identity.stdout).unwrap();
+    let stamp = identity.split_whitespace().next().unwrap();
+    let active = installed.join(format!(".tilr-deploy.{owner}.{stamp}.aB3dEf90"));
+    let recycled = installed.join(format!(".tilr-deploy.{owner}.9999999999.aB3dEf90"));
     std::fs::create_dir_all(&stale).unwrap();
     std::fs::create_dir(&active).unwrap();
+    std::fs::create_dir(&recycled).unwrap();
     std::fs::write(stale.join("archive.tar.gz"), b"partial archive").unwrap();
     let archive = deploy_archive(
         &machine,
@@ -1984,6 +1999,10 @@ fn deploy_removes_staging_left_by_an_interrupted_install() {
     assert!(
         !stale.exists(),
         "deploy left the interrupted install behind"
+    );
+    assert!(
+        !recycled.exists(),
+        "deploy kept staging after its owner's PID was recycled"
     );
     assert!(
         active.is_dir(),

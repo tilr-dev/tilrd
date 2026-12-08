@@ -181,6 +181,11 @@ remove_empty_dirs() {
     dir=$(dirname "$dir")
   done
 }
+process_stamp() {
+  started=$(LC_ALL=C TZ=UTC0 ps -p "$1" -o lstart=) && [ -n "$started" ] || return 1
+  checksum=$(printf '%s\n' "$started" | cksum) || return 1
+  printf '%s\n' "${checksum%% *}"
+}
 remove_leftovers() {
   busy=
   for old in "$bin"/.tilr-deploy.*; do
@@ -188,12 +193,16 @@ remove_leftovers() {
     [ "$old" != "$tmp" ] || continue
     suffix=${old##*/.tilr-deploy.}
     case "$suffix" in
-      *.*)
+      *.*.*)
         owner=${suffix%%.*}
+        stamp=${suffix#*.}
+        stamp=${stamp%%.*}
         case "$owner" in
           ''|0*|*[!0-9]*) continue ;;
         esac
-        if kill -0 "$owner" 2>/dev/null; then
+        # If ps cannot identify a live process, leave its files alone.
+        current=$(process_stamp "$owner") || current=$stamp
+        if [ "$current" = "$stamp" ] && kill -0 "$owner" 2>/dev/null; then
           busy=1
           continue
         fi
@@ -260,7 +269,8 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 mkdir -p "$bin"
 # Publish our staging directory before looking for concurrent installers.
-tmp=$(mktemp -d "$bin/.tilr-deploy.$$.XXXXXXXX")
+owner_stamp=$(process_stamp "$$")
+tmp=$(mktemp -d "$bin/.tilr-deploy.$$.$owner_stamp.XXXXXXXX")
 remove_leftovers
 cat > "$tmp/archive.tar.gz"
 mkdir "$tmp/release"
