@@ -17,6 +17,11 @@
 //! exec = true
 //! # Release channel for tilrd update: stable (default) or beta.
 //! update_channel = "stable"
+//! # StrictModes: the state, runtime and socket directories must be 0700 (see
+//! # private.rs). false: one open to others is only logged as a warning at
+//! # start and reload; a foreign owner, a link and the modes of the secret
+//! # files (0600) are refused anyway. Default true.
+//! strict_modes = true
 //! # Where launch profiles live (see profile.rs): absolute or starting with ~.
 //! # Default: `profiles/` next to this file.
 //! profiles_dir = "~/.config/tilr/profiles"
@@ -70,6 +75,8 @@ pub struct Config {
     /// The files protocol.
     #[serde(default)]
     pub files: FilesConfig,
+    /// Refuse a state, runtime or socket directory open to others. Unset: yes.
+    pub strict_modes: Option<bool>,
     /// Where launch profiles live. Unset: `profiles/` next to the configuration file.
     pub profiles_dir: Option<String>,
 }
@@ -192,6 +199,12 @@ pub fn socks(cli: bool, config: &Config) -> bool {
     cli || config.socks.unwrap_or(false)
 }
 
+/// Whether a state, runtime or socket directory open to others is refused
+/// (`strict_modes`): unless the file says no, yes.
+pub fn strict_modes(config: &Config) -> bool {
+    config.strict_modes.unwrap_or(true)
+}
+
 /// Whether to forward the SSH agent: `--no-agent` turns it off, else the
 /// file says, else it is on.
 pub fn agent(no_agent: bool, config: &Config) -> bool {
@@ -217,6 +230,15 @@ mod tests {
             vec!["http://x"]
         );
         assert_eq!(allow_origins(vec![], &Config::default()), DEFAULT_ORIGINS);
+    }
+
+    #[test]
+    fn strict_modes_is_on_unless_the_file_turns_it_off() {
+        assert!(strict_modes(&Config::default()));
+        let config: Config = toml::from_str("strict_modes = false").unwrap();
+        assert!(!strict_modes(&config));
+        let config: Config = toml::from_str("strict_modes = true").unwrap();
+        assert!(strict_modes(&config));
     }
 
     #[test]

@@ -236,13 +236,20 @@ fn approved_answer() -> Value {
 }
 
 fn link(dir: &Path, url: &str, machine_id: &str, token: &str) -> PathBuf {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let path = dir.join("state/cloud.json");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    // As the server keeps them: the directory 0700, the file 0600.
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path.parent().unwrap())
+        .unwrap();
     std::fs::write(
         &path,
         json!({ "url": url, "machine_id": machine_id, "token": token }).to_string(),
     )
     .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     path
 }
 
@@ -426,6 +433,39 @@ async fn login_keeps_the_link_once_confirmed_and_an_expired_code_links_nothing()
         String::from_utf8_lossy(&output.stderr).contains("the code expired, nothing was linked")
     );
     assert!(!expired_dir.join("state/cloud.json").exists());
+}
+
+#[tokio::test]
+async fn a_cloud_link_open_to_others_is_logged_and_status_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Server::scratch_dir();
+    let path = link(&dir, "http://127.0.0.1:9", "m1", MACHINE_TOKEN);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let output = command_output(cloud_command(&dir, &["status"])).await;
+    assert!(!output.status.success(), "{output:?}");
+    let err = String::from_utf8_lossy(&output.stderr);
+    for text in [
+        &path.display().to_string(),
+        "0644",
+        &format!("chmod 600 {}", path.display()),
+    ] {
+        assert!(err.contains(text), "{text}: {err}");
+    }
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("Linked to"));
+
+    let server = Server::start_in(dir, Path::new(env!("CARGO_BIN_EXE_tilrd")), &[]);
+    server
+        .wait_logged(&format!(
+            "the tilr Cloud link is not used: {} is open to other users (mode 0644)",
+            path.display()
+        ))
+        .await;
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o644,
+        "left as it is"
+    );
 }
 
 #[tokio::test]

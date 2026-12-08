@@ -72,9 +72,12 @@ fn link_path() -> Result<PathBuf> {
         .join(LINK_FILE))
 }
 
-fn read_link() -> Option<Link> {
-    let text = fs::read_to_string(link_path().ok()?).ok()?;
-    serde_json::from_str(&text).ok()
+/// The link, if this machine is linked: `None` without a link file or with
+/// one that does not parse. A link file that is open to others, not the
+/// user's or not a regular file is an error.
+fn read_link() -> Result<Option<Link>> {
+    let text = crate::private::read_secret(&link_path()?)?;
+    Ok(text.and_then(|text| serde_json::from_str(&text).ok()))
 }
 
 /// When the link file last changed; `None` without one.
@@ -185,7 +188,7 @@ pub fn login(url: &str, name: Option<String>) -> Result<()> {
 
 /// Unlink this machine: Cloud forgets it and takes its tunnel away.
 pub fn logout() -> Result<()> {
-    let Some(link) = read_link() else {
+    let Some(link) = read_link()? else {
         println!("This machine is not linked.");
         return Ok(());
     };
@@ -204,7 +207,7 @@ pub fn logout() -> Result<()> {
 }
 
 pub fn status() -> Result<()> {
-    match read_link() {
+    match read_link()? {
         Some(link) => println!("Linked to {} as machine {}.", link.url, link.machine_id),
         None => println!("This machine is not linked. Link it with: tilr cloud login"),
     }
@@ -294,9 +297,25 @@ async fn stay_connected(
     mut state: watch::Receiver<State>,
 ) {
     let mut retry = RETRY_MIN;
+    // The last refusal of the link file, logged once, not at every look.
+    let mut refused = None;
     loop {
         let stamp = link_stamp();
-        let Some(link) = read_link() else {
+        let link = match read_link() {
+            Ok(link) => {
+                refused = None;
+                link
+            }
+            Err(err) => {
+                let err = format!("{err:#}");
+                if refused.as_ref() != Some(&err) {
+                    tracing::error!("the tilr Cloud link is not used: {err}");
+                    refused = Some(err);
+                }
+                None
+            }
+        };
+        let Some(link) = link else {
             let _ = want.send(None);
             tokio::time::sleep(LINK_CHECK).await;
             continue;
@@ -305,7 +324,7 @@ async fn stay_connected(
             Ok(End::Relinked) => retry = RETRY_MIN,
             Ok(End::Unlinked) => {
                 // Unless it was unlinked from here, a moment ago.
-                if read_link().is_some() {
+                if matches!(read_link(), Ok(Some(_))) {
                     tracing::warn!(
                         "{} does not know this machine; link it again with: tilr cloud login",
                         link.url

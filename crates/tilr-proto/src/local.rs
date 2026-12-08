@@ -8,6 +8,10 @@
 //! that serves the socket, with its pid in it; `tilrd.log`, the log of a
 //! server `tilr` started.
 //!
+//! A socket asked for in a shared directory (world-writable and sticky, like
+//! `/tmp`) is served in `tilr-<uid>` inside it ([`mapped_socket`]): the
+//! server and its clients agree on the path, and the directory is the user's.
+//!
 //! The protocol on the socket is the one on the TCP port (WebSocket, then
 //! `Hello`), without the access token: the directory is the user's only, the
 //! socket is 0600, and the server checks that a client's uid is its own.
@@ -50,10 +54,11 @@ fn temp_dir() -> PathBuf {
     }
 }
 
-/// The socket: `$TILR_SOCKET`, else [`SOCKET_NAME`] in [`runtime_dir`].
+/// The socket: `$TILR_SOCKET`, else [`SOCKET_NAME`] in [`runtime_dir`], where
+/// a server serves it ([`mapped_socket`]).
 pub fn socket_path() -> PathBuf {
     match std::env::var_os(SOCKET_ENV).filter(|path| !path.is_empty()) {
-        Some(path) => PathBuf::from(path),
+        Some(path) => mapped_socket(Path::new(&path)),
         None => default_socket_path(),
     }
 }
@@ -112,48 +117,108 @@ pub fn check_socket_path(path: &Path) -> Result<(), String> {
 }
 
 /// Why the runtime directory `dir` cannot be trusted with the socket, if it
-/// cannot (tmux's check of its own): it must be a directory itself, not a
-/// link to one, owned by this user, with nothing for group and others. One
-/// that is not there yet is fine: it is made private.
+/// cannot (tmux's check of its own): see [`check_dir`]. Always strict.
 pub fn check_runtime_dir(dir: &Path) -> Result<(), String> {
+    let way_out = format!("set {RUNTIME_DIR_ENV} to a directory of your own");
+    check_dir(dir, "runtime directory", Some(&way_out), true).map(|_| ())
+}
+
+/// Why the directory `dir`, called `kind` in messages, cannot be trusted with
+/// what the server keeps in it, if it cannot: it must be a directory itself,
+/// not a link to one, owned by this user, with nothing for group and others
+/// (it is never changed here: the user does that). One that is not there yet
+/// is fine: it is made private. `way_out` tells what else can be done.
+///
+/// A directory open to others when `strict` is false is not an error:
+/// `Ok(Some(warning))` has the text for the caller to log.
+pub fn check_dir(
+    dir: &Path,
+    kind: &str,
+    way_out: Option<&str>,
+    strict: bool,
+) -> Result<Option<String>, String> {
     let meta = match std::fs::symlink_metadata(dir) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(format!("the runtime directory {}: {err}", dir.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("the {kind} {}: {err}", dir.display())),
     };
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
-    check_dir_meta(dir, &meta, uid)
+    judge_dir(dir, kind, way_out, &meta, uid, strict)
 }
 
-fn check_dir_meta(dir: &Path, meta: &std::fs::Metadata, uid: u32) -> Result<(), String> {
+fn judge_dir(
+    dir: &Path,
+    kind: &str,
+    way_out: Option<&str>,
+    meta: &std::fs::Metadata,
+    uid: u32,
+    strict: bool,
+) -> Result<Option<String>, String> {
     let dir = dir.display();
-    let way_out = format!("remove it, or set {RUNTIME_DIR_ENV} to a directory of your own");
+    let or = |prefix: &str| match way_out {
+        Some(way_out) => format!("{prefix}{way_out}"),
+        None => String::new(),
+    };
     if meta.file_type().is_symlink() {
         return Err(format!(
-            "the runtime directory {dir} is a symbolic link, not a directory: {way_out}"
+            "the {kind} {dir} is a symbolic link, not a directory{}",
+            or(": remove it, or ")
         ));
     }
     if !meta.is_dir() {
         return Err(format!(
-            "the runtime directory {dir} is not a directory: {way_out}"
+            "the {kind} {dir} is not a directory{}",
+            or(": remove it, or ")
         ));
     }
     if meta.uid() != uid {
         return Err(format!(
-            "the runtime directory {dir} belongs to another user (uid {}), not to this one \
-             (uid {uid}): {way_out}",
-            meta.uid()
+            "the {kind} {dir} belongs to another user (uid {}), not to this one (uid {uid}){}",
+            meta.uid(),
+            or(": ")
         ));
     }
     let mode = meta.mode() & 0o7777;
-    if mode & 0o077 != 0 {
-        return Err(format!(
-            "the runtime directory {dir} is open to other users (mode {mode:04o}): \
-             `chmod 700 {dir}`, or {way_out}"
-        ));
+    if mode & 0o077 == 0 {
+        return Ok(None);
     }
-    Ok(())
+    let text = format!(
+        "the {kind} {dir} is open to other users (mode {mode:04o}); it must be 0700: \
+         run `chmod 700 {dir}`{}",
+        or(", or ")
+    );
+    if strict { Err(text) } else { Ok(Some(text)) }
+}
+
+/// Whether a directory with `mode` is shared the way `/tmp` is: anyone may
+/// make entries in it (world-writable) and only the owner of an entry may
+/// remove it (sticky).
+pub fn is_shared_mode(mode: u32) -> bool {
+    mode & 0o1002 == 0o1002
+}
+
+/// Where a server of user `uid` serves the socket the user asked for at
+/// `path`: in `tilr-<uid>` next to it when its directory is shared (`shared`),
+/// else at `path` itself.
+pub fn socket_in_own_dir(path: &Path, shared: bool, uid: u32) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) if shared => dir.join(format!("tilr-{uid}")).join(name),
+        _ => path.to_owned(),
+    }
+}
+
+/// [`socket_in_own_dir`] for this user, looking at the directory of `path`
+/// on disk: one that exists, is a directory and is shared (a link to one
+/// is followed, as the socket's path would be).
+pub fn mapped_socket(path: &Path) -> PathBuf {
+    let shared = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .and_then(|dir| std::fs::metadata(dir).ok())
+        .is_some_and(|meta| meta.is_dir() && is_shared_mode(meta.mode()));
+    // SAFETY: geteuid has no preconditions.
+    socket_in_own_dir(path, shared, unsafe { libc::geteuid() })
 }
 
 /// The uid of the process on the other end of the connected Unix stream
@@ -294,12 +359,84 @@ mod tests {
         // Another user's: the owner cannot be changed without root, the
         // check is given another uid instead.
         let meta = std::fs::symlink_metadata(&dir).unwrap();
-        let err = check_dir_meta(&dir, &meta, meta.uid() + 1).unwrap_err();
+        let err =
+            judge_dir(&dir, "runtime directory", None, &meta, meta.uid() + 1, true).unwrap_err();
         assert!(
             err.contains(&format!("belongs to another user (uid {})", meta.uid())),
             "{err}"
         );
+        assert!(err.contains("not to this one"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_open_directory_is_named_with_its_mode_and_the_way_out_or_only_warned_of() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tilr-proto-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let shown = dir.display();
+        let err = check_dir(&dir, "state directory", None, true).unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "the state directory {shown} is open to other users (mode 0755); \
+                 it must be 0700: run `chmod 700 {shown}`"
+            )
+        );
+        let err = check_runtime_dir(&dir).unwrap_err();
         assert!(err.contains(RUNTIME_DIR_ENV), "{err}");
+        let warned = check_dir(&dir, "state directory", None, false).unwrap();
+        assert_eq!(
+            warned,
+            Some(format!(
+                "the state directory {shown} is open to other users (mode 0755); \
+             it must be 0700: run `chmod 700 {shown}`"
+            ))
+        );
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(check_dir(&dir, "state directory", None, true), Ok(None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_socket_in_a_shared_directory_goes_into_a_directory_of_the_user() {
+        assert!(is_shared_mode(0o1777));
+        assert!(!is_shared_mode(0o777), "no sticky bit");
+        assert!(!is_shared_mode(0o1755), "not world-writable");
+        let path = Path::new("/tmp/s.sock");
+        assert_eq!(
+            socket_in_own_dir(path, true, 501),
+            Path::new("/tmp/tilr-501/s.sock")
+        );
+        assert_eq!(socket_in_own_dir(path, false, 501), path);
+        assert_eq!(
+            socket_in_own_dir(Path::new("s.sock"), false, 501),
+            Path::new("s.sock")
+        );
+    }
+
+    #[test]
+    fn mapped_socket_looks_at_the_directory_on_disk() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("tilr-proto-map-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let shared = root.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        assert_eq!(
+            mapped_socket(&shared.join("s.sock")),
+            shared.join(format!("tilr-{uid}")).join("s.sock")
+        );
+        let own = root.join("own");
+        std::fs::create_dir(&own).unwrap();
+        assert_eq!(mapped_socket(&own.join("s.sock")), own.join("s.sock"));
+        let missing = root.join("missing/s.sock");
+        assert_eq!(mapped_socket(&missing), missing);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

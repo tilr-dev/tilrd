@@ -1376,7 +1376,10 @@ mod tests {
             uuid::Uuid::new_v4().simple()
         ));
         let notes = dir.join(WRITES_DIR);
-        fs::create_dir_all(&notes).unwrap();
+        // As the server keeps it: the user's alone.
+        std::os::unix::fs::DirBuilderExt::mode(fs::DirBuilder::new().recursive(true), 0o700)
+            .create(&notes)
+            .unwrap();
         let temp = |name: &str| dir.join(format!(".{name}{TEMP_MARK}0123456789ab"));
         // Noted by this process before it started over (a reload).
         fs::write(temp("mine"), b"half").unwrap();

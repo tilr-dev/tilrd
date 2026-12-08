@@ -15,6 +15,7 @@ mod metrics;
 mod notify;
 mod outbox;
 mod pane;
+mod private;
 mod profile;
 mod ps;
 mod pty;
@@ -383,10 +384,14 @@ fn server_options(cli: Cli) -> anyhow::Result<supervisor::Options> {
     let local = (!cli.no_socket).then(|| supervisor::LocalOptions {
         // A socket asked for by name, or the only way in, must work.
         required: cli.socket.is_some() || cli.no_listen,
-        path: cli.socket.unwrap_or_else(tilr_proto::local::socket_path),
+        path: cli.socket.as_deref().map_or_else(
+            tilr_proto::local::socket_path,
+            tilr_proto::local::mapped_socket,
+        ),
         lock_fd: cli.lock_fd,
     });
     let config = config::load(cli.config.as_deref())?;
+    private::set_strict_modes(config::strict_modes(&config));
     let allow_origins = config::allow_origins(cli.allow_origins, &config);
     if let Some(dir) = config::profiles_dir(cli.config.as_deref(), &config)? {
         profile::set_dir(dir);

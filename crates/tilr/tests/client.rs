@@ -1957,6 +1957,32 @@ fn deploy_reloads_a_server_on_a_custom_socket() {
 }
 
 #[test]
+fn a_socket_in_a_shared_directory_is_served_in_a_directory_of_the_users_own() {
+    use std::os::unix::fs::PermissionsExt;
+    let machine = Machine::new();
+    let shared = machine.dir.join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    let asked = shared.join("s.sock");
+    let asked_str = asked.to_str().unwrap();
+    // SAFETY: geteuid has no preconditions.
+    let own = shared.join(format!("tilr-{}", unsafe { libc::geteuid() }));
+
+    let pane = machine.ok(&["--socket", asked_str, "new", "-d"]);
+    assert!(
+        own.join("s.sock").exists(),
+        "served in the user's own directory"
+    );
+    assert_eq!(
+        std::fs::metadata(&own).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert!(!asked.exists(), "nothing at the path that was asked for");
+    assert_eq!(machine.ok(&["--socket", asked_str, "ls", "--quiet"]), pane);
+    machine.ok(&["--socket", asked_str, "kill-server"]);
+}
+
+#[test]
 fn deploy_requests_reload_without_a_default_server_and_keeps_a_refused_installation() {
     for succeeds in [false, true] {
         let machine = Machine::new();

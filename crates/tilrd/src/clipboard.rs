@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use tilr_proto::{ClipboardAck, ClipboardPut};
 
 /// Names this executable answers to as a clipboard tool.
@@ -61,21 +61,17 @@ pub fn shim_dir(runtime_dir: &Path) -> PathBuf {
     runtime_dir.join("bin")
 }
 
-/// Create `dir` readable by its owner only, and make sure it is ours: under
-/// a shared /tmp somebody else could have made it first.
+/// Create `dir` readable by its owner only if it is missing, and make sure
+/// it is ours and closed to others: under a shared /tmp somebody else could
+/// have made it first. One that is there is not changed, only refused (see
+/// [`crate::private`]).
 pub fn private_dir(dir: &Path) -> Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(dir)
         .with_context(|| format!("create {}", dir.display()))?;
-    let meta = fs::metadata(dir).with_context(|| format!("stat {}", dir.display()))?;
-    // SAFETY: geteuid has no preconditions.
-    if meta.uid() != unsafe { libc::geteuid() } {
-        bail!("{} belongs to another user", dir.display());
-    }
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-        .with_context(|| format!("restrict {}", dir.display()))
+    crate::private::check_existing_dir(dir)
 }
 
 /// Put links to `exe` named `names` into the shim directory and return it.

@@ -65,7 +65,7 @@ where
             features: Vec::new(),
             // The server on this machine is this user's: its token is at hand
             // (and not asked for on the Unix socket).
-            token: crate::auth::stored_token().unwrap_or_default(),
+            token: crate::auth::stored_token()?.unwrap_or_default(),
             // A one-off look: no client instance to come back as.
             client_id: String::new(),
         }),

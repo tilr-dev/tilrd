@@ -18,7 +18,7 @@
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -72,15 +72,7 @@ pub fn claim(path: &Path, lock: Option<RawFd>) -> Result<Local, ClaimError> {
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .context("the socket path has no directory")?;
-    if local::is_default(path) {
-        clipboard::private_dir(dir)?;
-    } else {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .with_context(|| format!("create {}", dir.display()))?;
-    }
+    clipboard::private_dir(dir)?;
     let lock_path = local::lock_path(path);
     let mut lock = match lock {
         Some(fd) => adopt_lock(fd, &lock_path)?,

@@ -388,6 +388,44 @@ async fn a_broken_executable_is_not_reloaded_into() {
 }
 
 #[tokio::test]
+async fn a_reload_into_a_loose_state_or_runtime_directory_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Server::scratch_dir();
+    let exe = dir.join("tilrd");
+    link_executable(&exe);
+    let mut server = Server::start_in(dir.clone(), &exe, &[]);
+    let mut client = Client::connect(&server).await;
+    let pane_id = client.open_pane().await;
+
+    // The runtime directory is already refused where the state to check is
+    // written; the state directory by the check of the new executable.
+    for (name, said) in [
+        (
+            "state",
+            "the new executable could not resume: the state directory",
+        ),
+        (
+            "runtime",
+            "the new executable could not resume: write the state to check: the directory",
+        ),
+    ] {
+        let loose = dir.join(name);
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).unwrap();
+        server.signal("-USR1");
+        server
+            .wait_logged(&format!(
+                "not reloading: {said} {} is open to other users (mode 0755)",
+                loose.display()
+            ))
+            .await;
+        // The server carries on, as it was, in the same process.
+        assert!(server.is_running());
+        assert_eq!(client.run(pane_id, "true").await, 0);
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn an_executable_that_reads_another_state_format_is_not_reloaded_into() {
     let dir = Server::scratch_dir();
     let exe = dir.join("tilrd");
@@ -1004,17 +1042,9 @@ async fn a_successor_that_rejects_the_command_line_is_not_reloaded_into() {
     let real = dir.join("tilrd-real");
     link_executable(&exe);
     link_executable(&real);
-    // A short path: a socket's is limited to about a hundred bytes.
-    let socket = PathBuf::from(format!(
-        "/tmp/tilr-rc-{}-{}.sock",
-        std::process::id(),
-        dir.file_name()
-            .unwrap()
-            .to_string_lossy()
-            .rsplit('-')
-            .next()
-            .unwrap()
-    ));
+    // In the scratch directory, the user's alone: not in /tmp, which is shared
+    // and where the server serves a socket in a directory of its own.
+    let socket = dir.join("rc.sock");
     let socket_arg = socket.display().to_string();
     let mut server = Server::start_awaiting_formats(dir.clone(), &exe, &["--socket", &socket_arg]);
     let mut client = Client::connect(&server).await;
@@ -1703,7 +1733,9 @@ fn age(path: &Path) {
 async fn stale_state_files_are_swept_at_start() {
     let dir = Server::scratch_dir();
     let runtime = dir.join("runtime");
-    std::fs::create_dir_all(runtime.join("panes")).unwrap();
+    std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
+        .create(runtime.join("panes"))
+        .unwrap();
     let old = [
         "server-1234.state",
         ".server-1234.state.tmp",

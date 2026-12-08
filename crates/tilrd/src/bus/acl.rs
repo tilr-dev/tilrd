@@ -2560,22 +2560,9 @@ fn key_text(key: &PrivateKey) -> Zeroizing<String> {
 
 fn read_key(path: &Path) -> anyhow::Result<PrivateKey> {
     use anyhow::Context;
-    use std::os::unix::fs::MetadataExt;
-    let meta =
-        std::fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
-    // SAFETY: geteuid has no preconditions.
-    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } {
-        anyhow::bail!("{} is not a file of this user", path.display());
-    }
-    if meta.mode() & 0o077 != 0 {
-        anyhow::bail!(
-            "{} is open to others (mode {:o}); it must be 0600",
-            path.display(),
-            meta.mode() & 0o777
-        );
-    }
     let text = Zeroizing::new(
-        std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?,
+        crate::private::read_secret(path)?
+            .with_context(|| format!("{} does not exist", path.display()))?,
     );
     text.trim()
         .strip_prefix("ed25519/")
@@ -2666,11 +2653,8 @@ fn sync_dir(dir: &Path) -> anyhow::Result<()> {
 /// ` renewed` after a renewed token's ([`Revoked::renewed`]). A missing file is
 /// none; one that does not read is an error.
 fn load_revoked(path: &Path, now: u64) -> anyhow::Result<Revoked> {
-    use anyhow::Context;
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Revoked::default()),
-        Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
+    let Some(text) = crate::private::read_secret(path)? else {
+        return Ok(Revoked::default());
     };
     let mut revoked = Revoked::default();
     for (n, line) in text.lines().enumerate() {
@@ -2921,6 +2905,65 @@ mod tests {
         let read = read_key(&f.dir.join(ROOT_KEY_FILE)).unwrap();
         let key = f.acl.keys().key.as_ref().unwrap().public();
         assert_eq!(read.public(), key);
+    }
+
+    /// A secret of the bus that others could read is refused, with where it
+    /// is, its mode and what to run.
+    fn assert_refused_as_open(error: &anyhow::Error, path: &Path) {
+        let text = format!("{error:#}");
+        assert!(text.contains(&path.display().to_string()), "{text}");
+        assert!(text.contains("0644"), "{text}");
+        assert!(
+            text.contains(&format!("chmod 600 {}", path.display())),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_root_key_open_to_others_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture("s");
+        let path = f.dir.join(ROOT_KEY_FILE);
+        read_key(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_refused_as_open(&read_key(&path).unwrap_err(), &path);
+        assert_refused_as_open(&load_or_make_key(&f.dir).unwrap_err(), &path);
+    }
+
+    #[test]
+    fn a_revocation_file_open_to_others_is_refused_and_refuses_every_token() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture("s");
+        let path = f.dir.join(REVOKED_FILE);
+        write_revoked(&path, &[("ab".into(), now() + 5, false)]).unwrap();
+        load_revoked(&path, now()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_refused_as_open(&load_revoked(&path, now()).err().unwrap(), &path);
+        let broken = Acl::new(
+            &AuthzConfig {
+                state_dir: Some(f.dir.clone()),
+                ..AuthzConfig::default()
+            },
+            now,
+        );
+        let token = broken
+            .mint(
+                &Identity::Token("x".into()),
+                &RightsText::default(),
+                "",
+                MAX_TTL,
+                &Lineage::default(),
+                "",
+            )
+            .unwrap();
+        let owner = Principal {
+            identity: Identity::Owner,
+            ..Principal::tilrd()
+        };
+        let refused = broken
+            .authorize(&owner, Some(&token.bytes), &call("a.b", ""))
+            .unwrap_err();
+        assert!(refused.reason.contains("chmod 600"), "{refused}");
     }
 
     #[test]

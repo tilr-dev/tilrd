@@ -7,9 +7,9 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 
-use crate::identity;
+use crate::{identity, private};
 
 const TOKEN_FILE: &str = "token";
 const TOKEN_BYTES: usize = 32;
@@ -20,11 +20,13 @@ fn token_path() -> Result<PathBuf> {
         .join(TOKEN_FILE))
 }
 
-/// The token of the server on this machine, if it has made one.
-pub fn stored_token() -> Option<String> {
-    let token = fs::read_to_string(token_path().ok()?).ok()?;
-    let token = token.trim();
-    (!token.is_empty()).then(|| token.to_owned())
+/// The token of the server on this machine, if it has made one. A token file
+/// that is open to others, not the user's or not a regular file is an error.
+pub fn stored_token() -> Result<Option<String>> {
+    let text = private::read_secret(&token_path()?)?;
+    Ok(text
+        .map(|text| text.trim().to_owned())
+        .filter(|token| !token.is_empty()))
 }
 
 /// The token of this server; made now if there is none yet.
@@ -47,9 +49,7 @@ pub fn token() -> Result<String> {
             Ok(token)
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            let token = stored_token();
-            ensure!(token.is_some(), "{} holds no token", path.display());
-            Ok(token.unwrap_or_default())
+            stored_token()?.with_context(|| format!("{} holds no token", path.display()))
         }
         Err(err) => Err(err).with_context(|| format!("create {}", path.display())),
     }

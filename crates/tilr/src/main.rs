@@ -177,10 +177,10 @@ fn main() -> ExitCode {
             return host::open(kind.clone(), target, args);
         }
         Some(Command::Service { command }) => {
-            let socket = cli
-                .socket
-                .clone()
-                .unwrap_or_else(tilr_proto::local::socket_path);
+            let socket = cli.socket.as_deref().map_or_else(
+                tilr_proto::local::socket_path,
+                tilr_proto::local::mapped_socket,
+            );
             let done = match command {
                 ServiceCommand::Install => service::install(&socket),
                 ServiceCommand::Uninstall => service::uninstall(),

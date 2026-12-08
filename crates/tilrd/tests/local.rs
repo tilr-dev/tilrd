@@ -298,6 +298,16 @@ async fn create_pane(ws: &mut WebSocketStream<UnixStream>) -> String {
     }
 }
 
+/// A directory as the server keeps its own: the user's alone.
+fn private_dir(dir: &Path) {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .unwrap();
+}
+
 fn mode(path: &Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
@@ -487,10 +497,62 @@ fn a_socket_left_by_a_killed_server_is_replaced() {
 }
 
 #[test]
+fn a_socket_directory_open_to_others_is_refused_and_left_as_it_is() {
+    let scratch = Scratch::new();
+    let dir = scratch.0.join("x");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let socket = dir.join("s.sock");
+    let mut daemon = Daemon::spawn(&scratch.0, &["--socket", socket.to_str().unwrap()]);
+    let (status, log) = daemon.exit();
+    assert!(!status.success());
+    assert!(
+        log.contains(&format!(
+            "the socket directory {} is open to other users (mode 0755); it must be 0700: run `chmod 700 {}`",
+            dir.display(),
+            dir.display()
+        )),
+        "{log}"
+    );
+    assert_eq!(mode(&dir), 0o755, "not changed");
+    assert!(!socket.exists(), "{log}");
+}
+
+#[test]
+fn a_shared_socket_directory_gets_the_server_a_directory_of_its_own() {
+    let scratch = Scratch::new();
+    let shared = scratch.0.join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    let asked = shared.join("s.sock");
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let own = shared.join(format!("tilr-{uid}"));
+    let daemon = Daemon::start(&scratch.0, &["--socket", asked.to_str().unwrap()]);
+    assert_eq!(mode(&own), 0o700);
+    assert!(
+        std::fs::symlink_metadata(own.join("s.sock"))
+            .unwrap()
+            .file_type()
+            .is_socket()
+    );
+    assert!(!asked.exists(), "nothing at the path that was asked for");
+    assert_eq!(
+        std::fs::metadata(&shared).unwrap().permissions().mode() & 0o7777,
+        0o1777,
+        "the shared directory is not touched"
+    );
+    // A client given the path that was asked for finds the server.
+    daemon.assert_ps("through the path of the shared directory");
+    wait_logged(&daemon, &own.join("s.sock").display().to_string());
+    daemon.signal(libc::SIGTERM);
+}
+
+#[test]
 fn a_file_at_the_path_is_left_alone_with_a_clear_error() {
     let scratch = Scratch::new();
     let socket = scratch.0.join("runtime/tilrd.sock");
-    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    private_dir(socket.parent().unwrap());
     std::fs::write(&socket, "mine").unwrap();
     let mut daemon = Daemon::spawn(&scratch.0, &["--no-listen"]);
     let (status, log) = daemon.exit();
@@ -506,7 +568,7 @@ fn a_file_at_the_path_is_left_alone_with_a_clear_error() {
 fn a_symlinked_lock_file_is_refused() {
     let scratch = Scratch::new();
     let socket = scratch.0.join("runtime/tilrd.sock");
-    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    private_dir(socket.parent().unwrap());
     let target = scratch.0.join("elsewhere");
     std::fs::write(&target, "mine").unwrap();
     std::os::unix::fs::symlink(&target, tilr_proto::local::lock_path(&socket)).unwrap();
@@ -522,7 +584,7 @@ fn a_symlinked_lock_file_is_refused() {
 fn another_programs_listener_at_the_path_is_left_alone_with_a_clear_error() {
     let scratch = Scratch::new();
     let socket = scratch.0.join("runtime/tilrd.sock");
-    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    private_dir(socket.parent().unwrap());
     let foreign = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let mut daemon = Daemon::spawn(&scratch.0, &["--no-listen"]);
     let (status, log) = daemon.exit();

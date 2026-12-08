@@ -48,8 +48,8 @@ use crate::outbox::{self, Outgoing, ToClient};
 use crate::pane::{DEFAULT_COLS, DEFAULT_ROWS};
 use crate::time::now_ms;
 use crate::{
-    agent, auth, clipboard, cloud, exec, files, host, identity, link, local, pty, reload, shell,
-    socks,
+    agent, auth, clipboard, cloud, exec, files, host, identity, link, local, private, pty, reload,
+    shell, socks,
 };
 
 /// The bus broker (`tilr.bus.v1`), beside `tilr.v1` until `remove-tilr-v1`. A
@@ -455,6 +455,11 @@ pub fn run(options: Options) -> Result<()> {
         .build()?
         .block_on(async move {
             let state = reload::take_state()?;
+            // Before anything is made or bound in them, a reload's
+            // successor included.
+            private::check_start_dirs(
+                socket_path(state.as_ref(), options.local.as_ref()).as_deref(),
+            )?;
             reload::sweep_stale();
             files::sweep();
             if state.is_some() {
@@ -486,9 +491,6 @@ pub fn run(options: Options) -> Result<()> {
             };
             if listener.is_none() && local.is_none() {
                 anyhow::bail!("nothing to listen on");
-            }
-            if state.is_none() {
-                identity::make_state_dir_private()?;
             }
             let token = if options.auth {
                 Some(
@@ -748,6 +750,7 @@ pub fn run(options: Options) -> Result<()> {
 pub fn check(options: &Options, state: &Path) -> Result<()> {
     let state = reload::decode_state(&reload::read_check_file(state)?)?;
     crate::fail::point("supervisor-resume")?;
+    private::check_start_dirs(socket_path(Some(&state), options.local.as_ref()).as_deref())?;
     let mut fds = Vec::new();
     if state.listener >= 0 {
         fds.push(state.listener);
@@ -781,6 +784,15 @@ pub fn check(options: &Options, state: &Path) -> Result<()> {
         auth::token().context("the access token")?;
     }
     Ok(())
+}
+
+/// Where the Unix socket is: the one a previous supervisor handed over, else
+/// the one this server is to take.
+fn socket_path(state: Option<&SupervisorState>, local: Option<&LocalOptions>) -> Option<PathBuf> {
+    match state.and_then(handed_over_socket) {
+        Some((_, _, path)) => Some(path),
+        None => local.map(|local| local.path.clone()),
+    }
 }
 
 /// The Unix socket the previous supervisor handed over, if it did.
