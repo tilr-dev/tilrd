@@ -484,11 +484,12 @@ pub fn serve_signals() -> std::io::Result<()> {
 /// Block delivery and wait for that handler to finish before draining its record.
 pub fn install_runtime_signals<T>(install: impl FnOnce() -> Result<T>) -> Result<(T, HeldSignals)> {
     crate::fail::point("supervisor-hold-startup-signals")?;
-    hold_everywhere()?;
-    let installed = install();
-    let held = take_held_record();
+    let installed = hold_everywhere().and_then(|()| {
+        let handlers = install()?;
+        Ok((handlers, take_held_record()))
+    });
     release_everywhere();
-    Ok((installed?, held))
+    installed
 }
 
 #[cfg(feature = "failpoints")]

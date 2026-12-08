@@ -422,18 +422,11 @@ async fn the_sockets_a_killed_server_left_are_removed_when_the_next_starts() {
 
 #[cfg(feature = "failpoints")]
 #[tokio::test]
-async fn the_owner_can_stop_the_replacement_while_signal_handlers_are_installed() {
+async fn the_owner_can_stop_a_server_while_signal_handlers_are_installed() {
     use tokio::net::{UnixDatagram, UnixListener};
     use tokio::time::timeout;
 
-    let mut previous = Server::start(&[]);
-    let mut client = agent_client(&previous).await;
-    let pane = client.open_pane().await;
-    let _socket = pane_socket(&previous, &mut client, pane).await;
-    let dir = previous.dir.clone();
-    kill_server_and_wait(&mut previous);
-    drop(client);
-
+    let dir = Server::scratch_dir();
     let controller = PauseController::bind(&dir);
     let signal_path = dir.join("signal.sock");
     let listener = UnixListener::bind(&signal_path).unwrap();

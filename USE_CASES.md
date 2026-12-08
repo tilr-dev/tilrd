@@ -491,7 +491,7 @@ client's side in a `StreamOpen` / `StreamData` / `StreamClose` stream.
 | Two clients with `agent`: the stream goes to the one that subscribed last (a client without `agent` does not count); it unsubscribed: the first gets it | `the_client_that_subscribed_last_serves_the_agent` |
 | Reload: an open stream ends, the socket at the same path accepts again and leads to the reconnected client | `the_panes_socket_works_after_a_reload` |
 | Agent sockets left by a server killed with SIGKILL are removed when the next one starts; the live sockets of another server stay | `the_sockets_a_killed_server_left_are_removed_when_the_next_starts` |
-| The owner closes during replacement startup while the old SIGTERM handler is in flight, and the replacement exits normally | `the_owner_can_stop_the_replacement_while_signal_handlers_are_installed` (failpoints) |
+| The owner closes during server startup while the old SIGTERM handler is in flight, and the server exits normally | `the_owner_can_stop_a_server_while_signal_handlers_are_installed` (failpoints) |
 | A second server of the user starts next to a live one: it does not connect to the live one's agent sockets (no stream for its client, no refused connection logged) nor remove them | `a_server_starting_leaves_the_agent_sockets_of_a_live_one_alone` |
 
 ## Exec — `tests/exec.rs`
