@@ -61,9 +61,9 @@ The Unix socket SHALL be `--socket PATH`, else `$TILR_SOCKET`, else `tilrd.sock`
 
 ### Requirement: Runtime directory and socket modes
 **ID**: daemon-lifecycle-runtime-directory-and-socket-modes
-The server SHALL make the socket's directory 0700 when it creates it; for the default socket path it SHALL also set an existing runtime directory to 0700 and SHALL refuse it with `<dir> belongs to another user` when another uid owns it (`tilr` does the same before starting a server). The socket SHALL be 0600, the lock file 0600 with the holding server's pid in it, and `tilrd.log` 0600. The per-connection peer-uid check is in the `access-control` spec.
+The server SHALL make a missing runtime or socket directory 0700. An existing one MUST be a real directory of the server's euid with no group or other bits, else the server MUST refuse to start (`the <kind> <dir> is open to other users (mode 0755); it must be 0700: run `chmod 700 <dir>``) and leave it as it is; `tilr` checks the default runtime directory alike. The socket, the lock file and `tilrd.log` SHALL be 0600. The peer-uid check is in `access-control`.
 
-**Verified by**: `local::the_socket_is_the_users_alone_and_asks_no_token` and itests `UC-005` (`uc_005.py::on_a_clean_system_tilr_makes_its_directories_private`), `UC-034` (`uc_034.py::another_user_cannot_use_the_socket`).
+**Verified by**: `local::the_socket_is_the_users_alone_and_asks_no_token`, `local::a_socket_directory_open_to_others_is_refused_and_left_as_it_is`, `auth::a_loose_runtime_directory_is_refused` and itests `UC-005` (`uc_005.py::on_a_clean_system_tilr_makes_its_directories_private`), `UC-034` (`uc_034.py::another_user_cannot_use_the_socket`).
 
 #### Scenario: Modes after a start
 - **WHEN** `tilr new -d` started a server on the default socket
@@ -72,6 +72,10 @@ The server SHALL make the socket's directory 0700 when it creates it; for the de
 #### Scenario: Another user
 - **WHEN** uid 65534 runs `tilr --socket <socket> ls` against the user's socket
 - **THEN** it fails with `Permission denied`
+
+#### Scenario: Directory open to others
+- **WHEN** the runtime directory, or the directory of a `--socket` path, exists with mode 0755 and `tilrd` starts
+- **THEN** it exits non-zero naming the directory, `mode 0755`, `it must be 0700` and `chmod 700 <dir>`, and the directory is still 0755 (was: set to 0700 for the default runtime directory)
 
 ### Requirement: Socket required or optional
 **ID**: daemon-lifecycle-socket-required-or-optional
@@ -236,15 +240,21 @@ The server and `tilr` SHALL open the socket's lock file (`<socket>.lock`) and `t
 - **WHEN** `tilrd.log` is a symbolic link to another file and `tilr` starts a server
 - **THEN** `tilr` fails with that error and the link target is unchanged
 
-### Requirement: An existing state directory is made private
-**ID**: daemon-lifecycle-an-existing-state-directory-is-made-private
-At start the server SHALL set an existing state directory owned by its euid to 0700 and SHALL NOT use one owned by another user (`<dir> belongs to another user`), before it reads or writes `server-id`, the token or the Cloud link there.
+### Requirement: An existing state directory must be private
+**ID**: daemon-lifecycle-an-existing-state-directory-must-be-private
+At start, and in the check a reload makes of its successor, an existing state directory MUST be a real directory of the server's euid with no group or other bits, else the server MUST refuse (`the state directory <dir> is open to other users (mode 0755); it must be 0700: run `chmod 700 <dir>``, `belongs to another user`, `is a symbolic link`) before it reads or writes anything there, and MUST NOT change it. A reload that is refused leaves the old server running. A missing one is made 0700.
 
-**Verified by**: `auth::an_existing_state_directory_is_made_private`.
+**Verified by**: `auth::a_loose_state_directory_is_refused`, `auth::a_state_directory_of_a_link_is_refused`, `reload::a_reload_into_a_loose_state_or_runtime_directory_is_refused`.
 
 #### Scenario: Loose state directory
 - **WHEN** the state directory exists with mode 0755 and holds `server-id` and the token, and `tilrd` starts
-- **THEN** the directory is 0700 and the server keeps its id and token
+- **THEN** it exits non-zero with the message above and the directory is still 0755 (was: set to 0700)
+- **WHEN** the directory is made 0700 and `tilrd` starts
+- **THEN** the server keeps its id and token
+
+#### Scenario: Reload into a loose directory
+- **WHEN** the state or runtime directory is made 0755 while a server runs and a reload is requested
+- **THEN** the reload is refused with the message, and the old server keeps serving
 
 ### Requirement: Signals while the server starts
 **ID**: daemon-lifecycle-signals-while-the-server-starts
@@ -293,9 +303,19 @@ From the moment the server binds its TCP port or claims its Unix socket until it
 - **WHEN** `tilrd` runs with `RUST_LOG='tilrd=[bad'`
 - **THEN** it starts, logs `RUST_LOG ignored:` once and logs at `info`
 
+### Requirement: A socket in a shared directory is served in a directory of the user's own
+**ID**: daemon-lifecycle-a-socket-in-a-shared-directory-is-served-in-a-directory-of-the-users-own
+When the directory of the socket path is shared (world-writable and sticky, `mode & 0o1002 == 0o1002`, like `/tmp`), `tilrd` SHALL serve the socket at `<dir>/tilr-<euid>/<name>`, making that directory 0700, and `tilr` SHALL reach the same socket for the same `--socket` or `$TILR_SOCKET`. Nothing is made at the path asked for.
+
+**Verified by**: `local::a_shared_socket_directory_gets_the_server_a_directory_of_its_own`, `client::a_socket_in_a_shared_directory_is_served_in_a_directory_of_the_users_own`, `local::tests::a_socket_in_a_shared_directory_goes_into_a_directory_of_the_user`, `local::tests::mapped_socket_looks_at_the_directory_on_disk`.
+
+#### Scenario: Socket in a sticky 1777 directory
+- **WHEN** `tilr --socket <shared>/s.sock new -d` runs and `<shared>` is 1777
+- **THEN** the server serves `<shared>/tilr-<uid>/s.sock`, that directory is 0700, `<shared>/s.sock` does not exist, and `tilr --socket <shared>/s.sock ls` reaches the same server
+
 ## Notes
 
 - Partly untested: the "logged once" part of the SIGHUP requirement; in "tilr starts tilrd detached" the start timeout, the log-tail messages and the `$TILRD` fallback; the other-bind-error and another-user's-socket messages.
 - The "Verified by" line is written as an OpenSpec metadata line (`**Verified by**: …`) so that it does not count toward the 500-character requirement-text limit of `openspec validate --strict`.
 - The TCP port is bound before the Unix socket is claimed (crates/tilrd/src/supervisor.rs `run`), which is why a taken port leaves no socket.
-- For a non-default socket path the server makes the directory 0700 only when it creates it; an existing directory keeps its mode (crates/tilrd/src/local.rs `claim`).
+- For any socket path the server makes a missing directory 0700 and refuses an existing one that is open to others or not the user's, without changing it (crates/tilrd/src/private.rs `check_start_dirs`); `strict_modes = false` only turns the open mode into a warning (see `access-control`).

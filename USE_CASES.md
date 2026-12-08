@@ -103,6 +103,9 @@ real Linux containers with the same FIFO barrier.
 | Another program listening where the socket goes: a clear error, its socket intact and working | `another_programs_listener_at_the_path_is_left_alone_with_a_clear_error` |
 | The lock file is a symbolic link: the server does not start, the link is not followed and its target is intact | `a_symlinked_lock_file_is_refused` |
 | A path longer than `sun_path`: a clear error and an exit (`TILR_SOCKET`) | `a_socket_path_too_long_is_a_clear_error` |
+| A socket directory open to others is refused at start, naming it and `chmod 700`, and left as it is (was: a non-default socket's directory kept its mode) | `a_socket_directory_open_to_others_is_refused_and_left_as_it_is` |
+| A socket path in a shared directory (world-writable and sticky, like `/tmp`) is served at `<dir>/tilr-<uid>/<name>`, the directory 0700 | `a_shared_socket_directory_gets_the_server_a_directory_of_its_own` |
+| Unit: the directory check names the mode and the way out, or only warns with `strict_modes` off; the shared-directory rule and its mapping on disk | `local::tests::an_open_directory_is_named_with_its_mode_and_the_way_out_or_only_warned_of`, `local::tests::a_socket_in_a_shared_directory_goes_into_a_directory_of_the_user`, `local::tests::mapped_socket_looks_at_the_directory_on_disk` |
 | Eight servers started at once on one socket: exactly one is left, the others say "another tilrd" | `of_servers_started_at_once_one_serves_the_socket` |
 | With TCP, a socket in use is only a warning, the server works over TCP (as the Tilr app's does); a socket named with `--socket` must work | `with_a_tcp_port_a_socket_in_use_is_only_a_warning` |
 | A reload keeps the socket and the lock (the same pid, the panes in place, a second server does not get the socket) | `a_reload_keeps_the_socket_and_its_lock` |
@@ -156,6 +159,7 @@ real Linux containers with the same FIFO barrier.
 | A file where the socket goes: a clear error, the file intact | `a_file_in_the_way_is_left_alone_with_a_clear_error` |
 | A socket path that is too long: a clear error | `a_socket_path_too_long_is_a_clear_error` |
 | A runtime directory open to group or others (0755, 0770) or a symbolic link to a private one: `new`, `ls`, `kill-server` refuse naming it and what is wrong, no server is started, nothing is made there; private again, it works (another user's directory: itests UC-03A) | `a_runtime_directory_open_to_others_or_a_link_is_refused_and_nothing_started` |
+| `--socket` or `$TILR_SOCKET` in a shared directory (`/tmp` style) reaches the server at `<dir>/tilr-<uid>/<name>`, the same one the server serves; nothing is made at the path asked for | `a_socket_in_a_shared_directory_is_served_in_a_directory_of_the_users_own` |
 | The lock file or `tilrd.log` is a symbolic link: `tilr new` refuses, the link is not followed and its target is intact | `a_symlinked_lock_file_is_refused` |
 | `tilr token`, `tilr cloud status` run in the server; through `--connect` they are refused | `server_commands_run_in_the_server` |
 | Deploy validates a release, installs both programs over SSH and prints connection commands and the remote token; unsupported platforms and damaged archives change nothing | `deploy_through_a_stub_ssh_installs_both_and_prints_how_to_connect`, `deploy_names_a_platform_without_a_release`, `deploy_refuses_a_damaged_archive_before_sending_it` |
@@ -183,7 +187,11 @@ real Linux containers with the same FIFO barrier.
 |---|---|
 | A client without the access token, or with someone else's, gets an error and is disconnected; with the token it gets in | `a_client_needs_the_access_token` |
 | The token is kept in a file readable by the user only (the state directory is 0700) and survives a restart; `tilrd token` prints the same one | `the_token_is_kept_for_the_user_only_and_across_restarts` |
-| A state directory left 0755 with an id and a token in it is set to 0700 at start; the server keeps that id and token | `an_existing_state_directory_is_made_private` |
+| A state directory left 0755 with an id and a token in it is refused at start naming the directory, its mode and `chmod 700 <dir>`, and is left 0755 (was: set to 0700); private again, the server keeps that id and token | `a_loose_state_directory_is_refused` |
+| A runtime directory open to others is refused at start as the state directory is (and left as it is); a state directory that is a symbolic link is refused | `a_loose_runtime_directory_is_refused`, `a_state_directory_of_a_link_is_refused` |
+| A token file open to group or others stops the server and `tilrd token`, naming the path, the mode, 0600 and `chmod 600 <path>`; a token file that is a symbolic link is refused | `a_loose_token_file_stops_the_server_and_tilrd_token`, `a_linked_token_file_is_refused` |
+| `strict_modes = false` in `server.toml`: a state or runtime directory open to others starts with a warning in the log; a foreign owner, a link and the secret files' modes are still refused | `strict_modes_off_lets_a_loose_directory_start_with_a_warning`, `strict_modes_off_lets_go_of_the_directory_mode_only`, `config::tests::strict_modes_is_on_unless_the_file_turns_it_off` |
+| A secret file is judged by the descriptor opened without following a link: a private file is read, a missing one is none, one open to others, a link (even to a private file) and what is not a regular file are refused | `private::tests::a_private_file_is_read_and_a_missing_one_is_none`, `private::tests::a_file_open_to_others_is_refused_with_its_mode_and_the_way_out`, `private::tests::a_link_is_refused_even_when_it_points_at_a_private_file`, `private::tests::what_is_not_a_regular_file_is_refused`, `private::tests::the_descriptor_that_was_opened_is_what_is_judged` |
 | A server with `--no-auth` asks for no token and warns about it in the log | `a_server_started_without_authentication_asks_for_no_token` |
 | A connection that opens its WebSocket and never says `Hello` is closed with 4002 `timeout` about 10 s later, even with `--client-timeout 0`, and the log says so; one that says `Hello` after a second stays; only `tilrd_client_drops_total{reason="no_hello"}` goes up | `a_connection_that_never_says_hello_is_closed_with_4002_and_counted_as_no_hello` |
 
@@ -232,6 +240,7 @@ Cloud repository.
 | A `cloudflared` that ignores SIGTERM is killed 3 s into a reload, which then completes; only the successor's runs | `a_cloudflared_ignoring_sigterm_does_not_hold_back_a_reload` |
 | † Starting `cloudflared` panics (failpoint `spawn-unblocked`): the next reload is not held up by it and goes through; the successor starts its own | `a_panic_starting_cloudflared_does_not_hold_up_the_next_reload` |
 | Unit: only a process running this runtime directory's `config.yml` is taken for a leftover `cloudflared` (`src/cloud.rs`) | `cloud::tests::only_a_process_running_this_configuration_is_taken_for_a_leftover` |
+| A `cloud.json` open to others is not used: the error is logged once and `tilrd cloud status` names the path, the mode and `chmod 600` | `a_cloud_link_open_to_others_is_logged_and_status_says_so` |
 
 ## Reconnecting — `tests/reconnect.rs`
 
@@ -409,6 +418,7 @@ state format; platforms other than `linux-aarch64`.
 | † The supervisor's exec fails in `execvp` (failpoint `reload-exec-missing`), then its stderr reader goes away: the next log line does not end it (SIGPIPE ignored again), the same connection, pane and shell | `a_broken_pipe_after_a_failed_exec_does_not_kill_the_server` |
 | † SIGUSR1 every 20 ms for 3 seconds across reloads, followed by an exec-fenced sentinel: keep the same pid and shell | `a_storm_of_reload_signals_costs_no_shell` |
 | † 150 acknowledged SIGUSR1 signals during paused successor restoration: wait for the queued reload, keeping the same pid and shell | `signals_during_restoration_wait_for_the_queued_reload` |
+| A reload into a state or runtime directory open to others is refused by the check of the successor: the old server keeps running, the directories are not changed | `a_reload_into_a_loose_state_or_runtime_directory_is_refused` |
 
 ## Clipboard — `tests/clipboard.rs`
 
@@ -1033,6 +1043,8 @@ server minted for it.
 | An appended block narrows a credential and keeps its signature; a fact in it grants nothing | `credential::tests::an_attenuated_credential_keeps_the_signature_and_only_narrows` |
 | Attenuating refuses what is not a token or a block of Datalog | `credential::tests::attenuating_refuses_what_is_not_a_token_or_a_block` |
 | The root key file is 0600 and reused; one open to others is refused, not replaced | `supervisor::bus::acl::tests::the_root_key_file_is_private_and_kept` |
+| A root key open to others is refused whether it is read or made, naming the path and `chmod 600`; the key is not replaced | `supervisor::bus::acl::tests::a_root_key_open_to_others_is_refused` |
+| A revocation file open to others is refused with the same message and makes the server refuse every token | `supervisor::bus::acl::tests::a_revocation_file_open_to_others_is_refused_and_refuses_every_token` |
 | Each right allows its requests only; the reason names the missing right | `supervisor::bus::acl::tests::each_right_allows_its_requests_only` |
 | `<action>:*` is the unscoped `<action>` (`list:*` lists, `*:*` is `*`); a prefix stays some instances | `supervisor::bus::acl::tests::an_action_over_every_instance_is_the_unscoped_right` |
 | The root key's hex reads into wiped memory and gives the key the server holds | `supervisor::bus::acl::tests::the_root_key_reads_from_its_hex` |

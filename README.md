@@ -288,8 +288,10 @@ otherwise.
 **Sockets.** The Unix socket is always on unless `--no-socket` (not with `--no-listen`). The
 socket is `--socket PATH`, else `$TILR_SOCKET`, else `tilrd.sock` in the runtime directory:
 `$TILR_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/tilr`, else `tilr-<uid>` in the temporary
-directory (`$TMPDIR` on macOS, `/tmp` on Linux). The directory is made 0700 (and must be the
-user's), the socket 0600, and the server checks each connection's peer uid (`SO_PEERCRED`,
+directory (`$TMPDIR` on macOS, `/tmp` on Linux). The directory is made 0700 when it is
+missing; one that is there must be a real directory (not a link) of the user's with nothing
+for group and others, or the server does not start (see "Private files and directories"
+below); the socket is 0600, and the server checks each connection's peer uid (`SO_PEERCRED`,
 `getpeereid`) is its own: on the socket no access token is asked. `tilr` checks the other
 way round before it says anything: the runtime directory must be a directory (not a link)
 of the user's with nothing for group and others, or `tilr` neither connects there nor
@@ -355,8 +357,10 @@ removed, exit 0), SIGHUP ignored, SIGUSR1 one reload.
 On the Unix socket: the user, as above, without a token. On the TCP port a client must send
 the server's access token in `Hello.token`. The server makes the token the first time it
 runs and keeps it in `$XDG_STATE_HOME/tilr/token` (`~/.local/state/tilr`, a directory made
-0700; one that is there already is set to 0700 at start, and one of another user's is
-refused), readable by the user only. To see it, on that machine:
+0700 when it is missing; one that is there already must be the user's own and 0700, else
+the server does not start: it is no longer set to 0700, see "Private files and
+directories"), readable by the user only (0600; a token file open to others stops the
+server and `tilrd token`). To see it, on that machine:
 
 ```sh
 tilr token
@@ -369,6 +373,40 @@ a browser must, with or without the token, come from an allowed origin: `--allow
 else the configuration file's list, else the built-in one. The origin is checked on the
 Unix socket too: a handshake there that carries an `Origin` header not on the list is
 refused (403) as on the port; one without the header passes.
+
+### Private files and directories
+
+The server checks what it keeps private as sshd checks `authorized_keys` (StrictModes), and
+never fixes it for you: it refuses, says what is wrong and the command that fixes it.
+
+- **Secret files:** `token`, `bus-root.key`, `bus-revoked` and `cloud.json` in the state
+  directory. Each is opened without following a symbolic link and judged by the opened file
+  itself: a regular file, owned by the user the server runs as, with no group or other bits
+  (0600). Else it is refused with its path, the mode found and the fix:
+  `/home/me/.local/state/tilr/token is open to other users (mode 0644); it must be 0600: run
+  `chmod 600 /home/me/.local/state/tilr/token``. A bad `token` stops the server at start and
+  `tilrd token`; a bad `cloud.json` is logged (once) and `tilrd cloud status` reports it, the
+  Cloud link is not used; a bad `bus-root.key` or `bus-revoked` makes the server refuse every
+  bus token. There is no setting that relaxes this.
+- **Directories:** the state directory, the runtime directory and the directory of the
+  Unix socket (whatever its path). At start, and when a reload checks its successor (a
+  refused reload leaves the old server running), one that exists must be a real directory
+  (not a link) of the user's with no group or other bits (0700); a missing one is made
+  0700. Else: `the state directory ~/.local/state/tilr is open to other users (mode 0755);
+  it must be 0700: run `chmod 700 ~/.local/state/tilr``. Was: an existing state directory
+  and the default runtime directory were set to 0700, a directory of a non-default socket
+  kept its mode. Now: refused, left as it is.
+- **`strict_modes = false`** in `server.toml` (default `true`) turns only the "directory
+  open to other users" refusal of those three directories into a warning in the log at
+  start and reload. A directory of another user, a link, and the secret files stay refused.
+- **A socket in a shared directory.** When the directory of the socket path is
+  world-writable and sticky (like `/tmp`), the server serves the socket at
+  `<dir>/tilr-<uid>/<name>` (the `tilr-<uid>` directory made 0700), so `--socket
+  /tmp/my.sock` is `/tmp/tilr-1000/my.sock`. `tilr` maps `--socket` and `$TILR_SOCKET` the
+  same way, so both reach the same socket.
+
+`tilr` itself keeps its own check of the default runtime directory (see "Sockets") and does
+not read `server.toml`. The token `tilr` reads for a local server is not checked by it.
 
 ### The configuration file
 
@@ -399,6 +437,10 @@ exec = true
 # Where launch profiles live (see "Launch profiles"): absolute or starting
 # with ~. Default: `profiles/` next to this file.
 profiles_dir = "~/.config/tilr/profiles"
+# Refuse a state, runtime or socket directory open to other users (see "Private
+# files and directories"). false: only a warning in the log; a foreign owner, a
+# link and the modes of the secret files (0600) are refused anyway. Default true.
+strict_modes = true
 
 # The files protocol.
 [files]
@@ -542,7 +584,9 @@ What Cloud can and cannot do:
   is not there yet.
 
 The link (`cloud.json`, next to the token) holds a token of the machine's own for Cloud; it
-is not the access token. `--url` or `TILR_CLOUD` names another Cloud than
+is not the access token. Like the token it must be 0600 and the user's: one open to
+others is logged and not used, and `tilrd cloud status` says so (see "Private files and
+directories"). `--url` or `TILR_CLOUD` names another Cloud than
 `https://wss.tilr.dev`.
 
 ## SOCKS proxy
