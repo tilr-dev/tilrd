@@ -755,6 +755,39 @@ async fn a_server_linked_while_it_runs_connects_on_its_own() {
     }
 }
 
+/// The link is written just after the server looked for it and before it read
+/// it; unlinked again at once, it must still end the connection.
+#[cfg(feature = "failpoints")]
+#[tokio::test]
+async fn a_link_written_as_the_server_looks_for_it_is_still_watched() {
+    let (url, mut connections) = cloud().await;
+    let dir = Server::scratch_dir();
+    let controller = PauseController::bind(&dir);
+    let failpoints = dir.join("failpoints");
+    std::fs::write(&failpoints, "cloud-link-read=pause").unwrap();
+    let server = Server::start_in(dir, Path::new(env!("CARGO_BIN_EXE_tilrd")), &[]);
+    let looking = controller.wait("cloud-link-read").await;
+    link(&server.dir, &url, "m1", MACHINE_TOKEN);
+    std::fs::write(&failpoints, "").unwrap();
+    looking.release().await;
+    let mut control = tokio::time::timeout(TIMEOUT, connections.recv())
+        .await
+        .expect("the server did not connect")
+        .unwrap();
+    control.greet().await;
+
+    std::fs::remove_file(server.dir.join("state/cloud.json")).unwrap();
+    loop {
+        match tokio::time::timeout(TIMEOUT, control.ws.next())
+            .await
+            .expect("the connection was not given up")
+        {
+            None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+            Some(Ok(_)) => {}
+        }
+    }
+}
+
 /// The process group of `pid`, as `ps` shows it.
 fn process_group(pid: &str) -> String {
     let output = Command::new("ps")

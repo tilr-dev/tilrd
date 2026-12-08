@@ -296,7 +296,16 @@ async fn stay_connected(
     let mut retry = RETRY_MIN;
     loop {
         let stamp = link_stamp();
-        let Some(link) = read_link() else {
+        // cloud-link-read: between noting when the link changed and reading it.
+        #[cfg(feature = "failpoints")]
+        crate::fail::point_async("cloud-link-read".into()).await;
+        let link = read_link();
+        // A link written meanwhile is read, but its stamp is the old one: a
+        // later removal of the file would then go unseen. Look again.
+        if link_stamp() != stamp {
+            continue;
+        }
+        let Some(link) = link else {
             let _ = want.send(None);
             tokio::time::sleep(LINK_CHECK).await;
             continue;
