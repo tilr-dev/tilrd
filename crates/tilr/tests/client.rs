@@ -2011,6 +2011,7 @@ fn deploy_removes_staging_left_by_an_interrupted_install() {
     assert!(!installed.join("tilr").exists());
     assert!(!installed.join("tilrd").exists());
     std::fs::remove_dir(&active).unwrap();
+    executable_script(&bin.join("ps"), "#!/bin/sh\nexit 1\n");
     let output = deploy();
     assert!(
         output.status.success(),
