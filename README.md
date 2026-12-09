@@ -1453,7 +1453,7 @@ and may do only what its token lists (least privilege; design R1-R9 in
   `not_found` and `no such pane: <name as sent>`. `clipboard.get` also returns
   `not_found` for a copy from an inaccessible pane.
 
-  The pane provider sees no tokens. For a call it is handling it asks
+  The pane provider asks the core to decide pane rights for a call it is handling. It calls
   `bus.authorize {call_id, request}` with `pane_create {profile, overrides}` or
   `pane_access {pane_id, creator}`. The broker decides with the routed call's principal,
   credential, method and target. The `pane_close {pane_id, creator}` check for a pending
