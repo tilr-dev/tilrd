@@ -370,7 +370,18 @@ impl Server {
         failpoints: &str,
         env: &[(&str, &str)],
     ) -> Self {
-        let mut command = Command::new(exe);
+        Self::start_command(Command::new(exe), dir, args, failpoints, env)
+    }
+
+    /// Start a server from `command`, e.g. one whose program is a path
+    /// relative to its own working directory.
+    pub fn start_command(
+        mut command: Command,
+        dir: PathBuf,
+        args: &[&str],
+        failpoints: &str,
+        env: &[(&str, &str)],
+    ) -> Self {
         command.args(["--listen", "127.0.0.1:0"]).args(args);
         Self::environment(&mut command, &dir, failpoints);
         command.envs(env.iter().copied());
