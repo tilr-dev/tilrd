@@ -747,11 +747,18 @@ pub fn run(options: Options) -> Result<()> {
             if let Some(state) = state {
                 supervisor.resume(state);
             }
-            // What sandboxed panes of a server killed with them left (S8).
-            crate::sandbox::at_server_start(&clipboard::runtime_dir(), |id| {
-                id.parse::<PaneId>()
-                    .is_ok_and(|id| supervisor.panes.contains_key(&id))
+            // What sandboxed panes of a server killed with them left (S8), while
+            // the panes are the core's: a pane provider cleans up for its own.
+            let core_panes = supervisor.bus.broker().is_some_and(|broker| {
+                broker.namespace_rule(tilr_bus::methods::PANE_CREATE.name)
+                    == bus::broker::NamespaceRule::Core
             });
+            if core_panes {
+                crate::sandbox::at_server_start(&clipboard::runtime_dir(), |id| {
+                    id.parse::<PaneId>()
+                        .is_ok_and(|id| supervisor.panes.contains_key(&id))
+                });
+            }
             crate::notify::ready();
             let local = supervisor.run(events_rx).await;
             // A reload does not get here: the successor binds the socket anew.

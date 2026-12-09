@@ -1823,6 +1823,43 @@ mod pane_provider {
         })
     }
 
+    /// The sandbox directories of the pane provider's panes are its own: a reload
+    /// of the server leaves the one of a running pane, and the provider, reloading
+    /// after it, removes only what no pane of its own runs for.
+    #[tokio::test]
+    async fn the_sandbox_directory_of_a_pane_of_the_pane_provider_outlives_a_reload_of_the_server()
+    {
+        let server = start("");
+        let owner = server.owner().await;
+        wait_up(&server, &owner, "panes").await;
+        let info: PaneInfo = call(
+            &owner,
+            "pane.create",
+            &CreateRequest {
+                cols: 80,
+                rows: 24,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("pane.create");
+        let sandbox = server.dir.join("runtime/sandbox");
+        let kept = sandbox.join(&info.pane_id);
+        let stale = sandbox.join("00000000-0000-4000-8000-000000000000");
+        for dir in [&kept, &stale] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        server.reload().await;
+        server
+            .wait_logged(
+                "sandbox: removing the leftovers of pane 00000000-0000-4000-8000-000000000000",
+            )
+            .await;
+        assert!(kept.is_dir(), "the running pane's directory is kept");
+        assert!(!stale.exists(), "the stale directory is removed");
+        drop(owner);
+    }
+
     /// The server reloads; the pane provider, told so, reloads after it with its
     /// panes: the same process, the pane's shell still running, and its creator,
     /// profile and sandbox kept (the core lost them).

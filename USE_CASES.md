@@ -414,6 +414,7 @@ state format; platforms other than `linux-aarch64`.
 | † 150 acknowledged SIGUSR1 signals during paused successor restoration: wait for the queued reload, keeping the same pid and shell | `signals_during_restoration_wait_for_the_queued_reload` |
 | The pane provider reloads after the server: same process, the pane's shell and screen kept, its creator and profile too | `reload::pane_provider::a_pane_keeps_its_creator_and_profile_across_a_reload_of_the_pane_provider` |
 | † The pane provider's successor fails its check (failpoint `panes-resume`): no exec, `Hello` again with the old code, the pane kept | `reload::pane_provider::a_pane_provider_whose_successor_fails_its_check_keeps_its_panes` |
+| The sandbox directories of the pane provider's panes are its own: a reload of the server keeps the one of a running pane; the provider, reloading after it, removes the stale one | `reload::pane_provider::the_sandbox_directory_of_a_pane_of_the_pane_provider_outlives_a_reload_of_the_server` |
 
 ## Clipboard — `tests/clipboard.rs`
 

@@ -95,6 +95,12 @@ async fn serve() -> Result<()> {
     if let Some(state) = reload::take_state()? {
         reload::resume(&mut host, state);
     }
+    // What sandboxed panes of a provider killed with them left (S8); the panes
+    // resumed from a reload keep theirs.
+    crate::sandbox::at_server_start(&crate::sandbox::server_dirs().runtime, |id| {
+        id.parse::<host::PaneId>()
+            .is_ok_and(|id| host.panes.contains_key(&id))
+    });
     let order = Arc::new(serve::Order::default());
     let serving = serve::Serve {
         host: handle.clone(),
