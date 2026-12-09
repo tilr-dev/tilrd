@@ -3,6 +3,8 @@
 ## Purpose
 `tilrd` serves the bus `tilr.bus.v1` beside `tilr.v1`: participants say Hello, the broker
 sets `from`, routes calls, relays streams and events, and is itself the participant `tilrd`.
+It runs the instances of `bus.toml`, the built-in pane provider among them, keeps them
+running across its reload, and gives a namespace named in `[namespaces]` to one holder.
 
 Verified by `crates/tilrd/tests/bus.rs` and the unit tests of `crates/tilrd/src/bus/`.
 

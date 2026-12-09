@@ -1,10 +1,13 @@
 # The terminal on the bus
 
 ## Purpose
-The participant `tilrd` serves panes on `tilr.bus.v1` as on `tilr.v1`: `pane.*` calls create,
-list, close, resize and type into panes, `pane.output` streams a pane's frames as the pane
-process encoded them, paced by the stream's window and credit, `pane.read` reads a pane as
-text, and `pane.*` events scoped to the pane tell what changed.
+The pane provider (`tilrd panes`, the built-in instance `panes`, holder of the namespace
+`pane`) serves panes on `tilr.bus.v1`, and through the server's forwarding to `tilr.v1`
+clients: `pane.*` calls create, list, close, resize and type into panes, `pane.output` streams
+a pane's frames as the pane process encoded them, paced by the stream's window and credit,
+`pane.read` reads a pane as text, and `pane.*` events scoped to the pane tell what changed.
+The participant `tilrd` serves the server's own methods (`server.*`, `fs.*`, `exec.*`,
+`clipboard.*`).
 
 ## Requirements
 

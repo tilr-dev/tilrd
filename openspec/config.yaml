@@ -19,12 +19,17 @@ context: |
   crates/tilr-driver is a scripted client for itests only. Clients (the Tilr app, the web
   client, `tilr`) live outside this repo except `tilr`.
 
-  Process model: one supervisor process accepts clients and routes packets; each pane is its
-  own child process that owns the pty, the shell and the screen model (crates/tilr-screen on
-  libghostty-vt). A reload execs the new executable in place (same pid, same arguments, the
-  listening sockets and the unix socket's flock lock kept) in the supervisor and then in every
-  pane process, handing state over through files in the runtime directory
-  (`server-<pid>.state`, `panes/<pane id>.state`), written to a temp file, synced and renamed,
+  Process model: one supervisor process accepts clients, is the broker of the bus
+  `tilr.bus.v1` and runs its instances (`bus.toml`). The panes are served by the pane
+  provider `tilrd panes` (crates/tilr-panes, cargo feature `panes`, default on), the
+  built-in instance `panes` that holds the namespace `pane`; each pane is its own child
+  process of the provider that owns the pty, the shell and the screen model
+  (crates/tilr-screen on libghostty-vt). `tilr.v1` pane messages are forwarded to the
+  provider. A reload execs the new executable in place (same pid, same arguments, the
+  listening sockets and the unix socket's flock lock kept) in the supervisor, whose instances
+  keep running and say Hello again; then in the pane provider and in every pane process,
+  handing state over through files in the runtime directory (`server-<pid>.state`,
+  `panes-<pid>.state`, `panes/<pane id>.state`), written to a temp file, synced and renamed,
   readable by the user only. A change to what crosses a reload must keep `tilrd state-formats`
   honest: a successor that does not read the state version is not reloaded into.
 
@@ -51,7 +56,7 @@ context: |
   old loose names (tilrd-<platform>, tilr-server-<platform>): no compatibility for updaters
   from before the archive (owner's decision; they reinstall once).
 
-  Test-only code: the `failpoints` feature (crates/tilrd/src/fail.rs) compiles in fault
+  Test-only code: the `failpoints` feature (crates/tilrd-common/src/fail.rs) compiles in fault
   injection for update/reload tests; a release is built without it. Tests in
   crates/tilrd/tests/ start the real server and drive it as a client (harness
   tests/common/mod.rs); crates/tilr/tests/ run `tilr` against the `tilrd` built next to it.
