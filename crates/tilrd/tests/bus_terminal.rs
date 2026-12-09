@@ -6,6 +6,9 @@
 //!
 //! Each change appends its tests as one block at the end of this file.
 
+#[path = "common/cdn.rs"]
+#[allow(dead_code, reason = "this test only needs the recording CDN")]
+mod cdn;
 mod common;
 
 use std::collections::HashSet;
@@ -2100,6 +2103,33 @@ mod services {
             "{:?}",
             String::from_utf8_lossy(&version.stdout)
         );
+    }
+
+    /// `server.command update` reads the `--config` file, not the inherited
+    /// `TILR_CONFIG`, as `tilr update` does on `tilr.v1`.
+    #[tokio::test]
+    async fn server_command_update_uses_the_server_config_path() {
+        let scratch = common::bus_rights::Scratch(common::Server::scratch_dir());
+        let config = scratch.0.join("custom server.toml");
+        std::fs::write(&config, "update_channel = \"beta\"\n").unwrap();
+        let inherited = scratch.0.join("inherited.toml");
+        std::fs::write(&inherited, "update_channel = \"stable\"\n").unwrap();
+        let server = BusServer::start(BusOptions {
+            args: vec!["--config".into(), config.display().to_string()],
+            env: vec![("TILR_CONFIG".into(), inherited.display().to_string())],
+            ..Default::default()
+        });
+        let (url, requests) = cdn::serve_files_with_requests(scratch.0.join("empty-cdn"));
+        let owner = server.owner().await;
+        let command = CommandRequest {
+            argv: vec!["update".into(), "--cdn".into(), url],
+            ..Default::default()
+        };
+        let update = ran(stream_all(&owner, "server.command", &command, 0).await);
+        assert_ne!(update.exit.code, 0, "the CDN has no releases");
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(requests[0].ends_with("/beta"), "{requests:?}");
     }
 
     #[tokio::test]

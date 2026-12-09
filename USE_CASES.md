@@ -236,6 +236,13 @@ Cloud repository.
 | † Starting `cloudflared` panics (failpoint `spawn-unblocked`): the next reload is not held up by it and goes through; the successor starts its own | `a_panic_starting_cloudflared_does_not_hold_up_the_next_reload` |
 | Unit: only a process running this runtime directory's `config.yml` is taken for a leftover `cloudflared` (`src/cloud.rs`) | `cloud::tests::only_a_process_running_this_configuration_is_taken_for_a_leftover` |
 
+## Client liveness with controlled time — `src/supervisor.rs`
+
+| Use case | Test |
+|---|---|
+| A client still sends (its own `Ping`s) but no longer hears the server: it does not read and does not answer the server's pings (the direction to the client is cut); the server drops it as unresponsive, not as silent | `a_client_that_still_sends_but_no_longer_hears_the_server_is_dropped` |
+| A client's Ping sender stalls for one full timeout and the server drops it as silent | `a_client_whose_ping_sender_stalls_is_dropped_as_silent` |
+
 ## Reconnecting — `tests/reconnect.rs`
 
 | Use case | Test |
@@ -249,7 +256,6 @@ Cloud repository.
 | Dropping a read-pause handle without resume fails the next read | `a_dropped_read_pause_fails_the_next_read` |
 | Many reconnects leave no "ghost" viewers | `many_reconnects_leave_no_viewers_behind` |
 | A client vanished silently (connection open, no answer to pings): the server drops it on its own, the others get an updated list; once back, the client reconnects to its pane | `a_client_that_vanishes_without_closing_is_dropped` |
-| A client still sends (its own `Ping`s) but no longer hears the server: it does not read and does not answer the server's pings (the direction to the client is cut); the server drops it as unresponsive, not as silent | `a_client_that_still_sends_but_no_longer_hears_the_server_is_dropped` |
 | A client is silent but still there (answers pings): the connection stays | `an_idle_client_that_is_still_there_stays_connected` |
 | With `--client-timeout 0` silent clients are not dropped | `a_silent_client_is_kept_when_the_timeout_is_off` |
 | The server vanished silently: the client sends `Ping`, no `Pong` comes back, and the client sees it; the server comes back to life and the answer arrives | `a_client_can_tell_that_the_server_vanished_without_closing` |
@@ -372,6 +378,7 @@ state format; platforms other than `linux-aarch64`.
 | Reload on a signal: the shell is the same, the screen intact, the server keeps running | `panes_survive_a_reload_asked_for_with_a_signal` |
 | Replacing the executable keeps the connection until an explicit reload request; the shells survive | `replacement_waits_for_an_explicit_request_and_keeps_the_shells` |
 | Explicit reload selects only its installation, including TCP-only servers, renamed binaries and paths with spaces; Linux needs no ps | `an_explicit_request_selects_only_its_installation_without_a_socket` |
+| Explicit reload from another working directory reaches a server started by a relative path (`./tilrd`) | `an_explicit_request_from_another_directory_reaches_a_server_started_by_a_relative_path` |
 | Explicit reload with no server starts nothing, including on Linux without ps | `an_explicit_request_with_no_server_starts_nothing` |
 | The obsolete auto-reload option is rejected | `the_obsolete_auto_reload_option_is_rejected` |
 | A broken new executable: no reload, the server carries on with the old code | `a_broken_executable_is_not_reloaded_into` |
@@ -454,7 +461,7 @@ through the server's socket.
 | A client that answers only the latest of the pings it has read (as RFC 6455 allows), with `--client-timeout 1` so liveness pings come between the bulk window's marks: a 16 MiB file still arrives whole, the bulk window does not stall | `a_client_answering_only_the_latest_ping_gets_the_whole_file` |
 | A directory is created; renaming a file and a directory, over an existing one: refused; deleting a link does not touch its target; a non-empty directory is deleted only with `recursive` | `directories_are_made_entries_renamed_and_deleted` |
 | Watching a directory: creation, change and deletion arrive as `FsChanged`; a save through the protocol is one change of the file, the temporary file is not seen; subdirectories are not watched; after `FsUnwatch` no changes | `a_watched_directory_reports_what_changes_in_it` |
-| A watched save is held after its durable rename until the watcher queues MODIFY: the test retains that notification while awaiting the later write acknowledgement | `a_watched_save_can_be_reported_before_its_ack` (`failpoints`) |
+| A watched save's `FsChanged` MODIFY and its write acknowledgement may arrive in either order, the change even before the acknowledgement: the client receives both | `a_watched_save_can_be_reported_before_its_ack` (`failpoints`) |
 | Nothing outside `roots`: `..`, a link leading out (listing, reading, writing, watching), a foreign path: "outside", not even existence outside is revealed; a root cannot be deleted or moved; a link inside itself can | `nothing_outside_the_shared_directories_is_served` |
 | `readonly = true`: looking and reading are allowed; write, mkdir, rename, delete are refused, nothing changes on disk | `a_read_only_server_shows_files_but_changes_nothing` |
 | `--no-files` and `[files] enabled = false`: no feature, `fs_max_bytes` 0, requests get no answer and have no effect, the connection is alive | `files_can_be_turned_off` |
@@ -567,7 +574,8 @@ pane process. The server's counters are at `GET /metrics`.
 | Test-process panic (including before startup output is parsed), SIGTERM and forced timeout stop owned supervisors, panes and shells, for original and copied executables | `cleanup_stand::owned_servers_exit_after_panic_signal_and_timeout` |
 | A panicking client test stops its copied daemon even after its command socket is removed | `client::a_panicking_test_stops_its_copied_daemon_without_a_command_socket` |
 | Dropping a live terminal client, normally or during panic, terminates and reaps it | `client::terminal_drop_reaps_its_client_even_during_panic` |
-| An executed child inherits no extra tty descriptors while another test terminal exists | `client::terminal_children_do_not_inherit_pty_descriptors` |
+| An executed child inherits no extra tty descriptors while another test PTY is open | `client::terminal_children_do_not_inherit_pty_descriptors` |
+| A hung descriptor probe is killed and reaped at its deadline, with its output preserved | `client::hung_pty_descriptor_probe_is_killed_and_reaped` |
 
 ## Not covered
 

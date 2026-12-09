@@ -64,6 +64,8 @@ pub struct Core {
     /// The panes' environment of the server (its sockets, the clipboard shims, the
     /// agent directory), which the holder of `pane` gets in `TILR_PANES_ENV`.
     pub pane_env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    /// The configuration file the server was started with (`--config`).
+    pub config_path: Option<std::path::PathBuf>,
 }
 
 /// The features a server can be run without (B14), as `server.info.features` names

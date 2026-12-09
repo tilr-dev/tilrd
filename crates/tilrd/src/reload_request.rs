@@ -179,6 +179,14 @@ fn process(pid: i32) -> Option<(PathBuf, Vec<OsString>)> {
     let rest = bytes.get(4..)?;
     let end = rest.iter().position(|byte| *byte == 0)?;
     let image = PathBuf::from(OsString::from_vec(rest[..end].to_vec()));
+    // This is the path given to exec: `./tilrd` for a server started from
+    // its installation folder. It is relative to that server's working
+    // directory, which the server never changes, not to the caller's.
+    let image = if image.is_relative() {
+        working_directory(pid)?.join(image)
+    } else {
+        image
+    };
     let rest = &rest[end..];
     let start = rest.iter().position(|byte| *byte != 0)?;
     let args = rest[start..]
@@ -187,6 +195,35 @@ fn process(pid: i32) -> Option<(PathBuf, Vec<OsString>)> {
         .map(|arg| OsString::from_vec(arg.to_vec()))
         .collect();
     Some((image, args))
+}
+
+#[cfg(target_os = "macos")]
+fn working_directory(pid: i32) -> Option<PathBuf> {
+    // SAFETY: proc_vnodepathinfo is plain data; all zeroes is a valid value.
+    let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as libc::c_int;
+    // SAFETY: info is valid for writes of size bytes.
+    let filled = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    if filled != size {
+        return None;
+    }
+    let path: Vec<u8> = info
+        .pvi_cdir
+        .vip_path
+        .as_flattened()
+        .iter()
+        .take_while(|byte| **byte != 0)
+        .map(|byte| *byte as u8)
+        .collect();
+    (!path.is_empty()).then(|| PathBuf::from(OsString::from_vec(path)))
 }
 
 #[cfg(test)]

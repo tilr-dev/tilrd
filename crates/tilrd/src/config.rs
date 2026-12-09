@@ -58,6 +58,9 @@ pub fn server_file() -> Option<&'static Path> {
     SERVER_FILE.get().map(PathBuf::as_path)
 }
 
+/// Names an explicit server configuration file.
+pub const CONFIG_ENV: &str = "TILR_CONFIG";
+
 /// Browser origins allowed when neither the file nor the command line says:
 /// the Tilr app's page (`tilr://app`), its terminal app (`tilr://tilr`), and
 /// the web client's dev origins.

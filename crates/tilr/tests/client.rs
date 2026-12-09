@@ -902,54 +902,59 @@ impl Drop for Terminal {
     }
 }
 
+fn open_test_pty() -> (OwnedFd, std::fs::File) {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // Allocate close-on-exec atomically: another test may fork at any point.
+    // SAFETY: posix_openpt takes flags only and returns a new owned fd.
+    let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+    assert!(master >= 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: master is a newly allocated descriptor.
+    let master = unsafe { OwnedFd::from_raw_fd(master) };
+    // SAFETY: grantpt/unlockpt operate on our owned PTY master.
+    assert_eq!(unsafe { libc::grantpt(master.as_raw_fd()) }, 0);
+    assert_eq!(unsafe { libc::unlockpt(master.as_raw_fd()) }, 0);
+    let mut name = [0 as libc::c_char; 128];
+    #[cfg(target_os = "macos")]
+    // SAFETY: TIOCPTYGNAME writes at most 128 bytes to the supplied buffer.
+    let named = unsafe {
+        libc::ioctl(
+            master.as_raw_fd(),
+            libc::TIOCPTYGNAME as _,
+            name.as_mut_ptr(),
+        )
+    };
+    #[cfg(target_os = "linux")]
+    // SAFETY: name is a writable buffer with the given size.
+    let named = unsafe { libc::ptsname_r(master.as_raw_fd(), name.as_mut_ptr(), name.len()) };
+    assert_eq!(named, 0);
+    // SAFETY: the successful name query wrote a NUL-terminated path.
+    let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+    use std::os::unix::ffi::OsStrExt;
+    // Rust's file opens set CLOEXEC atomically, including for the slave.
+    let slave = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(std::ffi::OsStr::from_bytes(name.to_bytes()))
+        .unwrap();
+    let size = libc::winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: ioctl reads a valid winsize on our PTY.
+    assert_eq!(
+        unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &size) },
+        0
+    );
+    (master, slave)
+}
+
 impl Terminal {
     fn spawn(mut command: Command) -> Self {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        // Allocate close-on-exec atomically: another test may fork at any point.
-        // SAFETY: posix_openpt takes flags only and returns a new owned fd.
-        let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
-        assert!(master >= 0, "{}", std::io::Error::last_os_error());
-        // SAFETY: master is a newly allocated descriptor.
-        let master = unsafe { OwnedFd::from_raw_fd(master) };
-        // SAFETY: grantpt/unlockpt operate on our owned PTY master.
-        assert_eq!(unsafe { libc::grantpt(master.as_raw_fd()) }, 0);
-        assert_eq!(unsafe { libc::unlockpt(master.as_raw_fd()) }, 0);
-        let mut name = [0 as libc::c_char; 128];
-        #[cfg(target_os = "macos")]
-        // SAFETY: TIOCPTYGNAME writes at most 128 bytes to the supplied buffer.
-        let named = unsafe {
-            libc::ioctl(
-                master.as_raw_fd(),
-                libc::TIOCPTYGNAME as _,
-                name.as_mut_ptr(),
-            )
-        };
-        #[cfg(target_os = "linux")]
-        // SAFETY: name is a writable buffer with the given size.
-        let named = unsafe { libc::ptsname_r(master.as_raw_fd(), name.as_mut_ptr(), name.len()) };
-        assert_eq!(named, 0);
-        // SAFETY: the successful name query wrote a NUL-terminated path.
-        let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
-        use std::os::unix::ffi::OsStrExt;
-        // Rust's file opens set CLOEXEC atomically, including for the slave.
-        let slave = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOCTTY)
-            .open(std::ffi::OsStr::from_bytes(name.to_bytes()))
-            .unwrap();
-        let size = libc::winsize {
-            ws_row: 24,
-            ws_col: 80,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        // SAFETY: ioctl reads a valid winsize on our PTY.
-        assert_eq!(
-            unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &size) },
-            0
-        );
+        let (master, slave) = open_test_pty();
         command
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
@@ -1501,12 +1506,76 @@ fn terminal_drop_reaps_its_client_even_during_panic() {
     }
 }
 
+fn wait_for_probe_exit(child: &mut std::process::Child, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::park_timeout(remaining.min(Duration::from_millis(10)));
+    }
+}
+
+fn read_probe_output(mut pipe: impl Read + AsRawFd) -> Vec<u8> {
+    let fd = pipe.as_raw_fd();
+    // SAFETY: both fcntl calls operate on the pipe owned by this function.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    assert_ne!(flags, -1, "{}", std::io::Error::last_os_error());
+    assert_eq!(
+        unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    let mut bytes = Vec::new();
+    if let Err(error) = pipe.read_to_end(&mut bytes) {
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock, "{error}");
+    }
+    bytes
+}
+
+fn finish_probe(mut child: std::process::Child, timeout: Duration) -> (bool, Output) {
+    let timed_out = !wait_for_probe_exit(&mut child, timeout);
+    if timed_out {
+        // SAFETY: the probe owns a private process group, and its leader has
+        // not been reaped. Kill the group before releasing that PID.
+        let result = unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+        if result == -1 {
+            let error = std::io::Error::last_os_error();
+            assert_eq!(
+                error.raw_os_error(),
+                Some(libc::ESRCH),
+                "kill probe: {error}"
+            );
+        }
+        assert!(
+            wait_for_probe_exit(&mut child, Duration::from_secs(2)),
+            "probe did not exit after SIGKILL"
+        );
+    }
+    // try_wait has reaped the probe, so all of its output is available.
+    // Avoid waiting for EOF: on macOS, a concurrent fork can inherit a pipe
+    // writer before Rust sets CLOEXEC.
+    let output = Output {
+        status: child.wait().unwrap(),
+        stdout: read_probe_output(child.stdout.take().unwrap()),
+        stderr: read_probe_output(child.stderr.take().unwrap()),
+    };
+    (timed_out, output)
+}
+
 // @spec test-client-lifetime/test-owned-client-lifetime
 #[test]
 fn terminal_children_do_not_inherit_pty_descriptors() {
-    let machine = Machine::new();
-    let server = FakeServer::start(vec![Serve::Fully]);
-    let mut other = attach_to_fake(&machine, &server);
+    // Keep both sets of descriptors live across exec, as when another test
+    // terminal exists. A probe with a controlling terminal can hang on exit
+    // on macOS if it inherits its own master.
+    let _other_pty = open_test_pty();
+    let _probe_pty = open_test_pty();
     let mut command = Command::new("/bin/sh");
     command.args([
         "-c",
@@ -1515,12 +1584,58 @@ case "$fd" in /dev/fd/[012]) continue ;; esac
 if test -t "${fd##*/}"; then echo "inherited tty: $fd"; exit 1; fi
 done"#,
     ]);
-    let mut probe = Terminal::spawn(command);
-    let status = probe.child.wait().unwrap();
-    probe.read();
-    other.child.kill().unwrap();
-    other.child.wait().unwrap();
-    assert!(status.success(), "{}", probe.seen);
+    let probe = command
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (timed_out, output) = finish_probe(probe, Duration::from_secs(5));
+    assert!(
+        !timed_out && output.status.success(),
+        "PTY descriptor probe {}: {}{}",
+        if timed_out { "timed out" } else { "failed" },
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[test]
+fn hung_pty_descriptor_probe_is_killed_and_reaped() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let probe = Command::new("/bin/sh")
+        .args(["-c", "printf 'probe ready\n'; IFS= read -r line"])
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = probe.id() as libc::pid_t;
+    let mut ready = libc::pollfd {
+        fd: probe.stdout.as_ref().unwrap().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll is given one initialized descriptor owned by the probe handle.
+    let polled = unsafe { libc::poll(&raw mut ready, 1, 5000) };
+    // Keep the stdin writer in Child so the read cannot complete before SIGKILL.
+    let (timed_out, output) = finish_probe(probe, Duration::from_millis(100));
+    assert_eq!(polled, 1, "probe never became ready: {output:?}");
+    assert!(timed_out, "probe exited before its deadline: {output:?}");
+    assert_eq!(output.stdout, b"probe ready\n");
+    assert_eq!(output.status.signal(), Some(libc::SIGKILL));
+
+    let mut status = 0;
+    // SAFETY: waitpid writes to a valid status pointer for this exact child PID.
+    let waited = unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) };
+    assert_eq!(
+        (waited, std::io::Error::last_os_error().raw_os_error()),
+        (-1, Some(libc::ECHILD)),
+        "probe was not reaped"
+    );
 }
 
 // @spec protocol/input-delivery-identities-have-a-bounded-lifetime

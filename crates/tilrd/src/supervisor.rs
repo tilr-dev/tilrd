@@ -238,6 +238,7 @@ pub struct Options {
     pub local: Option<LocalOptions>,
     pub allow_origins: Vec<String>,
     pub update_channel: crate::update::Channel,
+    pub config_path: Option<PathBuf>,
     /// Ask every client for the access token.
     pub auth: bool,
     /// The `cloudflared` to run for a tunnel.
@@ -508,6 +509,7 @@ pub fn run(options: Options) -> Result<()> {
             let core = bus::Core {
                 supervisor: bus::SupervisorHandle::new(events_tx.clone()),
                 broker: broker.clone(),
+                config_path: options.config_path.clone(),
                 features: bus::core::Features {
                     clipboard: clipboard.is_some(),
                     files: files.is_some(),
@@ -564,6 +566,7 @@ pub fn run(options: Options) -> Result<()> {
                 clients: HashMap::new(),
                 server_id,
                 update_channel: options.update_channel,
+                config_path: options.config_path,
                 token,
                 tunnel,
                 clipboard,
@@ -1127,6 +1130,24 @@ async fn serve_websocket<S>(
     if !local {
         limit_unsent(socket);
     }
+    serve_main_websocket(connection, ws, client_timeout, shared_metrics, events).await;
+}
+
+async fn serve_main_websocket<S>(
+    connection: Connection,
+    ws: tokio_tungstenite::WebSocketStream<S>,
+    client_timeout: Option<Duration>,
+    shared_metrics: Arc<metrics::Shared>,
+    events: mpsc::UnboundedSender<Event>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Connection {
+        id,
+        peer: addr,
+        local,
+        socket,
+    } = connection;
     let (mut sink, mut source) = ws.split();
     let (tx, mut outbox) = outbox::channel();
     let (closer, mut closing) = mpsc::unbounded_channel();
@@ -1602,6 +1623,7 @@ pub(crate) struct Supervisor {
     clients: HashMap<ClientId, Client>,
     server_id: Uuid,
     update_channel: crate::update::Channel,
+    config_path: Option<PathBuf>,
     /// What a client must present in `Hello`. `None`: nothing.
     token: Option<String>,
     /// The tunnel of a server linked to tilr Cloud.
@@ -2304,6 +2326,7 @@ impl Supervisor {
                     };
                     return self.send(client_id, server_message::Msg::ExecStarted(refused));
                 };
+                let config_path = exec::update_config(&start.argv, self.config_path.as_deref());
                 let mut argv = vec![crate::exe().to_string_lossy().into_owned()];
                 argv.extend(start.argv);
                 let start = tilr_proto::ExecStart { argv, ..start };
@@ -2312,6 +2335,7 @@ impl Supervisor {
                     &client.client_id,
                     &client.tx,
                     Msg::ExecStart(start),
+                    config_path,
                 ) {
                     self.send(client_id, reply);
                 }
@@ -2333,7 +2357,8 @@ impl Supervisor {
                 else {
                     return tracing::debug!(client = client_id, "exec request while exec is off");
                 };
-                if let Some(reply) = execs.on_message(client_id, &client.client_id, &client.tx, msg)
+                if let Some(reply) =
+                    execs.on_message(client_id, &client.client_id, &client.tx, msg, None)
                 {
                     self.send(client_id, reply);
                 }
@@ -2762,6 +2787,157 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A supervisor with no listener, pane provider or features: the liveness of
+    /// a `tilr.v1` connection needs none of them.
+    fn test_supervisor(events: mpsc::UnboundedSender<Event>) -> Supervisor {
+        Supervisor {
+            events,
+            listener: None,
+            local: None,
+            clients: HashMap::new(),
+            server_id: Uuid::new_v4(),
+            update_channel: crate::update::Channel::default(),
+            config_path: None,
+            token: None,
+            tunnel: cloud::Tunnel::off(),
+            clipboard: None,
+            files: None,
+            host_events: false,
+            agent: None,
+            execs: None,
+            exec: false,
+            metrics: Arc::default(),
+            next_client_id: Arc::new(AtomicU64::new(3)),
+            copies: HashMap::new(),
+            last_copy: 0,
+            bus: bus::core::CoreState::default(),
+            forwarding: bus::forward::Table::default(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_still_sends_but_no_longer_hears_the_server_is_dropped() {
+        check_unread_client(10, ClientDrop::NoPong).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_whose_ping_sender_stalls_is_dropped_as_silent() {
+        check_unread_client(1, ClientDrop::Silent).await;
+    }
+
+    async fn check_unread_client(pings: u32, expected: ClientDrop) {
+        use tokio::time::{advance, timeout};
+        use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+        use tracing::instrument::WithSubscriber;
+
+        let client_timeout = Duration::from_secs(1);
+        let ping_interval = Duration::from_millis(100);
+        let wait_limit = Duration::from_secs(2);
+        let (events, mut incoming) = mpsc::unbounded_channel();
+        let mut supervisor = test_supervisor(events.clone());
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let mut client = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        let connection = tokio::spawn(serve_main_websocket(
+            Connection {
+                id: 2,
+                peer: Peer::Unix(None),
+                local: true,
+                socket: -1,
+            },
+            server,
+            Some(client_timeout),
+            Arc::clone(&supervisor.metrics),
+            events,
+        ));
+        let connected = timeout(wait_limit, incoming.recv()).await.unwrap().unwrap();
+        assert!(matches!(connected, Event::ClientConnected { id: 2, .. }));
+        supervisor.on_event(connected).await;
+        supervisor.clients.get_mut(&2).unwrap().greeted = true;
+
+        // A stall is one Ping followed by a full second without traffic.
+        // Otherwise each receipt proves that the reader updated its last-heard
+        // time before the test advances again. The client never reads or pongs.
+        for nonce in 0..pings {
+            let packet = tilr_proto::encode(&ClientMessage::from(Msg::Ping(tilr_proto::Ping {
+                nonce: u64::from(nonce),
+            })));
+            let event = timeout(wait_limit, async {
+                client.send(Message::Binary(packet.clone())).await.unwrap();
+                incoming.recv().await.unwrap()
+            })
+            .await
+            .expect("client Ping did not reach the server");
+            assert!(
+                matches!(&event, Event::ClientPacket { id: 2, packet: got, .. } if *got == packet)
+            );
+            supervisor.on_event(event).await;
+            if nonce + 1 < pings {
+                advance(ping_interval).await;
+            }
+        }
+        advance(client_timeout - ping_interval * (pings - 1)).await;
+        let gone = timeout(wait_limit, incoming.recv())
+            .await
+            .expect("client was not dropped")
+            .unwrap();
+        match gone {
+            Event::ClientGone { id: 2, why } => assert_eq!(why, Some(expected)),
+            _ => panic!("expected client 2 to be dropped"),
+        }
+        let log = LivenessLog::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        supervisor.on_event(gone).with_subscriber(subscriber).await;
+        let entries = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            entries.contains("client stopped answering pings"),
+            expected == ClientDrop::NoPong
+        );
+        assert_eq!(
+            entries.contains("client went silent"),
+            expected == ClientDrop::Silent
+        );
+
+        assert!(!supervisor.clients.contains_key(&2), "client 2 is still listed");
+
+        // Observe the close only after the outcome is fixed. No read can
+        // answer a server Ping while liveness is still being decided.
+        timeout(wait_limit, async {
+            loop {
+                match client.next().await.unwrap().unwrap() {
+                    Message::Close(Some(frame)) => {
+                        assert_eq!(u16::from(frame.code), close::TIMEOUT);
+                        assert_eq!(frame.reason, close::TIMEOUT_REASON);
+                        client.flush().await.unwrap();
+                        break;
+                    }
+                    Message::Ping(_) | Message::Binary(_) => {}
+                    other => panic!("unexpected message before timeout close: {other:?}"),
+                }
+            }
+            connection.await.unwrap();
+        })
+        .await
+        .expect("timeout close handshake did not finish");
+    }
+
+    #[derive(Clone, Default)]
+    struct LivenessLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LivenessLog {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 
     #[test]
     fn a_client_is_judged_silent_or_deaf_by_what_it_sends_and_answers() {

@@ -1,6 +1,9 @@
 //! Use cases: the Unix socket for local clients (`tilr`): private to the
 //! user, one server per socket, what is found at its path, reloads.
 
+#[path = "common/cdn.rs"]
+#[allow(dead_code, reason = "this test only needs the recording CDN")]
+mod cdn;
 mod common;
 
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -796,6 +799,48 @@ async fn server_commands_run_for_local_clients_only() {
         "{}",
         started.error
     );
+}
+
+#[tokio::test]
+async fn server_update_uses_the_server_config_path() {
+    let scratch = Scratch::new();
+    let config = scratch.0.join("custom server.toml");
+    std::fs::write(&config, "update_channel = \"beta\"\n").unwrap();
+    let inherited = scratch.0.join("inherited.toml");
+    std::fs::write(&inherited, "update_channel = \"stable\"\n").unwrap();
+    let mut daemon = Daemon::spawn_env(
+        Path::new(env!("CARGO_BIN_EXE_tilrd")),
+        &scratch.0,
+        &["--no-listen", "--config", config.to_str().unwrap()],
+        &[("TILR_CONFIG", &inherited)],
+    );
+    daemon.wait_ready();
+
+    let (url, requests) = cdn::serve_files_with_requests(scratch.0.join("empty-cdn"));
+    let mut ws = connect(&daemon.socket).await;
+    send(
+        &mut ws,
+        Msg::ExecStart(tilr_proto::ExecStart {
+            request_id: 1,
+            argv: vec!["update".into(), "--cdn".into(), url],
+            server_command: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    loop {
+        match next(&mut ws).await.expect("connection") {
+            server_message::Msg::ExecStarted(started) => assert_eq!(started.error, ""),
+            server_message::Msg::ExecExit(exit) => {
+                assert_ne!(exit.code, 0, "the CDN has no releases");
+                break;
+            }
+            _ => {}
+        }
+    }
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(requests[0].ends_with("/beta"), "{requests:?}");
 }
 
 /// An executable that reads the state but not the socket (no `unix-socket

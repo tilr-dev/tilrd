@@ -8,6 +8,8 @@
 //! stream it as `exec.run` does (`super::exec::stream_exec`). `server.update`
 //! is `tilrd update`, which reloads the server once it installed a release.
 
+use std::path::Path;
+
 use tilr_bus::bus::Lane;
 use tilr_bus::server::{
     CommandRequest, InfoReply, InfoRequest, ReloadReply, ReloadRequest, UpdateRequest,
@@ -20,7 +22,7 @@ use super::{Core, Registry};
 use crate::bus::authz::{AuthzRequest, ForCall};
 use crate::bus::identity::{CallCtx, Identity, Transport};
 use crate::bus::streams::NativeMethod;
-use crate::exec::Program;
+use crate::exec::{Program, update_config};
 use crate::supervisor::{
     Event, FEATURE_AGENT, FEATURE_CLIPBOARD, FEATURE_EXEC, FEATURE_FILES, FEATURE_HOST_EVENTS,
     Supervisor,
@@ -74,6 +76,7 @@ pub fn register(registry: &mut Registry, core: &Core) {
                 }
                 let program = Program {
                     argv: vec![exe(), "update".into()],
+                    server_config: core.config_path.clone(),
                     ..Program::default()
                 };
                 super::exec::stream_exec(core, ctx, program, out).await;
@@ -100,10 +103,13 @@ pub fn register(registry: &mut Registry, core: &Core) {
                         "server commands are taken on the Unix socket only",
                     ));
                 }
+                let server_config = update_config(&request.argv, core.config_path.as_deref())
+                    .map(Path::to_path_buf);
                 let mut argv = vec![exe()];
                 argv.extend(request.argv);
                 let program = Program {
                     argv,
+                    server_config,
                     cwd: request.cwd,
                     env: request.env,
                     stdin: request.stdin,
