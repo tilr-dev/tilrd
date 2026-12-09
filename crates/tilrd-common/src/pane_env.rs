@@ -49,6 +49,12 @@ pub const INSTANCE_ENV: [&str; 6] = [
     tilr_bus::env::BUS_TOKEN,
 ];
 
+/// Set by a reloading pane provider on the exec into its successor, to its own
+/// pid: only a provider that has it may take `panes-<pid>.state`. One started
+/// afresh with the pid of a provider that died between writing that file and
+/// its exec removes the file instead of taking descriptors that are not its own.
+pub const PANES_RESUME_ENV: &str = "TILR_PANES_RESUME";
+
 /// Largest packet either side of a pane link takes.
 pub const MAX_PACKET: usize = 64 << 20;
 

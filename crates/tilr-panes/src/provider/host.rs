@@ -724,6 +724,7 @@ fn start_pane_process(
     for name in tilrd_common::pane_env::INSTANCE_ENV {
         cmd.env_remove(name);
     }
+    cmd.env_remove(tilrd_common::pane_env::PANES_RESUME_ENV);
     cmd.envs(env.iter().map(|(name, value)| (name, value)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

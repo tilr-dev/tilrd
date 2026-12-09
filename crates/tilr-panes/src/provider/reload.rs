@@ -19,6 +19,7 @@ use anyhow::{Context, Result, bail};
 use bytes::{Bytes, BytesMut};
 use prost::Message;
 use tilr_proto::{DeliveredInput, PaneInfo, PaneState, PanesState, ProvidedPane};
+use tilrd_common::pane_env::PANES_RESUME_ENV;
 use tilrd_common::{paths, reload};
 use tokio::net::unix::pipe;
 use tokio::sync::mpsc;
@@ -45,7 +46,32 @@ fn check_path() -> PathBuf {
 /// The state the previous provider left for this one; `None` if this process
 /// was not exec'd by one.
 pub fn take_state() -> Result<Option<PanesState>> {
-    reload::take_file(&state_path())?
+    take_state_at(
+        &state_path(),
+        std::env::var_os(PANES_RESUME_ENV).as_deref(),
+        std::process::id(),
+    )
+}
+
+/// The state at `path`, if `marker` (`TILR_PANES_RESUME`) says this process
+/// `pid` was exec'd by a provider that left it. Without the marker the process
+/// starts afresh, and a file there is a stale one of a provider with the same
+/// pid that died before its exec: removed, not taken.
+fn take_state_at(
+    path: &Path,
+    marker: Option<&std::ffi::OsStr>,
+    pid: u32,
+) -> Result<Option<PanesState>> {
+    if marker != Some(std::ffi::OsStr::new(&pid.to_string())) {
+        if std::fs::remove_file(path).is_ok() {
+            tracing::warn!(
+                "removed {}: left by a pane provider that did not exec",
+                path.display()
+            );
+        }
+        return Ok(None);
+    }
+    reload::take_file(path)?
         .map(|bytes| decode(&bytes))
         .transpose()
 }
@@ -446,6 +472,7 @@ fn exec_successor(h: &Host, panes: &[(PaneId, pipe::Sender, Detached)]) -> anyho
             };
             let mut command = std::process::Command::new(&program);
             command.args(std::env::args_os().skip(1));
+            command.env(PANES_RESUME_ENV, std::process::id().to_string());
             reload::hold_signals(&mut command);
             let err = match reload::hold_everywhere() {
                 Ok(()) => {
@@ -463,4 +490,43 @@ fn exec_successor(h: &Host, panes: &[(PaneId, pipe::Sender, Detached)]) -> anyho
     let _ = set_inheritable(false);
     let _ = std::fs::remove_file(file);
     err
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state_file(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("tilr-panes-state-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("panes-42.state");
+        let state = PanesState {
+            format: reload::PANES_STATE_FORMAT,
+            last_offer: 7,
+            ..PanesState::default()
+        };
+        std::fs::write(&path, state.encode_to_vec()).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_provider_started_afresh_removes_a_stale_state_file_of_its_pid() {
+        let path = state_file("stale");
+        assert!(take_state_at(&path, None, 42).unwrap().is_none());
+        assert!(!path.exists(), "the stale file is removed");
+        let path = state_file("other");
+        let other = std::ffi::OsStr::new("41");
+        assert!(take_state_at(&path, Some(other), 42).unwrap().is_none());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_provider_execd_by_its_predecessor_takes_its_state() {
+        let path = state_file("ours");
+        let marker = std::ffi::OsStr::new("42");
+        let state = take_state_at(&path, Some(marker), 42).unwrap().unwrap();
+        assert_eq!(state.last_offer, 7);
+        assert!(!path.exists(), "taken once");
+    }
 }

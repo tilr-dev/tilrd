@@ -554,6 +554,16 @@ Told `reloading` by the server, the pane provider SHALL check the executable on 
 - **WHEN** the pane provider's successor check fails during a reload of the server
 - **THEN** the pane provider says `Hello` again, the log says why, and its panes keep their shells
 
+### Requirement: Only a pane provider exec'd by its predecessor takes its state
+**ID**: reload-only-a-pane-provider-exec-d-by-its-predecessor-takes-its-state
+A reloading pane provider SHALL exec its successor with `TILR_PANES_RESUME` set to its pid, and a provider SHALL take `panes-<pid>.state` only when that variable names its own pid; one started afresh SHALL remove a file there (left by a provider with the same pid that died before its exec) without taking its descriptors. No pane SHALL get the variable.
+
+**Verified by**: `provider::reload::tests::a_provider_started_afresh_removes_a_stale_state_file_of_its_pid` and `provider::reload::tests::a_provider_execd_by_its_predecessor_takes_its_state` (`crates/tilr-panes/src/provider/reload.rs`).
+
+#### Scenario: A stale state file
+- **WHEN** a pane provider starts afresh and `panes-<its pid>.state` exists
+- **THEN** it removes the file and starts with no panes
+
 ## Notes
 
 - Write-whole state files and the write sweep have no cargo integration test; they are covered by itests UC-064 / UC-065 and by unit tests in `crates/tilrd-common/src/reload.rs` (`a_state_file_is_replaced_whole_and_nothing_else_is_left`, `a_state_file_that_cannot_be_written_leaves_nothing_behind`).
