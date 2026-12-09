@@ -38,6 +38,7 @@ use super::streams::NativeMethod;
 /// instances).
 pub fn register(registry: &mut Registry, core: &Core) {
     let runner = runner::start(core);
+    registry.ready(runner.builtin_ready());
     let broker = core.broker.clone();
     macro_rules! method {
         ($name:expr, $handler:ident) => {{

@@ -395,6 +395,40 @@ impl Runner {
         self.install_adopting(config, adopted);
     }
 
+    /// Wait until the built-in pane provider said `Hello`, for at most the Hello limit
+    /// of an instance; at once when it is not wanted. The server takes clients after
+    /// this, so a client's first `pane.*` finds the panes served (D9).
+    pub fn builtin_ready(&self) -> impl Future<Output = ()> + Send + 'static {
+        let waiting = {
+            let table = self.table();
+            table
+                .instances
+                .get(config::BUILTIN_PANES)
+                .filter(|entry| entry.wanted && entry.spec.module == config::BUILTIN_PANES_MODULE)
+                .and_then(|entry| entry.life.as_ref())
+                .and_then(|life| {
+                    let (tx, rx) = oneshot::channel();
+                    life.send(Cmd::Wait(tx)).ok().map(|()| rx)
+                })
+        };
+        async move {
+            let Some(waiting) = waiting else { return };
+            let limit = process_hello_limit();
+            match tokio::time::timeout(limit, waiting).await {
+                Ok(Ok(Ok(_))) => {}
+                Ok(Ok(Err(err))) => {
+                    tracing::warn!(target: "tilrd::bus", "taking clients without the pane provider: {err}");
+                }
+                Ok(Err(_)) => {
+                    tracing::warn!(target: "tilrd::bus", "taking clients without the pane provider: it was stopped");
+                }
+                Err(_) => {
+                    tracing::warn!(target: "tilrd::bus", "taking clients without the pane provider: no Hello within {limit:?}");
+                }
+            }
+        }
+    }
+
     /// Take `config` as the first and start its `autostart` instances.
     pub fn install(&self, config: BusConfig) {
         self.install_adopting(config, Vec::new());

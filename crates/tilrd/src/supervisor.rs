@@ -585,26 +585,6 @@ pub fn run(options: Options) -> Result<()> {
                 socks: options.socks,
                 bus: broker.clone(),
             });
-            if let Some(listener) = &listener {
-                tokio::spawn(accept_loop(
-                    Arc::clone(listener),
-                    Arc::clone(&door),
-                    options.client_timeout,
-                    Arc::clone(&shared_metrics),
-                    Arc::clone(&next_client_id),
-                    events_tx.clone(),
-                ));
-            }
-            if let Some(local) = &local {
-                tokio::spawn(accept_local(
-                    Arc::clone(&local.listener),
-                    door,
-                    options.client_timeout,
-                    Arc::clone(&shared_metrics),
-                    Arc::clone(&next_client_id),
-                    events_tx.clone(),
-                ));
-            }
             tokio::spawn(lag_ticks(events_tx.clone()));
             // The handlers are in place before anything else can happen;
             // then come the signals held across the exec that started this
@@ -725,8 +705,33 @@ pub fn run(options: Options) -> Result<()> {
                     env
                 },
             };
-            let (methods, observers) = bus::core::registry(&core).into_parts();
+            let mut registry = bus::core::registry(&core);
+            let ready = registry.take_ready();
+            let (methods, observers) = registry.into_parts();
             broker.install(methods);
+            // The listeners take clients once the built-in instances said Hello (D9):
+            // till then a connection waits in the backlog.
+            ready.await;
+            if let Some(listener) = &listener {
+                tokio::spawn(accept_loop(
+                    Arc::clone(listener),
+                    Arc::clone(&door),
+                    options.client_timeout,
+                    Arc::clone(&shared_metrics),
+                    Arc::clone(&next_client_id),
+                    events_tx.clone(),
+                ));
+            }
+            if let Some(local) = &local {
+                tokio::spawn(accept_local(
+                    Arc::clone(&local.listener),
+                    door,
+                    options.client_timeout,
+                    Arc::clone(&shared_metrics),
+                    Arc::clone(&next_client_id),
+                    events_tx.clone(),
+                ));
+            }
 
             let mut supervisor = Supervisor {
                 events: events_tx,

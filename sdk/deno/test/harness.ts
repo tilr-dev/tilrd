@@ -205,11 +205,6 @@ export class Tilrd {
       "tilrd did not start",
       (line) => line.split("listening on ")[1]?.trim(),
     );
-    // The panes are the built-in pane provider's: `pane.*` answers once it is up.
-    await log.wait(
-      "the pane provider did not come up",
-      (line) => line.includes("instance panes is up") ? true : undefined,
-    );
     return new Tilrd(dir, child, log, url.startsWith("ws") ? url : `ws://${url}`);
   }
 

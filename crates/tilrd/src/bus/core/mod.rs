@@ -53,6 +53,7 @@ pub mod server;
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -93,6 +94,7 @@ pub struct Features {
 pub struct Registry {
     methods: Vec<NativeMethod>,
     observers: Vec<Arc<dyn BusObserver>>,
+    ready: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
 impl Registry {
@@ -113,6 +115,21 @@ impl Registry {
     /// Have the supervisor tell `observer` what happens to panes.
     pub fn observe(&mut self, observer: Arc<dyn BusObserver>) {
         self.observers.push(observer);
+    }
+
+    /// What the server waits for before its listeners take clients.
+    pub fn ready(&mut self, ready: impl Future<Output = ()> + Send + 'static) {
+        self.ready = Some(Box::pin(ready));
+    }
+
+    /// [`ready`](Self::ready), once: done at once when nothing was given.
+    pub fn take_ready(&mut self) -> impl Future<Output = ()> + Send + 'static {
+        let ready = self.ready.take();
+        async move {
+            if let Some(ready) = ready {
+                ready.await;
+            }
+        }
     }
 
     pub fn methods(&self) -> impl Iterator<Item = &NativeMethod> {

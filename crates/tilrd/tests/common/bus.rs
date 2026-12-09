@@ -38,26 +38,6 @@ pub struct BusOptions {
     pub env: Vec<(String, String)>,
 }
 
-/// Whether a server whose `bus.toml` is `text` starts the built-in pane provider
-/// (the instance `panes`, `tilrd panes`): unless `[namespaces]` gives `pane` to
-/// another holder or `[instances.panes]` says `autostart = false`, it does by
-/// default, and so does a file the server refuses (with its defaults).
-fn builtin_pane_provider(text: Option<&str>) -> bool {
-    let Some(text) = text else { return true };
-    let Ok(table) = text.parse::<toml::Table>() else {
-        return true;
-    };
-    let holder = table
-        .get("namespaces")
-        .and_then(|namespaces| namespaces.get("pane"));
-    let autostart = table
-        .get("instances")
-        .and_then(|instances| instances.get("panes"))
-        .and_then(|panes| panes.get("autostart"))
-        .and_then(toml::Value::as_bool);
-    holder.is_none_or(|holder| holder.as_str() == Some("panes")) && autostart != Some(false)
-}
-
 /// A running server, for bus tests; derefs to the `tilr.v1` harness's [`Server`].
 pub struct BusServer {
     pub server: Server,
@@ -111,16 +91,6 @@ impl BusServer {
         if let Some(text) = &options.bus_toml {
             std::fs::write(config.join("bus.toml"), text).unwrap();
         }
-        // A server given a configuration directory of its own reads `bus.toml` there.
-        let own_dir = options
-            .env
-            .iter()
-            .find(|(name, _)| name == "TILR_CONFIG_DIR")
-            .map(|(_, dir)| Path::new(dir).join("bus.toml"));
-        let provider = match &own_dir {
-            Some(own) => builtin_pane_provider(std::fs::read_to_string(own).ok().as_deref()),
-            None => builtin_pane_provider(options.bus_toml.as_deref()),
-        };
         if let Some(text) = &options.server_toml {
             std::fs::write(config.join("server.toml"), text).unwrap();
         }
@@ -145,17 +115,6 @@ impl BusServer {
             "no Unix socket at {}",
             bus.socket().display()
         );
-        if provider {
-            let deadline = std::time::Instant::now() + TIMEOUT;
-            while !bus.logged("instance panes is up") {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "instance panes is not up within {TIMEOUT:?}\n{}",
-                    bus.log_lines().join("\n")
-                );
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
         bus
     }
 
