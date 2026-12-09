@@ -210,6 +210,120 @@ async fn a_pending_hello_is_superseded_before_the_pane_answers() {
     assert_eq!(new.list_panes().await.len(), 1);
 }
 
+// @spec protocol/messages-after-hello-are-processed-in-order
+#[tokio::test]
+async fn pipelined_requests_wait_for_each_hello_ack() {
+    let server = server();
+    let pauses = PauseController::bind(&server.dir);
+    let mut owner = Client::connect(&server).await;
+    let pane = owner.open_pane().await;
+    let point = format!("input-before-probe:{pane}");
+    let mut client = Client::connect_silent(&server).await;
+    client.client_id = "pipelined".into();
+
+    // Exercise both the first Hello and a repeated Hello on this connection.
+    for first_nonce in [42, 44] {
+        pause(&server, &point);
+        client.hello_as(PROTOCOL_VERSION).await;
+        let held = pauses.wait(&point).await;
+        client.ping(first_nonce).await;
+        client.ping(first_nonce + 1).await;
+
+        // The WebSocket's automatic Pong proves its reader has queued both
+        // preceding binary frames on the supervisor event channel. A probe
+        // reply sent after release therefore cannot overtake either request.
+        let mark = Bytes::from_static(b"pipelined requests received");
+        client.ws.send(Message::Ping(mark.clone())).await.unwrap();
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                match client.ws.next().await {
+                    Some(Ok(Message::Pong(payload))) if payload == mark => break,
+                    Some(Ok(Message::Binary(packet))) => {
+                        let reply = tilr_proto::decode::<ServerMessage>(&packet).unwrap().msg;
+                        assert!(
+                            !matches!(
+                                reply,
+                                Some(
+                                    server_message::Msg::HelloAck(_)
+                                        | server_message::Msg::Pong(_)
+                                        | server_message::Msg::Error(_)
+                                )
+                            ),
+                            "unexpected reply while the probe is held: {reply:?}"
+                        );
+                    }
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    other => panic!("expected WebSocket Pong, got {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("WebSocket did not acknowledge the pipelined requests");
+        clear(&server);
+        held.release().await;
+
+        let reply = client.next().await;
+        assert!(
+            matches!(
+                reply,
+                Some(server_message::Msg::HelloAck(ref ack))
+                    if ack.applied_input.iter().any(|entry| entry.pane_id == pane.to_string())
+            ),
+            "expected HelloAck from the held probe, got {reply:?}"
+        );
+        for nonce in [first_nonce, first_nonce + 1] {
+            let reply = client.next().await;
+            assert!(
+                matches!(reply, Some(server_message::Msg::Pong(ref pong)) if pong.nonce == nonce),
+                "expected Pong {nonce}, got {reply:?}"
+            );
+        }
+    }
+}
+
+// @spec protocol/messages-after-hello-are-processed-in-order
+#[tokio::test]
+async fn pipelined_requests_are_bounded_while_hello_waits() {
+    let server = server();
+    let pauses = PauseController::bind(&server.dir);
+    let mut owner = Client::connect(&server).await;
+    let pane = owner.open_pane().await;
+    let point = format!("input-before-probe:{pane}");
+    pause(&server, &point);
+
+    let mut client = Client::connect_silent(&server).await;
+    client.client_id = "pipelined".into();
+    client.hello_as(PROTOCOL_VERSION).await;
+    let held = pauses.wait(&point).await;
+    for nonce in 0..128 {
+        client.ping(nonce).await;
+    }
+
+    // Unknown field 99 is ignored even with a full queue. The malformed
+    // packet still gets its own error and leaves the connection open.
+    for packet in [
+        Bytes::from_static(&[0, 0x9a, 0x06, 0x00]),
+        Bytes::from_static(&[9]),
+    ] {
+        client.ws.send(Message::Binary(packet)).await.unwrap();
+    }
+    assert!(client.error().await.starts_with("bad packet: "));
+    client.ping(128).await;
+
+    let reply = client.next().await;
+    assert!(
+        matches!(
+            reply,
+            Some(server_message::Msg::Error(ref error))
+                if error.message == "too much data before HelloAck"
+        ),
+        "expected the pending Hello queue refusal, got {reply:?}"
+    );
+    assert!(client.next().await.is_none());
+    clear(&server);
+    held.release().await;
+}
+
 // @spec protocol/hello-input-probes-are-bounded
 #[tokio::test]
 async fn a_stuck_pane_does_not_block_other_panes_hello() {
@@ -581,6 +695,54 @@ async fn a_numbered_resize_updates_the_pane_list_while_pty_input_waits() {
     );
     release_activity_fifo(&mut release);
     ack(&mut client, pane, 2).await;
+}
+
+// @spec protocol/anonymous-resize-updates-pane-size-without-an-input-acknowledgement
+#[tokio::test]
+async fn anonymous_unnumbered_resize_updates_the_pane_list_without_input_ack() {
+    let server = server();
+    let mut client = Client::connect(&server).await;
+    assert!(client.client_id.is_empty());
+    let pane_id = client.open_pane().await.to_string();
+    client
+        .send(Msg::Resize(Resize {
+            pane_id: pane_id.clone(),
+            cols: 120,
+            rows: 40,
+            ..Default::default()
+        }))
+        .await;
+
+    let mut resized_pane_list = false;
+    client
+        .wait_for(|msg| match msg {
+            server_message::Msg::PaneList(list) => {
+                resized_pane_list |= list
+                    .panes
+                    .iter()
+                    .any(|pane| pane.pane_id == pane_id && (pane.cols, pane.rows) == (120, 40));
+                None
+            }
+            server_message::Msg::Frame(frame)
+                if frame.pane_id == pane_id && (frame.cols, frame.rows) == (120, 40) =>
+            {
+                Some(())
+            }
+            server_message::Msg::InputAck(ack) => {
+                panic!("unexpected input acknowledgement: {ack:?}")
+            }
+            _ => None,
+        })
+        .await;
+    assert!(resized_pane_list);
+    // The pane flushes resize notifications before frames, so the resized frame
+    // proves the supervisor has processed the resize notification before the ping.
+    let (errors, acknowledgements) = delivery_responses(&mut client).await;
+    assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+    assert!(
+        acknowledgements.is_empty(),
+        "unexpected input acknowledgements: {acknowledgements:?}"
+    );
 }
 
 #[tokio::test]

@@ -180,6 +180,10 @@ impl ToClient {
     /// empty). `Err` once the connection is gone.
     pub async fn send_bulk(&self, packet: Bytes) -> Result<(), Bytes> {
         let bytes = u32::try_from(packet.len().clamp(1, BULK_BYTES)).unwrap_or(u32::MAX);
+        #[cfg(feature = "failpoints")]
+        if self.credit.available_permits() < bytes as usize {
+            tracing::debug!("bulk send waiting for credit");
+        }
         let Ok(credit) = Arc::clone(&self.credit).acquire_many_owned(bytes).await else {
             return Err(packet);
         };

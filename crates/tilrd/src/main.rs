@@ -94,7 +94,7 @@ struct Cli {
     /// The configuration file, see config.rs. Default:
     /// $XDG_CONFIG_HOME/tilr/server.toml (~/.config/tilr/server.toml), which
     /// may be missing; a file named here must exist.
-    #[arg(long, env = "TILR_CONFIG")]
+    #[arg(long, env = config::CONFIG_ENV)]
     config: Option<PathBuf>,
 
     /// Let anyone who can reach the server use it, without the access token.
@@ -256,7 +256,12 @@ pub fn exe() -> &'static Path {
 
 fn main() -> anyhow::Result<ExitCode> {
     #[cfg(feature = "failpoints")]
-    fail::state_formats_started()?;
+    {
+        if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("state-formats")) {
+            fail::point("state-formats-before-startup")?;
+        }
+        fail::state_formats_started()?;
+    }
     let exe = exe();
     let mut args = std::env::args_os();
     // Started as `xclip` or `wl-paste` through the links the server puts on
@@ -392,6 +397,7 @@ fn server_options(cli: Cli) -> anyhow::Result<supervisor::Options> {
         local,
         allow_origins,
         update_channel: config.update_channel,
+        config_path: cli.config.map(std::path::absolute).transpose()?,
         clipboard: (!cli.no_clipboard).then(|| clipboard::Limits {
             max_bytes: cli.clipboard_max,
             ttl: (cli.clipboard_ttl > 0).then(|| Duration::from_secs(cli.clipboard_ttl)),

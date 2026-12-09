@@ -97,6 +97,9 @@ const READ_BUF: usize = 64 * 1024;
 const DETACH_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a pane may hold up Hello while reporting applied input.
 const HELLO_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound both packet metadata and payload retained by a pending Hello.
+const HELLO_QUEUE_PACKETS: usize = 128;
+const HELLO_QUEUE_BYTES: usize = crate::link::MAX_PACKET;
 /// A reload asked for while a pane is starting is tried again this much
 /// later.
 const RELOAD_RETRY: Duration = Duration::from_millis(200);
@@ -269,10 +272,14 @@ impl std::fmt::Display for Peer {
     }
 }
 
+type ReceivedPacket = (Bytes, Instant);
+
 struct PendingHello {
     ack: HelloAck,
     waiting: HashSet<PaneId>,
     started: Instant,
+    packets: Vec<ReceivedPacket>,
+    queued_bytes: usize,
 }
 
 struct Client {
@@ -398,6 +405,7 @@ pub struct Options {
     pub local: Option<LocalOptions>,
     pub allow_origins: Vec<String>,
     pub update_channel: crate::update::Channel,
+    pub config_path: Option<PathBuf>,
     /// Ask every client for the access token.
     pub auth: bool,
     /// The `cloudflared` to run for a tunnel.
@@ -589,16 +597,21 @@ pub fn run(options: Options) -> Result<()> {
             // The handlers are in place before anything else can happen;
             // then come the signals held across the exec that started this
             // process, if one did.
+            #[cfg(feature = "failpoints")]
+            reload::prepare_startup_signal_gate()?;
             crate::fail::point("supervisor-before-signals")?;
             use tokio::signal::unix::{SignalKind, signal};
-            let term = signal(SignalKind::terminate()).context("install SIGTERM handler")?;
-            let int = signal(SignalKind::interrupt()).context("install SIGINT handler")?;
-            let usr1 = signal(SignalKind::user_defined1()).context("install SIGUSR1 handler")?;
-            let hup = signal(SignalKind::hangup()).context("install SIGHUP handler")?;
+            let ((term, int, usr1, hup), held) = reload::install_runtime_signals(|| {
+                Ok((
+                    signal(SignalKind::terminate()).context("install SIGTERM handler")?,
+                    signal(SignalKind::interrupt()).context("install SIGINT handler")?,
+                    signal(SignalKind::user_defined1()).context("install SIGUSR1 handler")?,
+                    signal(SignalKind::hangup()).context("install SIGHUP handler")?,
+                ))
+            })?;
             tokio::spawn(shutdown_signal(term, int, events_tx.clone()));
             tokio::spawn(reload_signal(usr1, events_tx.clone()));
             tokio::spawn(hangup_signal(hup));
-            let held = reload::take_held_record();
             let during = if state.is_some() {
                 "during the reload"
             } else {
@@ -679,6 +692,7 @@ pub fn run(options: Options) -> Result<()> {
             let core = bus::Core {
                 supervisor: bus::SupervisorHandle::new(events_tx.clone()),
                 broker: broker.clone(),
+                config_path: options.config_path.clone(),
                 features: bus::core::Features {
                     clipboard: clipboard.is_some(),
                     files: files.is_some(),
@@ -700,6 +714,7 @@ pub fn run(options: Options) -> Result<()> {
                 starting: HashMap::new(),
                 server_id,
                 update_channel: options.update_channel,
+                config_path: options.config_path,
                 token,
                 tunnel,
                 clipboard,
@@ -1311,6 +1326,8 @@ async fn serve_main_websocket<S>(
     let drained = events.clone();
     let (mut window, acks) = outbox::BulkWindow::new();
     let mut writer = tokio::spawn(async move {
+        #[cfg(feature = "failpoints")]
+        let mut pause_bulk = crate::fail::armed("client-before-first-bulk-write");
         let how = loop {
             let open = window.open();
             let (message, outgoing) = tokio::select! {
@@ -1336,6 +1353,10 @@ async fn serve_main_websocket<S>(
                 }
                 _ => None,
             };
+            #[cfg(feature = "failpoints")]
+            if outgoing.as_ref().is_some_and(Outgoing::bulk) && std::mem::take(&mut pause_bulk) {
+                crate::fail::point_async("client-before-first-bulk-write".into()).await;
+            }
             let send = sink.send(message);
             tokio::pin!(send);
             tokio::select! {
@@ -1750,6 +1771,7 @@ pub(crate) struct Supervisor {
     starting: HashMap<PaneId, Starting>,
     server_id: Uuid,
     update_channel: crate::update::Channel,
+    config_path: Option<PathBuf>,
     /// What a client must present in `Hello`. `None`: nothing.
     token: Option<String>,
     /// The tunnel of a server linked to tilr Cloud.
@@ -1930,7 +1952,7 @@ impl Supervisor {
                     }
                 }
             }
-            Event::PaneInputAck { pane_id, ack } => self.on_input_ack(pane_id, ack),
+            Event::PaneInputAck { pane_id, ack } => self.on_input_ack(pane_id, ack).await,
             Event::PaneActivity {
                 pane_id,
                 mut activity,
@@ -1953,7 +1975,11 @@ impl Supervisor {
                 pane_id,
                 exit_code,
                 error,
-            } => self.on_pane_link_closed(pane_id, exit_code, error),
+            } => {
+                for (client_id, packets) in self.on_pane_link_closed(pane_id, exit_code, error) {
+                    self.replay_hello_packets(client_id, packets).await;
+                }
+            }
             Event::Files(output) => self.on_files_output(output),
             Event::Agent(output) => self.on_agent_output(output),
             Event::Exec(exec::Output::Ended { exec_id }) => {
@@ -2154,6 +2180,10 @@ impl Supervisor {
         if let Some(execs) = &mut self.execs
             && execs.stop_all(exec::End::Reload).await
         {
+            #[cfg(feature = "failpoints")]
+            if crate::fail::armed("reload-before-client-flush") {
+                crate::fail::point_async("reload-before-client-flush".into()).await;
+            }
             self.flush_clients().await;
         }
 
@@ -2181,6 +2211,7 @@ impl Supervisor {
         // Let each pane process take the input queued for it, then stop
         // writing. A process that does not take it is stuck and is given up.
         let mut handed_over = Vec::new();
+        let mut hello_packets = Vec::new();
         for (pane_id, reader) in detached {
             let Some(pane) = self.panes.get_mut(&pane_id) else {
                 continue;
@@ -2205,7 +2236,7 @@ impl Supervisor {
                     {
                         tokio::spawn(async move { process.wait().await });
                     }
-                    self.on_pane_link_closed(pane_id, None, None);
+                    hello_packets.extend(self.on_pane_link_closed(pane_id, None, None));
                 }
             }
         }
@@ -2233,6 +2264,10 @@ impl Supervisor {
                 pane.to_pane = sender;
                 pane.link = link;
             }
+        }
+        // The pane writers are attached again, so queued requests can use them.
+        for (client_id, packets) in hello_packets {
+            self.replay_hello_packets(client_id, packets).await;
         }
         false
     }
@@ -2384,9 +2419,9 @@ impl Supervisor {
         err
     }
 
-    fn finish_input_hello(&mut self, client_id: ClientId) {
+    fn finish_input_hello(&mut self, client_id: ClientId) -> Vec<ReceivedPacket> {
         let Some(client) = self.clients.get_mut(&client_id) else {
-            return;
+            return Vec::new();
         };
         if client
             .hello_pending
@@ -2396,10 +2431,18 @@ impl Supervisor {
             let pending = client.hello_pending.take().expect("pending hello");
             client.greeted = true;
             self.send(client_id, server_message::Msg::HelloAck(pending.ack));
+            return pending.packets;
+        }
+        Vec::new()
+    }
+
+    async fn replay_hello_packets(&mut self, client_id: ClientId, packets: Vec<ReceivedPacket>) {
+        for (packet, received) in packets {
+            self.on_client_packet(client_id, packet, received).await;
         }
     }
 
-    fn on_input_ack(&mut self, pane_id: PaneId, ack: tilr_proto::PaneInputAck) {
+    async fn on_input_ack(&mut self, pane_id: PaneId, ack: tilr_proto::PaneInputAck) {
         if let Some(pane) = self.panes.get_mut(&pane_id)
             && (pane.cols != ack.cols as u16 || pane.rows != ack.rows as u16)
         {
@@ -2411,16 +2454,17 @@ impl Supervisor {
             pane_id: pane_id.to_string(),
             seq: ack.seq,
         };
-        if ack.probe != 0 {
-            if let Some(client) = self.clients.get_mut(&(ack.probe - 1))
+        if let Some(client_id) = ack.probe.checked_sub(1) {
+            if let Some(client) = self.clients.get_mut(&client_id)
                 && client.input_identity == ack.identity
                 && let Some(pending) = &mut client.hello_pending
                 && pending.waiting.remove(&pane_id)
             {
                 pending.ack.applied_input.push(applied);
             }
-            self.finish_input_hello(ack.probe - 1);
-        } else {
+            let packets = self.finish_input_hello(client_id);
+            self.replay_hello_packets(client_id, packets).await;
+        } else if !ack.identity.is_empty() {
             let clients: Vec<_> = self
                 .clients
                 .iter()
@@ -2442,28 +2486,39 @@ impl Supervisor {
         // A client the supervisor has dropped may still have packets on the
         // way. Acting on them would subscribe a client nobody will ever
         // remove again.
-        let Some(greeted) = self.clients.get(&client_id).map(|client| client.greeted) else {
+        let Some(client) = self.clients.get_mut(&client_id) else {
             return;
         };
-        let (packet, input_seq) = match tilr_proto::decode::<ClientMessage>(&packet) {
-            Ok(mut envelope) => {
-                let input_seq = envelope.input_seq;
-                envelope.input_probe = 0;
-                envelope.input_forget = false;
-                envelope.input_identity = self
-                    .clients
-                    .get(&client_id)
-                    .map(|client| client.input_identity.clone())
-                    .unwrap_or_default();
-                (tilr_proto::encode(&envelope), input_seq)
-            }
+        let mut envelope = match tilr_proto::decode::<ClientMessage>(&packet) {
+            Ok(envelope) => envelope,
             Err(err) => return self.send_error(client_id, &format!("bad packet: {err}")),
         };
-        let msg = match tilr_proto::decode::<ClientMessage>(&packet) {
-            Ok(ClientMessage { msg: Some(msg), .. }) => msg,
+        if let Some(pending) = &mut client.hello_pending {
+            // Unknown message types do not consume queue space.
+            if envelope.msg.is_none() {
+                return;
+            }
+            if pending.packets.len() >= HELLO_QUEUE_PACKETS
+                || packet.len() > HELLO_QUEUE_BYTES - pending.queued_bytes
+            {
+                return self.refuse(client_id, "too much data before HelloAck");
+            }
+            pending.queued_bytes += packet.len();
+            pending.packets.push((packet, received));
+            return;
+        }
+        let greeted = client.greeted;
+        envelope.input_probe = 0;
+        envelope.input_forget = false;
+        envelope.input_identity = client.input_identity.clone();
+        if prost::Message::encoded_len(&envelope) > tilr_proto::MAX_BODY {
+            return self.send_error(client_id, "bad packet: stamped packet body exceeds limit");
+        }
+        let packet = tilr_proto::encode(&envelope);
+        let input_seq = envelope.input_seq;
+        let Some(msg) = envelope.msg else {
             // A message type this server does not know; see tilr.proto.
-            Ok(_) => return,
-            Err(err) => return self.send_error(client_id, &format!("bad packet: {err}")),
+            return;
         };
         // A client speaking another version of the protocol would be
         // misunderstood in ways nobody notices; it is turned away instead.
@@ -2592,6 +2647,11 @@ impl Supervisor {
                 } else {
                     self.panes.keys().copied().collect()
                 };
+                if waiting.is_empty() {
+                    self.clients.get_mut(&client_id).expect("connected").greeted = true;
+                    self.send(client_id, server_message::Msg::HelloAck(ack));
+                    return;
+                }
                 for pane_id in &waiting {
                     let query = ClientMessage {
                         input_identity: identity.clone(),
@@ -2609,8 +2669,9 @@ impl Supervisor {
                     ack,
                     waiting,
                     started: Instant::now(),
+                    packets: Vec::new(),
+                    queued_bytes: 0,
                 });
-                self.finish_input_hello(client_id);
             }
             Msg::FinalizeInput(_) => {
                 let identity = std::mem::take(
@@ -2745,6 +2806,7 @@ impl Supervisor {
                     };
                     return self.send(client_id, server_message::Msg::ExecStarted(refused));
                 };
+                let config_path = exec::update_config(&start.argv, self.config_path.as_deref());
                 let mut argv = vec![crate::exe().to_string_lossy().into_owned()];
                 argv.extend(start.argv);
                 let start = tilr_proto::ExecStart { argv, ..start };
@@ -2753,6 +2815,7 @@ impl Supervisor {
                     &client.client_id,
                     &client.tx,
                     Msg::ExecStart(start),
+                    config_path,
                 ) {
                     self.send(client_id, reply);
                 }
@@ -2774,7 +2837,8 @@ impl Supervisor {
                 else {
                     return tracing::debug!(client = client_id, "exec request while exec is off");
                 };
-                if let Some(reply) = execs.on_message(client_id, &client.client_id, &client.tx, msg)
+                if let Some(reply) =
+                    execs.on_message(client_id, &client.client_id, &client.tx, msg, None)
                 {
                     self.send(client_id, reply);
                 }
@@ -3303,7 +3367,7 @@ impl Supervisor {
         pane_id: PaneId,
         exit_code: Option<i32>,
         error: Option<String>,
-    ) {
+    ) -> Vec<(ClientId, Vec<ReceivedPacket>)> {
         if let Some(agent) = &mut self.agent {
             agent.close_pane(pane_id);
         }
@@ -3313,10 +3377,11 @@ impl Supervisor {
             if self.bus.observing() {
                 bus::core::panes::create_failed(self, pane_id, &reason);
             }
-            return self.send_error(starting.client_id, &format!("create pane: {reason}"));
+            self.send_error(starting.client_id, &format!("create pane: {reason}"));
+            return Vec::new();
         }
         if !self.panes.contains_key(&pane_id) {
-            return;
+            return Vec::new();
         }
         let exit_code = exit_code.unwrap_or_else(|| {
             tracing::error!(
@@ -3337,9 +3402,13 @@ impl Supervisor {
                     .and_then(|pending| pending.waiting.remove(&pane_id).then_some(id))
             })
             .collect();
-        for id in waiting {
-            self.finish_input_hello(id);
-        }
+        let replay = waiting
+            .into_iter()
+            .filter_map(|id| {
+                let packets = self.finish_input_hello(id);
+                (!packets.is_empty()).then_some((id, packets))
+            })
+            .collect();
         tracing::info!(pane = %pane_id, exit_code, "pane exited");
         let packet = tilr_proto::encode(&ServerMessage::from(server_message::Msg::PaneExited(
             PaneExited {
@@ -3362,6 +3431,7 @@ impl Supervisor {
                 },
             );
         }
+        replay
     }
 
     fn forget_input(&self, identity: &str) {
@@ -3981,6 +4051,7 @@ mod tests {
             starting: HashMap::new(),
             server_id: Uuid::new_v4(),
             update_channel: crate::update::Channel::default(),
+            config_path: None,
             token: None,
             tunnel: cloud::Tunnel::off(),
             clipboard: None,

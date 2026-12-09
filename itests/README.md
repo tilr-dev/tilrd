@@ -46,6 +46,20 @@ The module lives in `itests/` of the tilrd repository; its context is the reposi
 root. Dagger 0.21 parses any `.env` above the module as dotenv: keep shell scripts out of
 `.env` files there.
 
+## Local server shutdown regression
+
+On Linux, build the test binaries and run the test from the repository root.
+Set the binary directory to `$CARGO_TARGET_DIR/debug` if you use a custom Cargo
+target directory.
+
+```sh
+cargo build --locked -p tilrd -p tilr-driver
+PATH="${CARGO_TARGET_DIR:-$PWD/target}/debug:$PATH" python3 -m unittest -v itests/tests/test_server_stop.py
+```
+
+The test calls `Server.stop()` directly and checks that it reaps its daemon child
+and that the pane process and shell exit, without container runner cleanup.
+
 ## Occupied-port stand
 
 To reproduce the initial EADDRINUSE of UC-033 deterministically:
@@ -70,8 +84,14 @@ Check the stand and the real UC-033 runner path in an isolated network namespace
 
 ```sh
 docker run --rm --network none -v "$PWD":/src:ro -w /src python:3.12-slim \
-  python3 -m unittest discover -s itests/tests -v
+  python3 -m unittest discover -s itests/tests -p test_port_stand.py -v
 ```
+
+The image has Python only: the command selects `test_port_stand.py`, which needs no
+cargo, git or network. The other tests under `itests/tests` need host tools
+(`test_fresh.py` and `test_build.py` run cargo, `test_coverage.py` runs git) and fail
+in this image. `tests/test_readme.py` runs this command as written (skipped without a
+running docker) and checks that it passes and reaches the UC-033 runner test.
 
 ## Controlled UC-043 echo delay
 
@@ -185,6 +205,8 @@ The deterministic regression in `tests/test_fresh.py` uses a dependency-free Car
 build script to generate Rust from a schema, fails between the two target builds,
 then restores old source mtimes to model a new mount. Run it with
 `python3 -m unittest discover -s itests/tests -p test_fresh.py` from the repo root.
+`tests/test_build.py` (the build packager, run on a dependency-free Cargo workspace)
+also needs cargo on the host: `python3 -m unittest discover -s itests/tests -p test_build.py`.
 
 Checked by building three trees in a row with `./dt call --commit X --source DIR server`:
 A, then B (A with one more value in `enum FsChange` of tilr.proto and nothing else),
@@ -224,7 +246,7 @@ $TT_SERVICE_CDN           http://cdn:8080, the fake CDN, for cases with services
 
 ## tilr-driver
 
-`crates/tilr-driver`: a client with one long-lived WebSocket connection, JSON lines in
+`crates/tilr-driver`: a client with a long-lived `tilr.v1` WebSocket connection, JSON lines in
 (commands) and out (events). Every event has `ev` and `t` (ms since the driver started,
 monotonic); a command's answer carries its `id` and `cmd`; a failed command answers
 `{"ev": "error", "message"}` and the driver carries on. It keeps a plain-text model of
@@ -233,7 +255,7 @@ every subscribed pane's screen from the frames.
 | Command | Arguments | Answer |
 | --- | --- | --- |
 | `connect` | `url`, `token`, `origin`, `features` (`Hello.features`, what the client serves: `host-events`, `agent`; default none), `timeout_ms`, `client_id` (`Hello.client_id`; default: the driver's own, made up when it starts and kept across its reconnects) | `connected` with `server_version`, `features`, `seq_base`, `fs_max_bytes`, `clipboard_max_bytes`, `client_id` |
-| `create_pane` | `cols`, `rows`, `cwd`, `command`, `subscribe` (default true) | `pane_created` with `pane`, `info` |
+| `create_pane` | `cols`, `rows`, `cwd`, `command`, `profile` (optional), `subscribe` (default true), `timeout_ms` | `pane_created` with `pane`, `info` |
 | `subscribe` / `unsubscribe` / `close_pane` | `pane` | `ok` |
 | `input` / `paste` | `pane`, `text` (raw bytes, escapes are JSON's) | `ok` with the input `seq` |
 | `key` | `pane`, `key`: `enter`, `esc`, `up`, `f5`, `ctrl-c`, `alt-x`, `shift-tab`, `q`, any character (`ctrl-с`: Cyrillic, as a Russian layout sends it); several space-separated | `ok` |
@@ -265,6 +287,12 @@ every subscribed pane's screen from the frames.
 | `latency` | `reset` | `latency`: `count`, `pending`, `unanswered`, `p50_ms` `p90_ms` `p99_ms` `max_ms` of input → first frame carrying its seq (`Frame.last_input_seq`) |
 | `frames` | `since` (index), `pane`, `reset` | `frames`: the last 20000 frames (`t`, `pane`, `seq`, `full`, `rows`, `bytes`, `input_seq`, the pane's `FrameTiming`), `seen`, `bytes`, `max_gap_ms` |
 | `quit` | | `bye` |
+
+When `profile` is supplied to `create_pane`, the driver opens a separate
+`tilr.bus.v1` WebSocket to the connected server and calls `pane.create`.
+The reply's `info` includes the server-reported `profile` and `sandboxed`.
+The driver uses its existing `tilr.v1` connection to subscribe to the pane
+and send subsequent terminal commands.
 
 Unsolicited events: `disconnected` (`reason`; `superseded`: the server closed it with 4000
 because a newer connection of the same client id took over, and it is not reconnected), `dead` (keepalive saw `timeout_ms` of
@@ -427,7 +455,7 @@ by `::ClassName::test_name`. The report preserves those citations in separate
 `cargo_tests` and `python_tests` JSON fields and identifies both kinds in Markdown.
 Capability-level Purpose citations do not cover individual requirements. Named
 citations record evidence; coverage generation does not run or check those tests.
-Without a local report, it preserves the last run from the current `coverage.json`; use `./dt coverage --report PATH` to read another `report.json` explicitly. A missing `--report PATH` or an unreadable previous `coverage.json` is an error (exit 2) that leaves the existing coverage files untouched: delete the file or pass `--report`.
+Without a local report, it preserves the last run from the current `coverage.json`. Use `./dt coverage --report PATH` to read another `report.json` explicitly. A missing explicit report, an unreadable or malformed selected report, or an unreadable previous `coverage.json` causes exit 2 with the file path and reason on stderr and leaves both coverage files untouched. If the previous `coverage.json` is unreadable, delete it or pass a valid `--report PATH`.
 
 ## Gotchas
 
