@@ -3388,6 +3388,46 @@ async fn a_failed_reload_keeps_the_instances() {
     assert_eq!(calls(&owner, "test.echo", "x").await.unwrap(), "x");
 }
 
+/// An instance in the middle of writing an envelope as the server reloads: what the
+/// server had read of it goes to the successor with the connection, which reads on
+/// from there; the instance's `Hello` after it is read whole, and the instance is
+/// kept. The reader is held (`bus-partial-read:t-1`) once it has read part of the
+/// envelope, so the reload is sure to find it so.
+#[cfg(feature = "failpoints")]
+#[tokio::test]
+async fn an_instance_writing_an_envelope_as_the_server_reloads_is_kept() {
+    let server = instances_server(
+        format!("{}{}", test_module("t", &[]), instance("t-1", "t")),
+        &[],
+    );
+    let owner = server.owner().await;
+    let before = wait_up(&server, &owner, "t-1").await;
+    let pauses = common::PauseController::bind(&server.dir);
+    let failpoints = server.dir.join("failpoints");
+    std::fs::write(&failpoints, "bus-partial-read:t-1=pause").unwrap();
+    // Never answered by the instance: the reload answers it `unavailable`.
+    let splitting = tokio::spawn({
+        let owner = owner.clone();
+        async move { owner.call("test.split", "65536", to("t-1")).await }
+    });
+    let paused = pauses.wait("bus-partial-read:t-1").await;
+    std::fs::write(&failpoints, "").unwrap();
+    paused.release().await;
+
+    server.reload().await;
+    let _ = splitting.await;
+    drop(owner);
+    let owner = server.owner().await;
+    let after = wait_instance(&server, &owner, "t-1", "up again", |info| {
+        info.state == "up"
+    })
+    .await;
+    assert_eq!(after.pid, before.pid, "the same process");
+    assert_eq!(after.restarts, 0);
+    assert_eq!(calls(&owner, "test.echo", "x").await.unwrap(), "x");
+    assert!(server.logged("bytes of an envelope read before the reload go to the successor"));
+}
+
 #[tokio::test]
 async fn the_control_methods_answer_json() {
     let server = instances_server(

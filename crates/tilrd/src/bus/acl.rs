@@ -3952,6 +3952,7 @@ mod tests {
             peer: Peer::Child { pid: None },
             check: None,
             resumed: false,
+            unread: bytes::Bytes::new(),
         };
         let hello = Hello {
             protocol_version: 1,

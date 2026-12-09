@@ -266,6 +266,9 @@ pub struct Adopted {
     connection: OwnedFd,
     output: [Option<OwnedFd>; 2],
     restarts: u32,
+    /// What the previous image had read of the connection past its last whole
+    /// envelope.
+    unread: bytes::Bytes,
 }
 
 impl Adopted {
@@ -289,6 +292,7 @@ impl Adopted {
                 connection,
                 output,
                 restarts: state.restarts,
+                unread: bytes::Bytes::copy_from_slice(&state.unread),
             },
         ))
     }
@@ -1472,11 +1476,11 @@ impl Life {
     ) -> Served {
         let broker = &self.runner.0.broker;
         let fd = conn.shutter.0.as_ref().map(AsRawFd::as_raw_fd);
-        let held = match fd {
+        let unread = match fd {
             Some(_) => broker.hold_for_reload(conn.id).await,
-            None => false,
+            None => None,
         };
-        let Some(fd) = fd.filter(|_| held) else {
+        let (Some(fd), Some(unread)) = (fd, unread) else {
             tracing::error!(target: "tilrd::bus", "instance {}: its connection could not be held for the reload: stopped", self.name);
             wind_down(&self.runner, running, &mut conn, Duration::ZERO).await;
             self.finish(None);
@@ -1499,16 +1503,20 @@ impl Life {
             stdout: raw(&running.output[0]),
             stderr: raw(&running.output[1]),
             restarts,
+            unread: unread.to_vec(),
         };
         let (resume, resumed) = oneshot::channel();
         tracing::info!(target: "tilrd::bus", "instance {} is held for the reload (pid {})", self.name, running.pid);
+        if !unread.is_empty() {
+            tracing::info!(target: "tilrd::bus", "instance {}: {} bytes of an envelope read before the reload go to the successor", self.name, unread.len());
+        }
         if answer.send(Some((state, resume))).is_ok() {
             // Until the exec; past it only when it failed.
             let _ = resumed.await;
         }
         tracing::info!(target: "tilrd::bus", "instance {} says Hello again after a failed reload", self.name);
         let fd = conn.shutter.0.take().expect("the held descriptor");
-        attach_resumed(&self.runner, &self.name, spec, running, fd);
+        attach_resumed(&self.runner, &self.name, spec, running, fd, unread);
         Served::Resume
     }
 }
@@ -1912,6 +1920,7 @@ fn launch(
                 peer,
                 check: None,
                 resumed: false,
+                unread: bytes::Bytes::new(),
             },
         );
         tokio::spawn(watch_conn(attached, shutter, bound_tx.clone(), None, None));
@@ -1951,6 +1960,7 @@ fn adopt(
         pid,
         connection,
         output,
+        unread,
         ..
     } = adopted;
     if !is_child(pid) {
@@ -1994,18 +2004,20 @@ fn adopt(
         socket_file: None,
         output: kept,
     };
-    attach_resumed(runner, name, spec, &running, connection);
+    attach_resumed(runner, name, spec, &running, connection, unread);
     Ok(running)
 }
 
 /// Attach an instance's connection handed over by a reload: it must say `Hello` again,
-/// and what it sent before is skipped.
+/// and what it sent before is skipped. `unread` is what was read of it already past
+/// the last whole envelope, ahead of what is still in the socket.
 fn attach_resumed(
     runner: &Runner,
     name: &str,
     spec: &InstanceSpec,
     running: &Running,
     fd: OwnedFd,
+    unread: bytes::Bytes,
 ) {
     let shutter = Shutter(fd.try_clone().ok());
     let attached = runner.0.broker.attach_stream(
@@ -2022,6 +2034,7 @@ fn attach_resumed(
             },
             check: None,
             resumed: true,
+            unread,
         },
     );
     tokio::spawn(watch_conn(
@@ -2092,6 +2105,7 @@ async fn accept_loop(
                 peer,
                 check: Some(check),
                 resumed: false,
+                unread: bytes::Bytes::new(),
             },
         );
         tokio::spawn(watch_conn(

@@ -496,6 +496,16 @@ A reload of the server MUST NOT stop its instances: each instance's process and 
 - **WHEN** an instance exits when it is told `reloading`
 - **THEN** after the reload it is started again with backoff and `restarts` counts it
 
+### Requirement: No byte of an instance's connection is lost across a reload
+**ID**: component-bus-no-byte-of-an-instance-s-connection-is-lost-across-a-reload
+What the server has read of a held instance connection past its last whole envelope (the start of the next one) SHALL go to the successor with the connection, which SHALL read on from it: an instance writing an envelope as the server reloads SHALL be kept, and its `Hello` after that envelope SHALL be read whole.
+
+**Verified by**: `bus::an_instance_writing_an_envelope_as_the_server_reloads_is_kept` and `reload::a_pane_printing_all_the_time_keeps_its_shell_across_reloads`.
+
+#### Scenario: Half an envelope read before the exec
+- **WHEN** the server has read half of an envelope of instance `t-1` and reloads, and `t-1` writes the other half and then `Hello`
+- **THEN** `t-1` is `up` with the same pid, `restarts` 0, and `test.echo` answers through it
+
 ### Requirement: The holder of a namespace is told who calls
 **ID**: component-bus-the-holder-of-a-namespace-is-told-who-calls
 A `Call` the broker routes to the holder of the call's namespace SHALL carry `Call.caller` (`CallerInfo`): the caller's `connection_id`, `client_id`, `client_name`, `transport` (`unix`, `tcp` or `instance`) and `address`; `address` SHALL be the `tilr.v1` client's address for a connection the server makes in process for that client, and empty for any other. On every other call `caller` SHALL be unset, whatever the sender wrote.

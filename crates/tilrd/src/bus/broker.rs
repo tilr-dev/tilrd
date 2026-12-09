@@ -1379,21 +1379,19 @@ impl BrokerHandle {
 
     /// Hold an instance's stream connection for a reload of the server (D2): no new
     /// calls routed to it, `ConnectionError{reloading}` sent, the connection left open
-    /// and unread for the successor and forgotten here. False if it could not be held.
-    pub async fn hold_for_reload(&self, id: ConnId) -> bool {
+    /// and unread for the successor and forgotten here. Answers what was read of an
+    /// envelope not yet whole, which the successor reads on from; `None` if it could
+    /// not be held.
+    pub async fn hold_for_reload(&self, id: ConnId) -> Option<Bytes> {
         let out = self.lock().conns.get(&id).map(|conn| conn.out.clone());
-        let Some(out) = out else {
-            return false;
-        };
+        let out = out?;
         self.set_draining(id, true);
-        if !out.hold_for_reload().await {
-            return false;
-        }
+        let unread = out.hold_for_reload().await?;
         // Gone from the broker: the calls it was serving are answered `unavailable`
         // (B13), and its descriptor is attached again as a new connection, by the
         // successor or, when the exec fails, by this image.
         self.disconnect(id);
-        true
+        Some(unread)
     }
 
     /// A draining connection gets no new calls routed by method (B5).
@@ -3423,6 +3421,7 @@ mod tests {
                     peer: Peer::Child { pid: None },
                     check: None,
                     resumed: false,
+                    unread: bytes::Bytes::new(),
                 },
             );
             theirs.set_nonblocking(true).unwrap();

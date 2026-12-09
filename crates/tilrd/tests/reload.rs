@@ -916,6 +916,41 @@ async fn a_client_keeps_its_frames_when_the_pane_provider_reloads_on_its_own() {
     assert!(server.logged("tilr.v1 forwarding: pane.output opened again"));
 }
 
+/// A pane printing all the time (`yes`) while the server reloads again and again:
+/// the pane provider's connection is held as its output streams in, part of an
+/// envelope read already, which the successor reads on from. The provider is kept
+/// every time, and so are the pane and its shell.
+#[tokio::test]
+async fn a_pane_printing_all_the_time_keeps_its_shell_across_reloads() {
+    let server = Server::start(&[]);
+    let mut client = Client::connect(&server).await;
+    // A large pane: its frames are larger than what one read of the socket takes.
+    let pane_id = client.open_pane_with(400, 200, "").await;
+    let pid = shell_pid(&server, &mut client, pane_id).await;
+    client
+        .type_line(pane_id, "yes \"$(printf '%0390d' 0)\"")
+        .await;
+    let row = "0".repeat(390);
+    client.wait_row(&row).await;
+    for round in 1..=5 {
+        client = reload(&server, client).await;
+        let panes = client.list_panes().await;
+        assert_eq!(panes.len(), 1, "round {round}");
+        assert_eq!(panes[0].pane_id, pane_id.to_string());
+        client.subscribe(pane_id).await;
+        client.wait_row(&row).await;
+    }
+    // Ctrl-C ends `yes`.
+    client
+        .send(Msg::Raw(RawInput {
+            pane_id: pane_id.to_string(),
+            data: Bytes::from_static(b"\x03"),
+        }))
+        .await;
+    assert_eq!(shell_pid(&server, &mut client, pane_id).await, pid);
+    assert!(!server.logged("bad frame"));
+}
+
 /// What a program in a pane must not get from the pane provider: the variables
 /// the runner starts an instance with and the provider's bus connection (a
 /// socket above descriptor 2). `TILR_CONFIG_DIR` is the server's own, as it was

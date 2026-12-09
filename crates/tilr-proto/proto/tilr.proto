@@ -1150,6 +1150,9 @@ message InstanceState {
   int32 stdout = 4;
   int32 stderr = 5;
   uint32 restarts = 6;
+  // What the previous image had read of the connection past the last whole
+  // envelope (the start of the next one): the successor reads on after it.
+  bytes unread = 7;
 }
 
 message PaneState {
