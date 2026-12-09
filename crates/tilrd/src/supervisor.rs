@@ -2903,7 +2903,10 @@ mod tests {
             expected == ClientDrop::Silent
         );
 
-        assert!(!supervisor.clients.contains_key(&2), "client 2 is still listed");
+        assert!(
+            !supervisor.clients.contains_key(&2),
+            "client 2 is still listed"
+        );
 
         // Observe the close only after the outcome is fixed. No read can
         // answer a server Ping while liveness is still being decided.
