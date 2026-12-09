@@ -1,0 +1,45 @@
+# Tasks
+
+Design: `design.md` (D1-D9). Every step builds, passes `cargo fmt`, both clippy runs and the
+whole `cargo nextest run --workspace --features tilrd/failpoints --locked` on its own; the
+existing pane tests stay green at each step.
+
+## 1. Shared crate and the pane crate (moves only)
+
+- [x] 1.1 New crate for what the core and the pane provider share: atomic private state files and `take_file`, the successor check and `state-formats` printing, the shared clock (`time.rs`), failpoints (`fail.rs`); `tilrd` uses it; no behaviour change
+- [x] 1.2 New crate `crates/tilr-panes` with the pane process and what only it and the pane table use: `pane.rs`, `pty.rs`, `link.rs`, `title.rs`, `shell.rs`, `profile.rs`, `sandbox/`; `tilrd pane` dispatches into it; the pane-process, profile and sandbox unit tests move with the code; verify `panes::*`, `profiles::*`, `sandbox::*`, `reload::*` green unchanged
+
+## 2. Broker: namespace holders and pane rights for a provider
+
+- [ ] 2.1 `tilr-bus`: `RESERVED_NAMESPACES` without `pane`; `Event.scope_owner`; connection-error code `reloading`; `bus.authorize` and `clipboard.offer` schemas
+- [ ] 2.2 `bus.toml` `[namespaces]` (config, validation, reload_config diff); routing, `Hello` refusal naming the holder, holder-only emit and scope, `unavailable` while the holder is away; until step 5 the default holds nothing and `pane` stays the core's; verify `bus::a_held_namespace_is_provided_by_its_holder_only`, `bus_acl::only_the_holder_emits_in_a_held_namespace`
+- [ ] 2.3 `bus.authorize {call_id, request}` on the broker's pending calls, decided by the existing pane rights; per-event authorization with `scope_owner`; verify `bus_acl::the_pane_provider_asks_for_the_callers_pane_rights` (test instance as holder), `bus_acl::a_pane_event_reaches_only_who_may_access_the_pane`
+
+## 3. Instances across a reload of the server
+
+- [ ] 3.1 Runner: no stop before the exec; `supervisor-state 3` carries each instance (name, pid, connection and listener descriptors, state, restarts); the successor adopts the processes; `state-formats` prints `supervisor-state 3`
+- [ ] 3.2 Broker and transport: `ConnectionError{reloading}` before the exec, the inherited descriptor attached as a connection that must say `Hello` again, envelopes before it skipped, the same identity, a new token
+- [ ] 3.3 Rust client: `ConnectOptions::resume_on_reload` (new `Hello`, subscriptions again); the Rust test instance uses it; verify `bus::an_instance_keeps_its_process_across_a_reload_of_the_server`, `bus::an_instance_that_exits_on_reloading_is_restarted`, every `bus::*` reload test
+
+## 4. The pane provider
+
+- [ ] 4.1 `tilr-panes`: the pane host taken from `supervisor.rs` (pane table, starting panes, pane link, frames, input acknowledgements, viewers, close, exits) as its own actor; `tilrd panes` connects with the Rust client and provides `pane.*` and `pane.output`, emits the pane events (handlers taken from `bus/core/panes.rs` and `profiles.rs`, pane rights through `bus.authorize`); pane environment from `TILR_PANES_ENV`; OSC 52 copies through `clipboard.offer`; `metrics.text`
+- [ ] 4.2 Its own reload (D3): told `reloading`, check, exec with fd 3, pane pipes and `panes-state 1` (`created_by`, `profile`, `sandboxed`), `Hello` again, pane processes reloaded
+- [ ] 4.3 Run against it with `[namespaces] pane = "panes"` and the instance configured by hand: the bus pane tests (`bus_terminal::*` pane cases, `profiles::*` on the bus, the pane rights tests) pass against it while `tilr.v1` still uses the core's panes
+
+## 5. The switch
+
+- [ ] 5.1 Default holder `pane = "panes"` and the built-in instance `panes` (module `tilr-panes`, rights to provide and emit `pane.*`, call `bus.authorize` and `clipboard.offer`); started before the listeners take clients
+- [ ] 5.2 `tilr.v1` forwarding (D6) in one module of the core: a bus connection per greeted client, the translation table, pane messages held until the holder is up, the forwarding table for host events, agent streams and copies; agent sockets made on `pane.created` and removed on `pane.exited` (D7); `clipboard.offer` and `pane.copied` from the core
+- [ ] 5.3 Delete the pane half of `supervisor.rs`, `bus/core/{panes,profiles,pane_rights}.rs`, the pane hooks and `BusObserver`; `tilr-panes` behind the feature `panes` of `tilrd` (default on), which the core needs only for the subcommands; `/metrics` appends `metrics.text` of the instances (D8)
+- [ ] 5.4 Verify every existing test green (`panes::*`, `reconnect::*`, `reload::*`, `input_delivery::*`, `scroll::*`, `clipboard::*`, `agent::*`, `metrics::*`, `bus_terminal::*`, `bus_acl::*`, `profiles::*`, `sandbox::*`, `local::*`); new `bus_terminal::the_pane_methods_are_provided_by_the_pane_provider`, `bus_terminal::without_a_pane_provider_pane_calls_are_refused`, `bus_terminal::another_participant_provides_the_panes`, `bus_terminal::a_pane_of_tilr_v1_is_served_by_the_pane_provider`, `bus::the_built_in_pane_provider_runs_without_bus_toml`, `reload::the_pane_provider_reloads_after_the_server`, `reload::failpoints::a_pane_provider_whose_successor_fails_its_check_keeps_its_panes`, `reload::a_pane_keeps_its_creator_and_profile_across_a_reload`; USE_CASES.md entries
+
+## 6. Documents
+
+- [ ] 6.1 README "Panes", "The bus" (`[namespaces]`, the built-in instance, instances across a reload, `bus.authorize`), "Reload"; the process model line of `openspec/config.yaml`
+- [ ] 6.2 `openspec/design/unified-bus.md`: the non-goal and T1's rejected variant removed; B5, B6, B10, B13, T1, T7 and "Reload and reconnect" in the new terms; `openspec/ROADMAP.md` row; the Purpose of `bus-terminal` and `component-bus`
+
+## 7. Checks and archive
+
+- [ ] 7.1 The full check of `AGENTS.md` (Linux, `scripts/linux.sh`); macOS: `cargo nextest` with the SDK settings of `AGENTS.md` (the pane provider and Seatbelt panes on macOS)
+- [ ] 7.2 `openspec validate --all --strict`; archive the change

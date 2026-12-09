@@ -237,8 +237,8 @@ fn refused(name: &str, err: &Error) -> BusError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profile::tests::{Scratch, write};
     use std::path::Path;
+    use tilr_panes::profile::test_support::{Scratch, write};
 
     /// A profiles directory in `tree` holding `files` (mode 0600).
     fn dir_with(tree: &Scratch, files: &[(&str, &str)]) -> PathBuf {

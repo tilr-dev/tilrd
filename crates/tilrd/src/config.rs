@@ -39,9 +39,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-/// Overrides the directory the configuration file is looked for in.
-const CONFIG_DIR_ENV: &str = "TILR_CONFIG_DIR";
-const FILE: &str = "server.toml";
+pub use tilrd_common::paths::default_config_path as default_path;
 
 /// Browser origins allowed when neither the file nor the command line says:
 /// the Tilr app's page (`tilr://app`), its terminal app (`tilr://tilr`), and
@@ -118,18 +116,6 @@ pub fn files(no_files: bool, config: &Config) -> Result<Option<crate::files::Set
         readonly: files.readonly.unwrap_or(false),
         max_bytes,
     }))
-}
-
-/// Where the file is looked for when `--config` is not given.
-pub fn default_path() -> Option<PathBuf> {
-    let set = |name: &str| std::env::var_os(name).filter(|dir| !dir.is_empty());
-    if let Some(dir) = set(CONFIG_DIR_ENV) {
-        return Some(PathBuf::from(dir).join(FILE));
-    }
-    if let Some(dir) = set("XDG_CONFIG_HOME") {
-        return Some(Path::new(&dir).join("tilr").join(FILE));
-    }
-    Some(std::env::home_dir()?.join(".config/tilr").join(FILE))
 }
 
 /// Reads the file at `path`, or the default one. A file that is not there

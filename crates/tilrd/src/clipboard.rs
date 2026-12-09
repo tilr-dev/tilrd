@@ -16,14 +16,15 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use tilr_proto::{ClipboardAck, ClipboardPut};
+pub use tilrd_common::paths::{SHIMS_ENV, private_dir, runtime_dir};
 
 /// Names this executable answers to as a clipboard tool.
 pub const SHIMS: [&str; 3] = ["xclip", "wl-paste", "wl-copy"];
@@ -37,21 +38,8 @@ pub const MAX_ENV: &str = "TILR_CLIPBOARD_MAX";
 pub const TTL_ENV: &str = "TILR_CLIPBOARD_TTL";
 /// MIME type of copied text.
 pub const TEXT_MIME: &str = "text/plain;charset=utf-8";
-/// The directory of the tools the server puts first on the PATH of every pane
-/// (`xclip`, `wl-paste`, `tilr`). A pane runs a login shell, whose profile
-/// may set PATH from scratch (Debian's /etc/profile, a `PATH=...` without
-/// `$PATH` in ~/.profile): zsh, bash and fish start through the wrappers of
-/// `shell`, which put it first again; for other shells
-/// `PATH="$TILR_SHIMS:$PATH"` in the profile brings the tools back.
-pub const SHIMS_ENV: &str = "TILR_SHIMS";
 const CONTENT_FILE: &str = "content";
 const MAX_MIME_LEN: usize = 127;
-
-/// Directory for the server's per-user files, private to the user; see
-/// [`tilr_proto::local::runtime_dir`].
-pub fn runtime_dir() -> PathBuf {
-    tilr_proto::local::runtime_dir()
-}
 
 pub fn clipboard_dir(runtime_dir: &Path) -> PathBuf {
     runtime_dir.join("clipboard")
@@ -59,23 +47,6 @@ pub fn clipboard_dir(runtime_dir: &Path) -> PathBuf {
 
 pub fn shim_dir(runtime_dir: &Path) -> PathBuf {
     runtime_dir.join("bin")
-}
-
-/// Create `dir` readable by its owner only, and make sure it is ours: under
-/// a shared /tmp somebody else could have made it first.
-pub fn private_dir(dir: &Path) -> Result<()> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .with_context(|| format!("create {}", dir.display()))?;
-    let meta = fs::metadata(dir).with_context(|| format!("stat {}", dir.display()))?;
-    // SAFETY: geteuid has no preconditions.
-    if meta.uid() != unsafe { libc::geteuid() } {
-        bail!("{} belongs to another user", dir.display());
-    }
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-        .with_context(|| format!("restrict {}", dir.display()))
 }
 
 /// Put links to `exe` named `names` into the shim directory and return it.

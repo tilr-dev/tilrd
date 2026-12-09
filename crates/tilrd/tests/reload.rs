@@ -803,7 +803,7 @@ async fn stopping_the_server_after_a_reload_ends_the_shells() {
     eventually("the shell exits", || !process_alive(pid)).await;
 }
 
-// What follows makes a reload go wrong at a chosen place, see `src/fail.rs`.
+// What follows makes a reload go wrong at a chosen place, see `tilrd-common/src/fail.rs`.
 
 /// A copy of the server in a directory of its own, where things go wrong as
 /// `failpoints` says.

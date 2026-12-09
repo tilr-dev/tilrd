@@ -31,8 +31,9 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::time::{activity_instant, measurement_instant, now_ms, shared_clock_us};
-use crate::{link, pty, reload};
+use crate::{link, pty};
+use tilrd_common::reload;
+use tilrd_common::time::{activity_instant, measurement_instant, now_ms, shared_clock_us};
 
 /// Minimum spacing between frames. Output arriving faster is coalesced.
 const FRAME_INTERVAL: Duration = Duration::from_millis(8);
@@ -69,9 +70,9 @@ pub struct Args {
 }
 
 /// Version of what a reloading pane process leaves its successor
-/// ([`PaneHandover`]). Raise it with any change an older or newer pane
-/// process would misread.
-pub const STATE_FORMAT: u32 = 3;
+/// ([`PaneHandover`]); kept with the other formats `state-formats` prints
+/// ([`reload::PANE_STATE_FORMAT`]).
+pub const STATE_FORMAT: u32 = reload::PANE_STATE_FORMAT;
 
 /// The state the pane process that exec'd this one left for it. `None` if
 /// this process starts a pane of its own.
@@ -97,8 +98,8 @@ fn decode_handover(bytes: &[u8]) -> Result<PaneHandover> {
 /// up to where it would take over the pty and the shell.
 pub fn check(args: &Args, state: &Path) -> Result<()> {
     let handover = decode_handover(&reload::read_check_file(state)?)?;
-    crate::fail::point("pane-resume")?;
-    crate::fail::point(&format!("pane-resume:{}", args.id))?;
+    tilrd_common::fail::point("pane-resume")?;
+    tilrd_common::fail::point(&format!("pane-resume:{}", args.id))?;
     if handover.master < 0 || handover.shell_pid == 0 {
         bail!("the state names no pty or no shell");
     }
@@ -183,7 +184,7 @@ pub fn run(args: Args) -> Result<()> {
     let result = runtime.block_on(serve(args, start_args, title));
     // The pane has ended (a reload does not get here): its sandbox's leftovers go.
     if let Some(id) = sandboxed {
-        crate::sandbox::remove_pane_dir(&crate::clipboard::runtime_dir(), &id);
+        crate::sandbox::remove_pane_dir(&tilrd_common::paths::runtime_dir(), &id);
     }
     // The stdin reader may sit in a blocking read that only ends when the
     // supervisor closes the pipe; exit without waiting for it.
@@ -287,8 +288,8 @@ async fn serve(
     let mut kill_at = None;
     let mut hung_up = Vec::new();
     let (master, shell, screen, seq) = if let Some(handover) = take_handover(&args.id)? {
-        crate::fail::point("pane-resume-live")?;
-        crate::fail::point(&format!("pane-resume-live:{id}"))?;
+        tilrd_common::fail::point("pane-resume-live")?;
+        tilrd_common::fail::point(&format!("pane-resume-live:{id}"))?;
         // SAFETY: the process that exec'd this one left the descriptor open
         // for it and nothing else here owns it.
         let master = unsafe { OwnedFd::from_raw_fd(handover.master) };
@@ -435,7 +436,7 @@ async fn serve(
             let (cols, rows) = pane.screen.size();
             ack.cols = cols.into();
             ack.rows = rows.into();
-            crate::fail::point("input-before-ack")?;
+            tilrd_common::fail::point("input-before-ack")?;
             link::write_tagged(
                 &mut pane.to_supervisor,
                 link::kind::INPUT_ACK,
@@ -456,7 +457,7 @@ async fn serve(
                         pane.on_output(&buf[..n]).await?;
                         pane.send_copies().await?;
                         #[cfg(feature = "failpoints")]
-                        crate::fail::point_async("pane-output-applied".into()).await;
+                        tilrd_common::fail::point_async("pane-output-applied".into()).await;
                     }
                     Ok(Err(err)) => return Err(err).context("read pty"),
                     Err(_would_block) => {}
@@ -481,7 +482,7 @@ async fn serve(
                         Ok(msg) => {
                             pane.on_message(msg)?;
                             #[cfg(feature = "failpoints")]
-                            crate::fail::point_async("pane-input-applied".into()).await;
+                            tilrd_common::fail::point_async("pane-input-applied".into()).await;
                         }
                         Err(err) => tracing::warn!(pane = pane.id, "bad packet from supervisor: {err}"),
                     }
@@ -551,7 +552,7 @@ async fn serve(
 async fn wait_for_frame(deadline: Instant) {
     tokio::time::sleep_until(deadline).await;
     #[cfg(feature = "failpoints")]
-    crate::fail::point_async("pane-frame-ready".into()).await;
+    tilrd_common::fail::point_async("pane-frame-ready".into()).await;
 }
 
 impl Pane {
@@ -560,7 +561,7 @@ impl Pane {
         self.screen.feed(bytes);
         self.pending_input.extend(self.screen.take_replies());
         #[cfg(feature = "failpoints")]
-        crate::time::advance_frame_stage(crate::time::FrameStage::Parse);
+        tilrd_common::time::advance_frame_stage(tilrd_common::time::FrameStage::Parse);
         let stats = &mut self.stats;
         stats.parse += measurement_instant().saturating_duration_since(start);
         stats.first_output_at.get_or_insert(start);
@@ -594,7 +595,7 @@ impl Pane {
             self.foreground = foreground;
             #[cfg(feature = "failpoints")]
             if foreground.is_some_and(|pid| pid != shell) {
-                crate::fail::point(&format!("pane-title-read-command:{}", self.id))
+                tilrd_common::fail::point(&format!("pane-title-read-command:{}", self.id))
                     .expect("pane command title test synchronization");
             }
             self.foreground_command = foreground
@@ -604,7 +605,7 @@ impl Pane {
         self.title
             .set(shell, &self.cwd, self.foreground_command.as_deref());
         #[cfg(feature = "failpoints")]
-        crate::fail::point(&format!("pane-title-polled:{}", self.id))
+        tilrd_common::fail::point(&format!("pane-title-polled:{}", self.id))
             .expect("pane title test synchronization");
         if finished {
             self.report_activity(PaneActivityKind::CommandFinished, now_ms())
@@ -748,10 +749,10 @@ impl Pane {
         let Some(shell_pid) = self.shell.pid() else {
             return anyhow::anyhow!("the shell has already exited");
         };
-        if let Err(err) = crate::fail::point("pane-reload-before-exec") {
+        if let Err(err) = tilrd_common::fail::point("pane-reload-before-exec") {
             return err;
         }
-        let exe = crate::exe();
+        let exe = tilrd_common::exe();
         let master = self.pty.get_ref().as_raw_fd();
         let handover = PaneHandover {
             format: STATE_FORMAT,
@@ -795,7 +796,7 @@ impl Pane {
         };
         let handover = handover.encode_to_vec();
         // Between the snapshot and the successor taking over.
-        if let Err(err) = crate::fail::point("pane-reload-after-snapshot") {
+        if let Err(err) = tilrd_common::fail::point("pane-reload-after-snapshot") {
             return err;
         }
         // The successor shows it can resume before this process is gone.
@@ -862,8 +863,8 @@ impl Pane {
             return Ok(());
         }
         if msg.input_probe != 0 {
-            crate::fail::point("input-before-probe")?;
-            crate::fail::point(&format!("input-before-probe:{}", self.id))?;
+            tilrd_common::fail::point("input-before-probe")?;
+            tilrd_common::fail::point(&format!("input-before-probe:{}", self.id))?;
             let seq = self
                 .delivery
                 .get(&msg.input_identity)
@@ -900,7 +901,7 @@ impl Pane {
             }
             // WebSocket ordering and ordered replay guarantee increasing sequences.
             state.accepted = delivery_seq;
-            crate::fail::point("input-before-apply")?;
+            tilrd_common::fail::point("input-before-apply")?;
         }
         /// How an input message is credited.
         enum Credit {
@@ -1130,11 +1131,11 @@ impl Pane {
             // The output seen so far waits for the frame that shows it, and
             // `wait_us` counts from the first of it.
             #[cfg(feature = "failpoints")]
-            crate::fail::point("frame-stage-no-frame")?;
+            tilrd_common::fail::point("frame-stage-no-frame")?;
             return Ok(());
         };
         #[cfg(feature = "failpoints")]
-        crate::time::advance_frame_stage(crate::time::FrameStage::Build);
+        tilrd_common::time::advance_frame_stage(tilrd_common::time::FrameStage::Build);
         let build = measurement_instant().saturating_duration_since(build_start);
         self.input_credited = false;
         let stats = std::mem::take(&mut self.stats);
@@ -1160,7 +1161,7 @@ impl Pane {
         let encode_start = measurement_instant();
         let packet = tilr_proto::encode(&ServerMessage::from(server_message::Msg::Frame(frame)));
         #[cfg(feature = "failpoints")]
-        crate::time::advance_frame_stage(crate::time::FrameStage::Encode);
+        tilrd_common::time::advance_frame_stage(tilrd_common::time::FrameStage::Encode);
         self.last_encode = measurement_instant().saturating_duration_since(encode_start);
         link::write_tagged(
             &mut self.to_supervisor,

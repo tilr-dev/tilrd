@@ -492,8 +492,72 @@ pub fn list(dir: &Path, home: Option<&Path>) -> Result<Vec<Listed>, String> {
         .collect())
 }
 
+/// Profile directories for tests, here and in the crates that use this one.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    /// A directory tree for one test, standing in for the home directory: the check
+    /// of the directories above a profile stops there, as at a real home, so the tree
+    /// may live in the system's temporary directory (`/tmp` itself would be refused).
+    /// Removed when dropped.
+    pub struct Scratch {
+        root: PathBuf,
+    }
+
+    impl Scratch {
+        pub fn new() -> Self {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "tilrd-profile-test-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+            Self { root }
+        }
+
+        /// The home directory of the tree.
+        pub fn home(&self) -> Option<&Path> {
+            Some(&self.root)
+        }
+
+        /// A new directory `name` in the tree, mode 0700.
+        pub fn dir(&self, name: &str) -> PathBuf {
+            let dir = self.root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            dir
+        }
+    }
+
+    impl Default for Scratch {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// Write `text` into `dir/name` with mode `mode`.
+    pub fn write(dir: &Path, name: &str, text: &str, mode: u32) -> PathBuf {
+        let file = dir.join(name);
+        std::fs::write(&file, text).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        file
+    }
+}
+
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
+    use super::test_support::{Scratch, write};
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
@@ -629,56 +693,6 @@ pub(crate) mod tests {
         ] {
             assert!(!valid_name(bad), "{bad:?}");
         }
-    }
-
-    /// A directory tree for one test, standing in for the home directory: the check
-    /// of the directories above a profile stops there, as at a real home, so the tree
-    /// may live in the system's temporary directory (`/tmp` itself would be refused).
-    /// Removed when dropped.
-    pub(crate) struct Scratch {
-        root: PathBuf,
-    }
-
-    impl Scratch {
-        pub(crate) fn new() -> Self {
-            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            let root = std::env::temp_dir().join(format!(
-                "tilrd-profile-test-{}-{}",
-                std::process::id(),
-                N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            ));
-            let _ = std::fs::remove_dir_all(&root);
-            std::fs::create_dir_all(&root).unwrap();
-            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-            Self { root }
-        }
-
-        /// The home directory of the tree.
-        pub(crate) fn home(&self) -> Option<&Path> {
-            Some(&self.root)
-        }
-
-        /// A new directory `name` in the tree, mode 0700.
-        pub(crate) fn dir(&self, name: &str) -> PathBuf {
-            let dir = self.root.join(name);
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-            dir
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.root);
-        }
-    }
-
-    /// Write `text` into `dir/name` with mode `mode`.
-    pub(crate) fn write(dir: &Path, name: &str, text: &str, mode: u32) -> PathBuf {
-        let file = dir.join(name);
-        std::fs::write(&file, text).unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
-        file
     }
 
     #[test]

@@ -5,29 +5,25 @@ mod cloud;
 mod config;
 mod durable;
 mod exec;
-mod fail;
 mod files;
 mod host;
 mod identity;
-mod link;
 mod local;
 mod metrics;
 mod notify;
 mod outbox;
-mod pane;
-mod profile;
 mod ps;
-mod pty;
-mod reload;
 mod reload_request;
-mod sandbox;
-mod shell;
 mod socks;
 mod supervisor;
 mod test_owner;
-mod time;
-mod title;
 mod update;
+
+// The pane process, launch profiles and the pane sandbox (crate tilr-panes) and
+// what the server shares with them (tilrd-common), under the paths the server uses.
+use tilr_panes::{link, pane, profile, pty, sandbox, shell};
+pub use tilrd_common::exe;
+use tilrd_common::{fail, reload, time};
 
 /// The bus broker, declared in `supervisor` (see `bus/mod.rs`).
 use supervisor::bus;
@@ -35,7 +31,6 @@ use supervisor::bus;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
@@ -244,14 +239,6 @@ enum CloudCommand {
     Logout,
     /// Say whether this machine is linked.
     Status,
-}
-
-/// Path this process was started from. Asked once at startup: on Linux the
-/// answer goes stale as soon as the file is replaced, which is exactly when
-/// a reload needs it.
-pub fn exe() -> &'static Path {
-    static EXE: OnceLock<PathBuf> = OnceLock::new();
-    EXE.get_or_init(|| std::env::current_exe().expect("locate own executable"))
 }
 
 fn main() -> anyhow::Result<ExitCode> {

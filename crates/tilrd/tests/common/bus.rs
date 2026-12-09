@@ -32,7 +32,7 @@ pub struct BusOptions {
     pub bus_toml: Option<String>,
     /// The text of `server.toml` in the configuration directory.
     pub server_toml: Option<String>,
-    /// `TILR_FAILPOINTS` (src/fail.rs).
+    /// `TILR_FAILPOINTS` (tilrd-common/src/fail.rs).
     pub failpoints: String,
     /// More environment of the server.
     pub env: Vec<(String, String)>,

@@ -352,7 +352,7 @@ impl Server {
     }
 
     /// Start a server in which things go wrong where `failpoints` says, see
-    /// `src/fail.rs`. It hands them on to what it reloads into.
+    /// `tilrd-common/src/fail.rs`. It hands them on to what it reloads into.
     pub fn start_failing(dir: PathBuf, exe: &Path, args: &[&str], failpoints: &str) -> Self {
         Self::start_full(dir, exe, args, failpoints, &[])
     }

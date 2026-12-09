@@ -1,0 +1,40 @@
+[package]
+name = "tilr-panes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Panes of tilrd: the pane process (pty, shell, screen model), launch profiles and the pane sandbox"
+
+[features]
+# Fault injection for the tests, see tilrd-common's fail.rs.
+failpoints = ["tilrd-common/failpoints"]
+# Helpers for the tests of crates that use this one (profile directories).
+test-support = []
+
+[dependencies]
+tilrd-common = { path = "../tilrd-common" }
+tilr-proto.workspace = true
+tilr-bus = { path = "../tilr-bus" }
+tilr-screen.workspace = true
+anyhow.workspace = true
+bytes.workspace = true
+clap = { version = "4", features = ["derive", "env"] }
+libc = "0.2"
+prost.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "process", "signal", "time", "fs"] }
+toml = "1.1"
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The pane sandbox (src/sandbox/linux.rs): Landlock rulesets. The seccomp filter is
+# assembled by hand on libc's definitions.
+landlock = "0.4.7"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

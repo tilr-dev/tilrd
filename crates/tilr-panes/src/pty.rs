@@ -294,8 +294,8 @@ pub(crate) fn spawn_with(
         }
         None => {
             let shims =
-                std::env::var_os(crate::clipboard::SHIMS_ENV).is_some_and(|dir| !dir.is_empty());
-            let wrappers = crate::shell::wrapper_dir(&crate::clipboard::runtime_dir());
+                std::env::var_os(tilrd_common::paths::SHIMS_ENV).is_some_and(|dir| !dir.is_empty());
+            let wrappers = crate::shell::wrapper_dir(&tilrd_common::paths::runtime_dir());
             let home = user.home.clone();
             let env = |name: &str| {
                 std::env::var_os(name)

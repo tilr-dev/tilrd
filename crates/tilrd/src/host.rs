@@ -41,6 +41,7 @@ use tokio::net::UnixListener;
 use tokio::sync::oneshot;
 
 use crate::clipboard;
+pub use tilrd_common::paths::runtime_socket;
 
 /// The socket of the server the pane belongs to. Set for every pane.
 pub const SOCK_ENV: &str = "TILR_SOCK";
@@ -48,9 +49,6 @@ pub const SOCK_ENV: &str = "TILR_SOCK";
 pub const SERVER_ENV: &str = "TILR_SERVER";
 /// The name this executable answers to as the command for programs in panes.
 pub const SHIM: &str = "tilr";
-/// Longest path a Unix socket can be bound at (macOS allows 104 bytes with
-/// the terminating zero, Linux 108).
-const MAX_SOCKET_PATH: usize = 103;
 /// Most a program may send on one connection.
 const MAX_INPUT: u64 = 1 << 20;
 /// [`Request::name`] of a copy to the clipboard.
@@ -100,26 +98,6 @@ pub type Deliver =
 /// A path too long for a socket falls back to `/tmp/tilr-<uid>`.
 pub fn socket_path(server_id: &str) -> PathBuf {
     runtime_socket(Path::new(&format!("{server_id}.sock")))
-}
-
-/// Where a socket of the server's named `name` (relative, possibly with a
-/// directory) goes: as [`socket_path`]'s.
-pub fn runtime_socket(name: &Path) -> PathBuf {
-    let explicit = std::env::var_os("TILR_RUNTIME_DIR").is_some_and(|dir| !dir.is_empty())
-        || std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| !dir.is_empty());
-    let dir = match std::env::home_dir() {
-        Some(home) if cfg!(target_os = "macos") && !explicit => {
-            home.join("Library/Application Support/tilr")
-        }
-        _ => clipboard::runtime_dir(),
-    };
-    let path = dir.join(name);
-    if path.as_os_str().len() <= MAX_SOCKET_PATH {
-        return path;
-    }
-    // SAFETY: geteuid has no preconditions.
-    let uid = unsafe { libc::geteuid() };
-    Path::new("/tmp").join(format!("tilr-{uid}")).join(name)
 }
 
 /// Where this server's host socket goes: `<server_id>.sock`, unless that

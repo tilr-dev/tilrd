@@ -102,12 +102,12 @@ const FILES: [(&str, &str); 2] = [("zsh/.zshenv", ZSHENV), ("bash/env.sh", BASH_
 /// files), each replaced whole. Returns the directory.
 pub fn install_wrappers(runtime_dir: &Path) -> Result<PathBuf> {
     let dir = wrapper_dir(runtime_dir);
-    crate::clipboard::private_dir(&dir)?;
+    tilrd_common::paths::private_dir(&dir)?;
     for (name, text) in FILES {
         // Written aside, synced and renamed, and only when it changed: a
         // pane starting meanwhile, of this server or another of the user's,
         // never reads half a file or finds none.
-        crate::reload::write_shared_file(&dir.join(name), text.as_bytes())?;
+        tilrd_common::reload::write_shared_file(&dir.join(name), text.as_bytes())?;
     }
     Ok(dir)
 }
