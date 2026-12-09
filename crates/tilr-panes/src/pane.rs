@@ -174,6 +174,7 @@ fn supervisor_pipe() -> std::io::Result<pipe::Receiver> {
 }
 
 pub fn run(args: Args) -> Result<()> {
+    ignore_reload_requests();
     let start_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let title = crate::title::Title::new(&start_args);
     // The screen model is not Send, so everything runs on this one thread.
@@ -190,6 +191,23 @@ pub fn run(args: Args) -> Result<()> {
     // supervisor closes the pipe; exit without waiting for it.
     runtime.shutdown_background();
     result
+}
+
+/// A reload request (SIGUSR1) is for a server: one that reaches a pane process
+/// by mistake would end it, and its shell with it. A handler that does nothing
+/// takes it instead of ignoring it: a handler goes back to the default on exec,
+/// so the shell and the successor of a reload start as usual (the mask is left
+/// as it is).
+fn ignore_reload_requests() {
+    extern "C" fn nothing(_: libc::c_int) {}
+    // SAFETY: a zeroed sigaction with a valid handler and an empty mask.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = nothing as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        libc::sigemptyset(&mut action.sa_mask);
+        action.sa_flags = libc::SA_RESTART;
+        libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut());
+    }
 }
 
 struct Pane {

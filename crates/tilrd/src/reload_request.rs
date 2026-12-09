@@ -15,16 +15,15 @@ use clap::Parser;
 /// their supervisor, but must never receive a reload signal themselves.
 pub fn request(exe: &Path) -> Result<()> {
     let exe = std::fs::canonicalize(exe).context("resolve the installation path for reload")?;
-    let candidates: Vec<(i32, i32)> = processes()?
-        .into_iter()
-        .filter(|(pid, _)| is_supervisor(*pid, &exe))
-        .collect();
-    for &(pid, parent) in &candidates {
-        if candidates.iter().any(|(candidate, _)| *candidate == parent) {
-            continue;
-        }
+    let supervisor = |pid| {
+        process(pid).is_some_and(|(image, args)| {
+            let image = std::fs::canonicalize(&image).unwrap_or(image);
+            image == exe && is_supervisor(&args)
+        })
+    };
+    for pid in selected(&processes()?, supervisor) {
         // Recheck after discovery; exited processes are harmless.
-        if !is_supervisor(pid, &exe) {
+        if !supervisor(pid) {
             continue;
         }
         // SAFETY: kill has no memory-safety preconditions.
@@ -36,6 +35,57 @@ pub fn request(exe: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Of `processes` (pid, parent), those to signal: the ones running the
+/// installation as a server (`supervisor`), except the check children of
+/// one, which run with its command line.
+fn selected(processes: &[(i32, i32)], supervisor: impl Fn(i32) -> bool) -> Vec<i32> {
+    let candidates: Vec<(i32, i32)> = processes
+        .iter()
+        .copied()
+        .filter(|(pid, _)| supervisor(*pid))
+        .collect();
+    candidates
+        .iter()
+        .filter(|(_, parent)| !candidates.iter().any(|(pid, _)| pid == parent))
+        .map(|(pid, _)| *pid)
+        .collect()
+}
+
+/// Whether `args`, a command line of the installation's executable, is that of
+/// a server: no subcommand, and not a pane process whose title replaced its
+/// command line ([`is_pane_title`]).
+fn is_supervisor(args: &[OsString]) -> bool {
+    !is_pane_title(args) && crate::Cli::try_parse_from(args).is_ok_and(|cli| cli.command.is_none())
+}
+
+/// Whether `args` is the command line of a pane process after it put its title
+/// there (`tilr_panes::title`): one argument `<argv0> pane --id <uuid> … [shell
+/// <pid> in <cwd>…]` (on macOS followed by empty ones, as many as it started
+/// with). It no longer has the subcommand `pane` and would read as a server
+/// started with no arguments; it is told by its form instead, which holds
+/// wherever the pane process sits in the process tree.
+fn is_pane_title(args: &[OsString]) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    const PANE: &[u8] = b" pane --id ";
+    const SHELL: &[u8] = b" [shell ";
+    let Some((title, rest)) = args.split_first() else {
+        return false;
+    };
+    let title = title.as_bytes();
+    if !rest.iter().all(|arg| arg.is_empty()) || !title.ends_with(b"]") {
+        return false;
+    }
+    let Some(at) = title.windows(PANE.len()).position(|bytes| bytes == PANE) else {
+        return false;
+    };
+    let after = &title[at + PANE.len()..];
+    after
+        .get(..36)
+        .and_then(|id| std::str::from_utf8(id).ok())
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+        && after.windows(SHELL.len()).any(|bytes| bytes == SHELL)
 }
 
 #[cfg(target_os = "linux")]
@@ -83,14 +133,6 @@ fn processes() -> Result<Vec<(i32, i32)>> {
             Some((words.next()?.parse().ok()?, words.next()?.parse().ok()?))
         })
         .collect())
-}
-
-fn is_supervisor(pid: i32, exe: &Path) -> bool {
-    let Some((image, args)) = process(pid) else {
-        return false;
-    };
-    let image = std::fs::canonicalize(&image).unwrap_or(image);
-    image == exe && crate::Cli::try_parse_from(args).is_ok_and(|cli| cli.command.is_none())
 }
 
 #[cfg(target_os = "linux")]
@@ -145,4 +187,62 @@ fn process(pid: i32) -> Option<(PathBuf, Vec<OsString>)> {
         .map(|arg| OsString::from_vec(arg.to_vec()))
         .collect();
     Some((image, args))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    const ID: &str = "a7b1fb2a-5ec6-4c3e-ad53-b2862f57937a";
+
+    #[test]
+    fn a_pane_process_with_its_title_is_not_a_supervisor() {
+        let exe = "/tmp/second installation/tilrd";
+        // Linux: one argument.
+        let title = format!("{exe} pane --id {ID} --cols 100 [shell 4242 in /home/u: vim]");
+        assert!(is_pane_title(&args(&[&title])));
+        assert!(!is_supervisor(&args(&[&title])));
+        // macOS: as many arguments as it started with, the rest empty.
+        assert!(!is_supervisor(&args(&[&title, "", "", ""])));
+        // Before its title is set, the subcommand tells it.
+        assert!(!is_supervisor(&args(&[exe, "pane", "--id", ID])));
+        // A server, also with a path that looks a little like a title.
+        assert!(is_supervisor(&args(&[exe])));
+        assert!(is_supervisor(&args(&["/x/ pane --id [shell ]/tilrd"])));
+        assert!(is_supervisor(&args(&[exe, "--socket", "/tmp/s"])));
+        assert!(!is_supervisor(&args(&[exe, "panes"])));
+    }
+
+    #[test]
+    fn only_the_servers_are_selected_not_their_providers_panes_or_checks() {
+        let exe = "/opt/tilr/tilrd";
+        let title = format!("{exe} pane --id {ID} [shell 41 in /]");
+        // pid, parent, command line.
+        let tree: Vec<(i32, i32, Vec<OsString>)> = vec![
+            (10, 1, args(&[exe, "--socket", "/tmp/s"])),
+            // Its check child: the same command line.
+            (11, 10, args(&[exe, "--socket", "/tmp/s"])),
+            // The pane provider, and a pane process of it with its title.
+            (20, 10, args(&[exe, "panes"])),
+            (30, 20, args(&[&title])),
+            // A pane process whose provider is gone.
+            (31, 1, args(&[&title])),
+            // A second server.
+            (50, 1, args(&[exe])),
+        ];
+        let processes: Vec<(i32, i32)> = tree
+            .iter()
+            .map(|(pid, parent, _)| (*pid, *parent))
+            .collect();
+        let supervisor = |pid| {
+            tree.iter()
+                .find(|(candidate, _, _)| *candidate == pid)
+                .is_some_and(|(_, _, args)| is_supervisor(args))
+        };
+        assert_eq!(selected(&processes, supervisor), [10, 50]);
+    }
 }
