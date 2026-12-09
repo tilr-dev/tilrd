@@ -456,6 +456,13 @@ pub fn run(options: Options) -> Result<()> {
 
             let host_socket = set_up_host_socket(&server_id, events_tx.clone());
             let (clipboard, mut pane_env) = set_up_shims(options.clipboard, host_socket.is_some());
+            // The runner gives the pane provider a `TILR_CONFIG_DIR` of its own,
+            // which the provider keeps from its panes: they get the server's.
+            if let Some(dir) =
+                std::env::var_os(tilr_bus::env::CONFIG_DIR).filter(|dir| !dir.is_empty())
+            {
+                pane_env.push((OsString::from(tilr_bus::env::CONFIG_DIR), dir));
+            }
             // `tilr` in a pane talks to this server.
             if let Some(local) = &local {
                 pane_env.push((

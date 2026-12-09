@@ -149,6 +149,9 @@ class WsLink(Link):
 async def open_fd(fd: int) -> Link:
     try:
         sock = socket.socket(fileno=fd)
+        # The server leaves it inheritable for this process; no program this
+        # process starts gets its connection.
+        sock.set_inheritable(False)
         sock.setblocking(False)
         reader, writer = await asyncio.open_unix_connection(sock=sock)
     except OSError as err:

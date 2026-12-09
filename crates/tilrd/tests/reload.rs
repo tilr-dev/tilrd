@@ -916,6 +916,76 @@ async fn a_client_keeps_its_frames_when_the_pane_provider_reloads_on_its_own() {
     assert!(server.logged("tilr.v1 forwarding: pane.output opened again"));
 }
 
+/// What a program in a pane must not get from the pane provider: the variables
+/// the runner starts an instance with and the provider's bus connection (a
+/// socket above descriptor 2). `TILR_CONFIG_DIR` is the server's own, as it was
+/// when the server started the panes itself.
+fn no_bus_in_pane(server: &Server) -> String {
+    let config_dir = server.dir.join("config");
+    script(
+        server,
+        "no-bus.sh",
+        &format!(
+            r#"leaks=0
+for name in TILR_INSTANCE TILR_PANES_ENV TILR_BUS_FD TILR_BUS_SOCK TILR_BUS_TOKEN; do
+  if env | grep -q "^$name="; then echo "leaked variable $name"; leaks=1; fi
+done
+if [ "$TILR_CONFIG_DIR" != '{}' ]; then echo "TILR_CONFIG_DIR=$TILR_CONFIG_DIR"; leaks=1; fi
+for f in /dev/fd/*; do
+  n=${{f##*/}}
+  case $n in 0|1|2) continue ;; esac
+  if [ -S "$f" ] || readlink "$f" 2>/dev/null | grep -q '^socket:'; then
+    echo "leaked socket descriptor $n"; leaks=1
+  fi
+done
+exit $leaks
+"#,
+            config_dir.display()
+        ),
+    )
+}
+
+async fn assert_no_bus_in_pane(server: &Server, client: &mut Client, pane_id: PaneId) {
+    let check = no_bus_in_pane(server);
+    let status = client.run(pane_id, &check).await;
+    assert_eq!(status, 0, "{}", client.screen.text());
+}
+
+/// A program in a pane of the built-in provider cannot speak on the bus as the
+/// provider: neither its descriptor nor its variables reach the pane, before and
+/// after a reload of the server (the provider reloading after it).
+#[tokio::test]
+async fn a_program_in_a_pane_gets_neither_the_bus_connection_nor_its_variables() {
+    let server = Server::start(&[]);
+    let mut client = Client::connect(&server).await;
+    let first = client.open_pane().await;
+    assert_no_bus_in_pane(&server, &mut client, first).await;
+
+    let mut client = reload(&server, client).await;
+    server.wait_panes_resumed(1).await;
+    client.hello().await;
+    client.subscribe(first).await;
+    assert_no_bus_in_pane(&server, &mut client, first).await;
+    let second = client.open_pane().await;
+    assert_no_bus_in_pane(&server, &mut client, second).await;
+}
+
+/// The same after the provider's own reload (the server's failed before its exec).
+#[cfg(feature = "failpoints")]
+#[tokio::test]
+async fn a_pane_opened_after_the_providers_own_reload_gets_no_bus_connection() {
+    let (server, _) = failing_server("reload-before-exec=error");
+    let mut client = Client::connect(&server).await;
+    let first = client.open_pane().await;
+
+    server.signal("-USR1");
+    server.wait_logged("reload failed").await;
+    server.wait_panes_resumed(1).await;
+    assert_no_bus_in_pane(&server, &mut client, first).await;
+    let second = client.open_pane().await;
+    assert_no_bus_in_pane(&server, &mut client, second).await;
+}
+
 #[cfg(feature = "failpoints")]
 #[tokio::test]
 async fn a_pane_that_cannot_hand_over_carries_on_in_the_code_it_has() {

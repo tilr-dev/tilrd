@@ -425,6 +425,8 @@ state format; platforms other than `linux-aarch64`.
 | The sandbox directories of the pane provider's panes are its own: a reload of the server keeps the one of a running pane; the provider, reloading after it, removes the stale one | `reload::pane_provider::the_sandbox_directory_of_a_pane_of_the_pane_provider_outlives_a_reload_of_the_server` |
 | The panes are the built-in pane provider's by default: a reload of the server keeps them (same shell, screen and size), the provider taking them over after it | `panes_of_the_built_in_pane_provider_survive_a_reload_of_the_server` |
 | † The server's reload fails before the exec (failpoint `reload-before-exec`); the pane provider, told `reloading`, reloads on its own: a `tilr.v1` client that kept its connection gets a full frame, then the shell's output (the forwarding opens `pane.output` again) | `a_client_keeps_its_frames_when_the_pane_provider_reloads_on_its_own` |
+| A program in a pane gets neither the pane provider's bus connection (no socket above descriptor 2) nor the runner's variables (`TILR_INSTANCE`, `TILR_PANES_ENV`, `TILR_BUS_*`), `TILR_CONFIG_DIR` the server's; also after a reload of the server, in the old pane and a new one | `a_program_in_a_pane_gets_neither_the_bus_connection_nor_its_variables` |
+| † The same after the pane provider's own reload (failpoint `reload-before-exec`) | `a_pane_opened_after_the_providers_own_reload_gets_no_bus_connection` |
 
 ## Clipboard — `tests/clipboard.rs`
 

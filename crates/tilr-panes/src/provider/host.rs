@@ -719,6 +719,11 @@ fn start_pane_process(
     if !create.command.is_empty() {
         cmd.arg("--").args(&create.command);
     }
+    // What the runner gave the provider is not the pane's: its bus connection
+    // would let a program in the pane speak as the provider.
+    for name in tilrd_common::pane_env::INSTANCE_ENV {
+        cmd.env_remove(name);
+    }
     cmd.envs(env.iter().map(|(name, value)| (name, value)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

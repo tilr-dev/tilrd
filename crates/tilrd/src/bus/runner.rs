@@ -1805,9 +1805,11 @@ fn launch(
     command.envs(base_env());
     command.envs(&module.env);
     command.envs(&spec.env);
-    command.env("TILR_INSTANCE", name);
+    // Every variable set here is in `pane_env::INSTANCE_ENV`: the pane provider
+    // keeps them from its panes.
+    command.env(bus_env::INSTANCE, name);
     if let Some(config_dir) = config_dir {
-        command.env("TILR_CONFIG_DIR", config_dir);
+        command.env(bus_env::CONFIG_DIR, config_dir);
     }
     if let Some(path) = runner.pane_env_for(name) {
         command.env(crate::pane_env::PANES_ENV, path);

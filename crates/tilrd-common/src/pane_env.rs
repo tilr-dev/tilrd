@@ -34,6 +34,21 @@ pub const PANES_ENV: &str = "TILR_PANES_ENV";
 /// (`<dir>/<pane id>.sock`); not put into the panes' environment.
 pub const AGENT_DIR: &str = "TILR_PANES_AGENT_DIR";
 
+/// The variables the runner starts an instance with besides the server's
+/// environment and its configuration: its name, the configuration directory, the
+/// file of the pane environment and its bus connection. They are the pane
+/// provider's own: it removes them from the environment of its pane processes, so
+/// that no program in a pane speaks on the bus as the provider. (The server's own
+/// `TILR_CONFIG_DIR`, if it has one, comes back in the pane environment.)
+pub const INSTANCE_ENV: [&str; 6] = [
+    tilr_bus::env::INSTANCE,
+    tilr_bus::env::CONFIG_DIR,
+    PANES_ENV,
+    tilr_bus::env::BUS_FD,
+    tilr_bus::env::BUS_SOCK,
+    tilr_bus::env::BUS_TOKEN,
+];
+
 /// Largest packet either side of a pane link takes.
 pub const MAX_PACKET: usize = 64 << 20;
 

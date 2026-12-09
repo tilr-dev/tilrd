@@ -867,6 +867,13 @@ fn take_bus_fd(fd: i32, taken: &AtomicBool) -> Result<OwnedFd, BusError> {
     if taken.swap(true, Ordering::SeqCst) {
         return Err(refuse("was taken already"));
     }
+    // The server leaves it inheritable for the exec into this process; from here
+    // on it is this process's connection, which no program it starts gets (one
+    // that execs itself in place hands it over on purpose).
+    // SAFETY: F_SETFD only sets the descriptor flags of the open `fd`.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+        return Err(refuse("cannot be kept from child processes"));
+    }
     // SAFETY: `fd` is an open socket the server left for this process to own
     // (design B10), and the flag above lets it be taken once.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
@@ -2656,6 +2663,23 @@ mod tests {
         // Neither refusal took anything: the file is still open.
         assert!(!taken.load(Ordering::SeqCst));
         assert!(file.metadata().is_ok());
+    }
+
+    #[test]
+    fn the_bus_descriptor_taken_is_kept_from_child_processes() {
+        let taken = AtomicBool::new(false);
+        let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let fd = ours.as_raw_fd();
+        // As the server leaves it: inheritable.
+        // SAFETY: plain fcntl on a descriptor this test owns.
+        assert_ne!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) }, -1);
+        std::mem::forget(ours);
+        let transport =
+            Transport::from_lookup(vars(&[("TILR_BUS_FD", &fd.to_string())]), &taken).unwrap();
+        // SAFETY: plain fcntl on a descriptor the transport owns.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+        drop(transport);
     }
 
     #[test]

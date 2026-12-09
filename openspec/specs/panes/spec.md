@@ -116,6 +116,16 @@ The program in a pane SHALL get the server's environment with `TERM=xterm-256col
 - **WHEN** the server runs with `NOTIFY_SOCKET`, `LISTEN_FDS` and `WATCHDOG_USEC` set and a pane runs `env`
 - **THEN** none of them is in the output
 
+### Requirement: A pane gets nothing of the pane provider's bus connection
+**ID**: panes-a-pane-gets-nothing-of-the-pane-provider-s-bus-connection
+A program in a pane SHALL get neither the pane provider's bus connection (no socket above descriptor 2) nor the variables the runner starts the provider with (`TILR_INSTANCE`, `TILR_PANES_ENV`, `TILR_BUS_FD`, `TILR_BUS_SOCK`, `TILR_BUS_TOKEN`); `TILR_CONFIG_DIR` SHALL be the server's own, if it has one. This SHALL hold after a reload of the server and after the provider's own reload.
+
+**Verified by**: `reload::a_program_in_a_pane_gets_neither_the_bus_connection_nor_its_variables`, `reload::a_pane_opened_after_the_providers_own_reload_gets_no_bus_connection` and `client::tests::the_bus_descriptor_taken_is_kept_from_child_processes` (`crates/tilr-bus/src/client.rs`).
+
+#### Scenario: A pane looks for the provider's connection
+- **WHEN** a pane, opened before or after a reload, runs `env` and lists `/dev/fd`
+- **THEN** none of those variables is set and no descriptor above 2 is a socket
+
 ### Requirement: The directory a pane starts in
 **ID**: panes-the-directory-a-pane-starts-in
 A pane SHALL start in `CreatePane.cwd` when it names an existing directory on the server's machine, and in the user's home directory when `cwd` is empty or is not a directory there; `PaneInfo.cwd` SHALL be that directory.
