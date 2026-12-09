@@ -1554,6 +1554,32 @@ impl BrokerHandle {
         }
     }
 
+    /// Attach a connection of tilrd's own, made in process (`tilr.v1`
+    /// forwarding): the other end of `fd` greets as on the Unix socket, the
+    /// owner. Removed with `tilr.v1`.
+    pub fn attach_in_process(&self, fd: OwnedFd) -> Attached {
+        let connection_id = self.next_connection_id();
+        let (state, watched) = watch::channel(ConnState::AwaitingHello);
+        super::transport::spawn_in_process(self.clone(), connection_id, fd, state);
+        Attached {
+            connection_id,
+            state: watched,
+        }
+    }
+
+    /// Wait until a live connection that is not draining provides `method`,
+    /// woken by each change of the state (no polling), or until `deadline`;
+    /// whether one does.
+    pub async fn wait_for_provider(&self, method: &str, deadline: Instant) -> bool {
+        self.wait_state(deadline, |st| {
+            st.providers.get(method).is_some_and(|ids| {
+                ids.iter()
+                    .any(|id| st.conns.get(id).is_some_and(|conn| !conn.draining))
+            })
+        })
+        .await
+    }
+
     // -----------------------------------------------------------------------
     // Envelopes from a connection
     // -----------------------------------------------------------------------

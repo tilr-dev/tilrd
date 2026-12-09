@@ -868,6 +868,37 @@ pub(super) fn spawn_stream(
     seat: Seat,
     state: watch::Sender<ConnState>,
 ) {
+    let (peer, transport, resumed) = (seat.peer, seat.transport, seat.resumed);
+    serve_stream(
+        broker,
+        id,
+        fd,
+        (peer, transport, resumed),
+        Some(seat),
+        state,
+    );
+}
+
+/// Serve a stream socket of tilrd's own (`tilr.v1` forwarding): no seat, greeted
+/// as a connection on the Unix socket.
+pub(super) fn spawn_in_process(
+    broker: BrokerHandle,
+    id: ConnId,
+    fd: OwnedFd,
+    state: watch::Sender<ConnState>,
+) {
+    let how = (Peer::Unix { pid: None }, Transport::UnixSocket, false);
+    serve_stream(broker, id, fd, how, None, state);
+}
+
+fn serve_stream(
+    broker: BrokerHandle,
+    id: ConnId,
+    fd: OwnedFd,
+    (peer, transport, resumed): (Peer, Transport, bool),
+    seat: Option<Seat>,
+    state: watch::Sender<ConnState>,
+) {
     tokio::spawn(async move {
         let stream = std::os::unix::net::UnixStream::from(fd);
         let stream = match stream
@@ -929,10 +960,7 @@ pub(super) fn spawn_stream(
             }
             let _ = writer.shutdown().await;
         });
-        let peer = seat.peer;
-        let transport = seat.transport;
-        let resumed = seat.resumed;
-        let mut seat = Some(seat);
+        let mut seat = seat;
         let mut greeted = false;
         let mut buf = BytesMut::with_capacity(64 << 10);
         let why = loop {

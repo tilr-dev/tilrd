@@ -57,6 +57,8 @@ pub mod control;
 pub mod core;
 /// Subscriptions and event delivery (`bus-broker-core`, then `bus-streams-events`).
 pub mod events;
+/// `tilr.v1` forwarding to the holder of `pane` (D6); deleted with `tilr.v1`.
+pub(crate) mod forward;
 /// `Identity`, `Rights`, `Principal`, `CallCtx` (`bus-broker-core`).
 pub mod identity;
 /// Spawning and supervising instances (`bus-instances`).

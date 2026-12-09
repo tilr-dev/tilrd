@@ -112,6 +112,9 @@ struct Backlog {
     /// Bulk packets queued without room ([`ToClient::queue_bulk_now`]) and
     /// not yet written.
     bulk_now: AtomicUsize,
+    /// Woken each time an interactive packet is written: what
+    /// [`ToClient::send_with_room`] waits on.
+    written: tokio::sync::Notify,
 }
 
 /// Where the supervisor queues packets for one client; clones go to the
@@ -173,6 +176,27 @@ impl ToClient {
                 | mpsc::error::TrySendError::Closed(queued) => queued.outgoing,
             }
         })
+    }
+
+    /// Queue a packet in the interactive lane once fewer than `below` packets
+    /// are queued there, waiting for the writer (no polling): the `tilr.v1`
+    /// forwarding's frames, which leave the rest of the lane to the supervisor.
+    /// `Err` once the connection is gone.
+    pub async fn send_with_room(&self, packet: Bytes, below: usize) -> Result<(), Bytes> {
+        loop {
+            let written = self.backlog.written.notified();
+            tokio::pin!(written);
+            written.as_mut().enable();
+            if self.closed() {
+                return Err(packet);
+            }
+            if self.backlog.packets.load(Ordering::Relaxed) < below {
+                return self
+                    .try_send(packet.into())
+                    .map_err(|outgoing| outgoing.packet);
+            }
+            written.await;
+        }
     }
 
     /// Queue a packet in the bulk lane, waiting for room: at most
@@ -293,8 +317,9 @@ impl Outbox {
             }
             return false;
         }
-        self.backlog.packets.fetch_sub(1, Ordering::Relaxed) == 1
-            && self.backlog.want_drained.swap(false, Ordering::Relaxed)
+        let emptied = self.backlog.packets.fetch_sub(1, Ordering::Relaxed) == 1;
+        self.backlog.written.notify_waiters();
+        emptied && self.backlog.want_drained.swap(false, Ordering::Relaxed)
     }
 }
 

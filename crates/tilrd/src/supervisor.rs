@@ -252,6 +252,8 @@ enum Event {
     Shutdown,
     /// A request of the bus core, run on this task (see [`bus::core`]).
     Core(bus::CoreCmd),
+    /// A client's `tilr.v1` forwarding is ready: its `HelloAck` goes out.
+    Forwarded(bus::forward::Ready),
 }
 
 /// Where a connection comes from.
@@ -276,6 +278,8 @@ type ReceivedPacket = (Bytes, Instant);
 
 struct PendingHello {
     ack: HelloAck,
+    /// Its forwarding (`bus::forward`) is not ready yet.
+    forwarding: bool,
     waiting: HashSet<PaneId>,
     started: Instant,
     packets: Vec<ReceivedPacket>,
@@ -311,6 +315,8 @@ struct Client {
     /// Panes awaiting a full frame after Subscribe or after this client
     /// lagged; see [`Supervisor::on_pane_output`].
     lagging: HashMap<PaneId, Lag>,
+    /// Its pane messages go to the holder of `pane` (`bus::forward`).
+    forward: Option<bus::forward::Forward>,
 }
 
 /// What a client missed of a pane while its frames were skipped.
@@ -743,6 +749,7 @@ pub fn run(options: Options) -> Result<()> {
                 copies: HashMap::new(),
                 last_copy: state.as_ref().map_or(0, |state| state.last_copy_id),
                 bus: bus::core::CoreState::new(broker, observers),
+                forwarding: bus::forward::Table::default(),
             };
             if let Some(state) = state {
                 supervisor.resume(state);
@@ -759,6 +766,7 @@ pub fn run(options: Options) -> Result<()> {
                         .is_ok_and(|id| supervisor.panes.contains_key(&id))
                 });
             }
+            bus::forward::start_watcher(&mut supervisor);
             crate::notify::ready();
             let local = supervisor.run(events_rx).await;
             // A reload does not get here: the successor binds the socket anew.
@@ -1806,6 +1814,8 @@ pub(crate) struct Supervisor {
     pub(crate) last_copy: u64,
     /// The bus core's observers and state (see [`bus::core::CoreState`]).
     bus: bus::core::CoreState,
+    /// What `tilr.v1` forwarding keeps (`bus::forward`).
+    forwarding: bus::forward::Table,
 }
 
 impl Supervisor {
@@ -1923,6 +1933,7 @@ impl Supervisor {
                         name: String::new(),
                         token: String::new(),
                         lagging: HashMap::new(),
+                        forward: None,
                     },
                 );
             }
@@ -2012,6 +2023,7 @@ impl Supervisor {
             // Handled by the event loop.
             Event::Reload | Event::Shutdown => {}
             Event::Core(cmd) => self.on_core(cmd),
+            Event::Forwarded(ready) => self.on_forwarded(ready).await,
         }
     }
 
@@ -2440,7 +2452,7 @@ impl Supervisor {
         if client
             .hello_pending
             .as_ref()
-            .is_some_and(|pending| pending.waiting.is_empty())
+            .is_some_and(|pending| pending.waiting.is_empty() && !pending.forwarding)
         {
             let pending = client.hello_pending.take().expect("pending hello");
             client.greeted = true;
@@ -2448,6 +2460,34 @@ impl Supervisor {
             return pending.packets;
         }
         Vec::new()
+    }
+
+    /// A client's forwarding is ready: its `HelloAck`, with the seq base of its
+    /// bus connection and what the holder applied of its input, then what it
+    /// sent meanwhile. Without a holder up it goes without forwarding: its pane
+    /// messages are answered with the refusal.
+    async fn on_forwarded(&mut self, ready: bus::forward::Ready) {
+        let Some(client) = self.clients.get_mut(&ready.client) else {
+            return;
+        };
+        let Some(pending) = &mut client.hello_pending else {
+            return;
+        };
+        pending.forwarding = false;
+        if let Some(seq_base) = ready.seq_base {
+            pending.ack.seq_base = seq_base;
+        }
+        pending.ack.applied_input = ready.applied;
+        let packets = self.finish_input_hello(ready.client);
+        self.replay_hello_packets(ready.client, packets).await;
+    }
+
+    /// The bus connection of a client's forwarding ended under it (superseded,
+    /// the server stopping): the client goes too, and connects again.
+    pub(crate) fn refuse_forwarded(&mut self, client_id: ClientId) {
+        if self.clients.contains_key(&client_id) {
+            self.refuse(client_id, "the connection to the pane provider ended");
+        }
     }
 
     async fn replay_hello_packets(&mut self, client_id: ClientId, packets: Vec<ReceivedPacket>) {
@@ -2564,6 +2604,20 @@ impl Supervisor {
             _ if !greeted => return self.refuse(client_id, "expected Hello first"),
             _ => {}
         }
+        if bus::forward::is_pane_message(&msg)
+            && self
+                .clients
+                .get(&client_id)
+                .is_some_and(|client| client.forward.is_some())
+        {
+            let message = ClientMessage {
+                msg: Some(msg),
+                seq: envelope.seq,
+                input_seq,
+                ..Default::default()
+            };
+            return bus::forward::route(self, client_id, message);
+        }
         if input_seq != 0
             && self
                 .clients
@@ -2656,6 +2710,22 @@ impl Supervisor {
                 };
                 let identity = self.clients[&client_id].input_identity.clone();
                 self.input_retention.reconnect(&identity);
+                if bus::forward::on(self) {
+                    let client = &self.clients[&client_id];
+                    let (id, name) = (client.client_id.clone(), client.name.clone());
+                    let forward = bus::forward::start(self, client_id, &id, &name);
+                    let client = self.clients.get_mut(&client_id).expect("connected");
+                    client.forward = Some(forward);
+                    client.hello_pending = Some(PendingHello {
+                        ack,
+                        forwarding: true,
+                        waiting: HashSet::new(),
+                        started: Instant::now(),
+                        packets: Vec::new(),
+                        queued_bytes: 0,
+                    });
+                    return;
+                }
                 let waiting: HashSet<_> = if identity.is_empty() {
                     HashSet::new()
                 } else {
@@ -2681,6 +2751,7 @@ impl Supervisor {
                     .expect("connected")
                     .hello_pending = Some(PendingHello {
                     ack,
+                    forwarding: false,
                     waiting,
                     started: Instant::now(),
                     packets: Vec::new(),
@@ -2899,10 +2970,13 @@ impl Supervisor {
     /// Pass a program's request on to the clients watching its pane that
     /// announced "host-events" in their Hello. Returns how many those are.
     fn on_host_event(&mut self, request: host::Request) -> Result<usize, String> {
-        let Some((pane_id, pane)) = self.pane_mut(&request.pane_id) else {
-            return Err(format!("no such pane: {}", request.pane_id));
-        };
-        let subscribers: Vec<ClientId> = pane.subscribers.iter().copied().collect();
+        let pane_id = request
+            .pane_id
+            .parse::<PaneId>()
+            .ok()
+            .filter(|id| self.panes.contains_key(id) || self.forwarding.known.contains(id))
+            .ok_or_else(|| format!("no such pane: {}", request.pane_id))?;
+        let subscribers = self.watchers(pane_id);
         let packet = tilr_proto::encode(&ServerMessage::from(server_message::Msg::HostEvent(
             HostEvent {
                 pane_id: pane_id.to_string(),
@@ -2961,7 +3035,10 @@ impl Supervisor {
     /// The server's `xclip` or `wl-copy` in a pane put a copy in the store:
     /// it goes to the clients watching the pane. Returns how many those are.
     fn on_shim_copy(&mut self, named: &str, copy_id: Option<u64>) -> Result<usize, String> {
-        let pane_id = self.pane_mut(named).map(|(pane_id, _)| pane_id);
+        let pane_id = named
+            .parse::<PaneId>()
+            .ok()
+            .filter(|id| self.panes.contains_key(id) || self.forwarding.known.contains(id));
         let Some(clipboard) = &self.clipboard else {
             return Err("the clipboard is turned off on this server".into());
         };
@@ -2983,18 +3060,37 @@ impl Supervisor {
     /// copies, in chunks on its bulk lane, ending a copy still being sent to
     /// it. Returns how many clients it goes to.
     fn send_copy(&mut self, pane_id: PaneId, mime: String, data: Bytes) -> usize {
-        if !self.panes.contains_key(&pane_id) {
+        if !self.panes.contains_key(&pane_id) && !self.forwarding.known.contains(&pane_id) {
             return 0;
         }
         self.last_copy += 1;
         let transfer_id = self.last_copy;
         // Hook of `bus-core-services`: `pane.copied` and `clipboard.get`.
         bus::core::clipboard::copied(self, pane_id, transfer_id, &mime, &data);
-        let Some(pane) = self.panes.get(&pane_id) else {
-            return 0;
-        };
+        self.copy_to_watchers(pane_id, transfer_id, mime, data)
+    }
+
+    /// The clients watching `pane_id`, the core's subscribers and those of the
+    /// `tilr.v1` forwarding.
+    fn watchers(&self, pane_id: PaneId) -> Vec<ClientId> {
+        let mut watchers = self.forwarding.watchers(pane_id);
+        if let Some(pane) = self.panes.get(&pane_id) {
+            watchers.extend(pane.subscribers.iter().copied());
+        }
+        watchers
+    }
+
+    /// Send copy `transfer_id` made in `pane_id` to the clients watching it
+    /// that take copies (`ClipboardWrite`); how many.
+    pub(crate) fn copy_to_watchers(
+        &mut self,
+        pane_id: PaneId,
+        transfer_id: u64,
+        mime: String,
+        data: Bytes,
+    ) -> usize {
         let mut sent = 0;
-        for &client_id in &pane.subscribers {
+        for client_id in self.watchers(pane_id) {
             let Some(client) = self.clients.get(&client_id) else {
                 continue;
             };
@@ -3548,6 +3644,7 @@ impl Supervisor {
         if let Some(execs) = &mut self.execs {
             execs.drop_client(client_id);
         }
+        bus::forward::drop_client(self, client_id);
         let had_subscriptions = !client.subscriptions.is_empty();
         for pane_id in client.subscriptions {
             if let Some(pane) = self.panes.get_mut(&pane_id) {
@@ -4077,6 +4174,7 @@ mod tests {
             copies: HashMap::new(),
             last_copy: 0,
             bus: bus::core::CoreState::default(),
+            forwarding: bus::forward::Table::default(),
         };
         let pane_id = PaneId::new_v4();
         let (to_pane, mut commands) = mpsc::unbounded_channel();

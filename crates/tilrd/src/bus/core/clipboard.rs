@@ -120,12 +120,20 @@ fn offered(s: &mut Supervisor, offer: Offer) -> u64 {
         total_size: data.len() as u64,
     };
     tracing::info!(pane = %offer.pane_id, size = data.len(), "clipboard: copied in a pane of the pane provider");
+    // The server's clipboard, as a copy in a pane of the core's: what the
+    // clipboard shims paste.
+    if let Some(clipboard) = &s.clipboard
+        && data.len() as u64 <= clipboard.max_bytes()
+        && let Err(err) = clipboard.publish(&offer.mime, &data)
+    {
+        tracing::warn!(pane = %offer.pane_id, "clipboard: store a copy: {err}");
+    }
     s.bus.slot::<Latest>().0 = Some(PaneCopy {
         transfer_id,
         pane_id: offer.pane_id.clone(),
         creator: Some(offer.creator.clone()),
-        mime: offer.mime,
-        data,
+        mime: offer.mime.clone(),
+        data: data.clone(),
     });
     if let Some(broker) = s.bus.broker() {
         broker.emit_owned(
@@ -135,6 +143,10 @@ fn offered(s: &mut Supervisor, offer: Offer) -> u64 {
             format!("pane:{}", offer.pane_id),
             offer.creator,
         );
+    }
+    // `tilr.v1` clients watching the pane through the forwarding.
+    if let Ok(pane_id) = offer.pane_id.parse() {
+        s.copy_to_watchers(pane_id, transfer_id, offer.mime, data);
     }
     transfer_id
 }

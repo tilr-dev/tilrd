@@ -3017,6 +3017,62 @@ mod pane_provider {
         }
     }
 
+    /// A `tilr.v1` client's pane is the pane provider's, through the forwarding
+    /// (D6): it is created (the bus lists it, made by the owner), takes input,
+    /// shows its output in frames, is resized and closed, with the events of the
+    /// provider pushed as `PaneList` and `PaneExited`.
+    #[tokio::test]
+    async fn a_pane_of_tilr_v1_is_served_by_the_pane_provider() {
+        use tilr_proto::{ClosePane, Resize, client_message::Msg as V1, server_message};
+        let server = BusServer::start(BusOptions {
+            pane_provider: true,
+            ..Default::default()
+        });
+        let owner = server.owner().await;
+        let mut client = Client::connect(&server).await;
+        let pane_id = client.open_pane().await;
+        let listed = list(&owner).await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].pane_id, pane_id.to_string());
+        assert_eq!(listed[0].created_by, "owner");
+        assert_eq!(client.run(pane_id, "echo forwarded").await, 0);
+        assert!(client.screen.text().contains("forwarded"));
+
+        client
+            .send(V1::Resize(Resize {
+                pane_id: pane_id.to_string(),
+                cols: 90,
+                rows: 20,
+                ..Default::default()
+            }))
+            .await;
+        loop {
+            let panes = client.pushed_pane_list().await;
+            if panes[0].cols == 90 && panes[0].rows == 20 {
+                break;
+            }
+        }
+        assert_eq!(list(&owner).await[0].cols, 90);
+
+        client
+            .send(V1::ClosePane(ClosePane {
+                pane_id: pane_id.to_string(),
+            }))
+            .await;
+        client
+            .wait_for(|msg| match msg {
+                server_message::Msg::PaneExited(exited)
+                    if exited.pane_id == pane_id.to_string() =>
+                {
+                    Some(())
+                }
+                _ => None,
+            })
+            .await;
+        assert!(list(&owner).await.is_empty());
+        assert!(client.list_panes().await.is_empty());
+    }
+
     /// With `[namespaces] pane = "panes"` and the instance `panes` running `tilrd
     /// panes`, the pane provider serves `pane.*` to a caller it asks the broker
     /// about (`bus.authorize`): the pane is the caller's, its events come from the

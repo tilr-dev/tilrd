@@ -89,7 +89,8 @@ fn builtin_panes_module() -> Module {
             crate::exe().to_string_lossy().into_owned(),
             "panes".to_owned(),
         ],
-        cwd: None,
+        // The home directory: the configuration directory need not exist.
+        cwd: Some("~".to_owned()),
         env: BTreeMap::new(),
     }
 }
