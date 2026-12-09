@@ -369,7 +369,7 @@ async fn providing_emitting_and_subscribing_need_rights() {
     )
     .await;
 
-    // A forged core event, even with emit = ["*"]: nobody gets it. Events of one
+    // A forged pane event, even with emit = ["*"]: nobody gets it. Events of one
     // sender arrive in order, so once `test.c` (sent after it) is in, a delivered
     // forgery would have come first.
     let mut all = owner.subscribe("*.>").await.unwrap();
@@ -390,10 +390,16 @@ async fn providing_emitting_and_subscribing_need_rights() {
             break;
         }
     }
-    // The broker drops it before the authorizer (its own audit line).
+    // The broker drops it before the authorizer (its own audit line): `pane` is
+    // the built-in pane provider's.
     wait_logged(
         &server,
-        &["tilrd::bus::audit", "namespace of tilrd", "pane.exited"],
+        &[
+            "tilrd::bus::audit",
+            "a namespace another participant holds",
+            "pane.exited",
+            "holder=\"instance:panes\"",
+        ],
     )
     .await;
 }
@@ -443,7 +449,7 @@ async fn control_methods_need_control_rights() {
     let t2 = wait_up(&server, &owner, "t-2").await;
     // The owner: every control method; server.reload and server.update pass
     // authorization (a malformed request: nothing reloads or updates).
-    assert_eq!(names(&owner).await, ["t-1", "t-2"]);
+    assert_eq!(names(&owner).await, ["panes", "t-1", "t-2"]);
     method_list(&owner).await;
     for method in ["server.reload", "server.update"] {
         allowed_but_malformed(calls(&owner, method, MALFORMED, CallOptions::default()).await);
@@ -471,7 +477,7 @@ async fn control_methods_need_control_rights() {
     // list: bus.instances and bus.methods answer, the rest not.
     let (list, _) = mint(&owner, "list", Rights::default().control(&["list"])).await;
     let bus = participant(&server, &list, "list").await;
-    assert_eq!(names(&bus).await, ["t-1", "t-2"]);
+    assert_eq!(names(&bus).await, ["panes", "t-1", "t-2"]);
     method_list(&bus).await;
     denied(calls(&bus, "bus.rotate_key", "", CallOptions::default()).await);
     assert_eq!(code(stop(&bus, "t-1", None).await), codes::DENIED);
@@ -593,9 +599,13 @@ async fn control_methods_need_control_rights() {
 
 #[tokio::test]
 async fn control_methods_need_their_right_with_no_instances() {
-    // No bus.toml: nothing is configured, so no instance is checked in the methods;
-    // the call needs the action over every instance itself.
-    let server = start();
+    // Nothing is configured (`pane` held by a token: no built-in pane provider),
+    // so no instance is checked in the methods; the call needs the action over
+    // every instance itself.
+    let server = BusServer::start(BusOptions {
+        bus_toml: Some("[namespaces]\npane = \"token:elsewhere\"\n".into()),
+        ..Default::default()
+    });
     let owner = server.owner().await;
     assert!(names(&owner).await.is_empty());
     reload_config(&owner).await.unwrap();
@@ -1889,4 +1899,242 @@ async fn a_renewal_comes_in_the_second_half_and_stops_at_the_minters_expiry() {
         .unwrap_err();
     assert_eq!(error.code, codes::BAD_REQUEST);
     assert!(error.message.starts_with("too early"), "{error}");
+}
+
+// ---------------------------------------------------------------------------
+// panes-out-of-core
+// ---------------------------------------------------------------------------
+
+/// The server with `[namespaces]` naming `holder` as the holder of `namespace`.
+fn start_holding(namespace: &str, holder: &str) -> BusServer {
+    BusServer::start(BusOptions {
+        bus_toml: Some(format!("[namespaces]\n{namespace} = \"{holder}\"\n")),
+        ..Default::default()
+    })
+}
+
+/// Only the holder of a namespace emits in it: an event of another participant with
+/// the right to emit there is dropped, the holder's arrives from it; only the holder
+/// sets `scope` and `scope_owner`, anyone else's are cleared.
+#[tokio::test]
+async fn only_the_holder_emits_in_a_held_namespace() {
+    let server = start_holding("demo", "token:holder");
+    let owner = server.owner().await;
+    let rights = Rights::default().emit(&["demo.*", "open.*"]);
+    let (holder, _) = mint(&owner, "holder", rights.clone()).await;
+    let (other, _) = mint(&owner, "other", rights).await;
+    let holder = participant(&server, &holder, "holder").await;
+    let other = participant(&server, &other, "other").await;
+    let mut events = bounded("subscribe", owner.subscribe("demo.*"))
+        .await
+        .unwrap();
+    let mut open = bounded("subscribe", owner.subscribe("open.*"))
+        .await
+        .unwrap();
+
+    bounded(
+        "emit",
+        other.emit_scoped("demo.forged", "x", "pane:1", "owner"),
+    )
+    .await
+    .unwrap();
+    bounded(
+        "emit",
+        holder.emit_scoped("demo.real", "y", "pane:1", "token:web"),
+    )
+    .await
+    .unwrap();
+    let event = bounded("the holder's event", events.next()).await.unwrap();
+    // Events of one connection arrive in order, and the forged one went first.
+    assert_eq!(event.subject, "demo.real");
+    assert_eq!(event.from, "token:holder");
+    assert_eq!(event.scope, "pane:1");
+    assert_eq!(event.scope_owner, "token:web");
+
+    // In a namespace nobody holds, a participant's scope is cleared.
+    bounded("emit", other.emit_scoped("open.x", "z", "pane:1", "owner"))
+        .await
+        .unwrap();
+    let event = bounded("an open event", open.next()).await.unwrap();
+    assert_eq!(event.from, "token:other");
+    assert_eq!((event.scope.as_str(), event.scope_owner.as_str()), ("", ""));
+}
+
+/// The holder of `pane` asks the broker with `bus.authorize` whether the caller of
+/// the call it handles may create a pane; the broker decides with that call's
+/// credential, as it does for the core. A call id not pending on the asker is
+/// `not_found`; a participant that holds no namespace of the call is `denied`.
+#[tokio::test]
+async fn the_pane_provider_asks_for_the_callers_pane_rights() {
+    use tilr_bus::bus::{AuthorizeReply, AuthorizeRequest, PaneCreateCheck, authorize_request};
+    let server = start_holding("pane", "token:prov");
+    let owner = server.owner().await;
+    let (prov, _) = mint(
+        &owner,
+        "prov",
+        Rights::default()
+            .provide(&["pane.*"])
+            .call(&["bus.authorize"]),
+    )
+    .await;
+    // `pane.create` with a text payload `<profile> <overrides 0|1>`: asks
+    // bus.authorize for its caller and answers `created` when allowed.
+    let create = Handler::unary(|request: Request| async move {
+        let payload = text(&request.payload);
+        let (profile, overrides) = payload.split_once(' ').unwrap_or((&payload, "0"));
+        let ask = AuthorizeRequest {
+            call_id: request.id,
+            request: Some(authorize_request::Request::PaneCreate(PaneCreateCheck {
+                profile: profile.to_owned(),
+                overrides: overrides == "1",
+            })),
+        };
+        request
+            .bus()
+            .call_typed::<_, AuthorizeReply>("bus.authorize", &ask, CallOptions::default())
+            .await?;
+        Ok("created")
+    });
+    let _prov = connect(
+        &server,
+        &prov,
+        ConnectOptions::new("prov").provide(MethodSpec::unary("pane.create"), create),
+    )
+    .await
+    .expect("the pane provider");
+
+    // The owner may do anything.
+    let created = |bus: Bus, payload: &'static str, options: CallOptions| async move {
+        bounded("pane.create", bus.call("pane.create", payload, options))
+            .await
+            .map(|reply| text(&reply.payload))
+    };
+    assert_eq!(
+        created(owner.clone(), "dev 1", CallOptions::default())
+            .await
+            .unwrap(),
+        "created"
+    );
+    // A participant whose credential refuses overrides: the call passes the broker,
+    // the provider's question is refused.
+    let (client, _) = mint(&owner, "client", Rights::default().call(&["pane.*"])).await;
+    let client_bus = participant(&server, &client, "client").await;
+    let no_overrides = client
+        .attenuate(r#"check if kind("call") or pane_overrides(false);"#)
+        .unwrap();
+    assert_eq!(
+        created(client_bus.clone(), "dev 0", with(&no_overrides))
+            .await
+            .unwrap(),
+        "created"
+    );
+    let error = created(client_bus.clone(), "dev 1", with(&no_overrides))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, codes::DENIED, "{error}");
+    assert_eq!(
+        created(client_bus, "dev 1", CallOptions::default())
+            .await
+            .unwrap(),
+        "created"
+    );
+
+    // No such call pending on the asker: not_found.
+    let ask = AuthorizeRequest {
+        call_id: 99,
+        request: Some(authorize_request::Request::PaneCreate(
+            PaneCreateCheck::default(),
+        )),
+    };
+    let error = bounded(
+        "bus.authorize",
+        owner.call_typed::<_, AuthorizeReply>("bus.authorize", &ask, CallOptions::default()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, codes::NOT_FOUND, "{error}");
+}
+
+/// A participant that handles a call of a namespace it does not hold may not ask
+/// about it: `bus.authorize` is `denied`.
+#[tokio::test]
+async fn only_the_holder_asks_bus_authorize() {
+    use tilr_bus::bus::{AuthorizeReply, AuthorizeRequest, PaneAccessCheck, authorize_request};
+    let server = start();
+    let owner = server.owner().await;
+    let (asker, _) = mint(
+        &owner,
+        "asker",
+        Rights::default()
+            .provide(&["demo.*"])
+            .call(&["bus.authorize"]),
+    )
+    .await;
+    let ask = Handler::unary(|request: Request| async move {
+        let ask = AuthorizeRequest {
+            call_id: request.id,
+            request: Some(authorize_request::Request::PaneAccess(PaneAccessCheck {
+                pane_id: "1".into(),
+                creator: "owner".into(),
+            })),
+        };
+        request
+            .bus()
+            .call_typed::<_, AuthorizeReply>("bus.authorize", &ask, CallOptions::default())
+            .await?;
+        Ok("allowed")
+    });
+    let _asker = connect(
+        &server,
+        &asker,
+        ConnectOptions::new("asker").provide(MethodSpec::unary("demo.ask"), ask),
+    )
+    .await
+    .unwrap();
+    let error = bounded(
+        "demo.ask",
+        owner.call("demo.ask", "", CallOptions::default()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, codes::DENIED, "{error}");
+    assert!(
+        error.message.contains("does not hold the namespace demo"),
+        "{error}"
+    );
+}
+
+/// A scoped event of the holder is authorized for each subscriber with its owner
+/// (`scope_owner`, the pane's creator): a subscriber whose token refuses that creator
+/// does not get it, one that refuses another creator does.
+#[tokio::test]
+async fn a_pane_event_reaches_only_who_may_access_the_pane() {
+    let server = start_holding("pane", "token:prov");
+    let owner = server.owner().await;
+    let (prov, _) = mint(&owner, "prov", Rights::default().emit(&["pane.*"])).await;
+    let prov = participant(&server, &prov, "prov").await;
+    let (watcher, _) = mint(&owner, "watcher", Rights::default().subscribe(&["pane.*"])).await;
+    let not_owners = watcher
+        .attenuate(r#"reject if pane_creator("owner");"#)
+        .unwrap();
+    let watcher = participant(&server, &not_owners, "watcher").await;
+    let mut events = bounded("subscribe", watcher.subscribe("pane.*"))
+        .await
+        .unwrap();
+    bounded(
+        "emit",
+        prov.emit_scoped("pane.bell", "1", "pane:1", "owner"),
+    )
+    .await
+    .unwrap();
+    bounded(
+        "emit",
+        prov.emit_scoped("pane.bell", "2", "pane:2", "token:web"),
+    )
+    .await
+    .unwrap();
+    let event = bounded("an event", events.next()).await.unwrap();
+    // Events of one connection arrive in order: the owner's pane's went first.
+    assert_eq!(text(&event.payload), "2");
+    assert_eq!(event.scope, "pane:2");
 }

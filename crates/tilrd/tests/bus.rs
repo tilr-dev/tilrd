@@ -1873,8 +1873,9 @@ async fn a_reader_that_never_credits_cannot_grow_the_relay() {
 
 use common::bus_instances::{
     WRITTEN, alive, bounded, info, instance, instance_socket, instance_with, listing, method_list,
-    module, reload, reload_config, script_module, start as start_instance, stop as stop_instance,
-    test_module, token_module, wait_gone, wait_instance, wait_tokens, wait_up, write_bus_toml,
+    module, names, reload, reload_config, script_module, start as start_instance,
+    stop as stop_instance, test_module, token_module, wait_gone, wait_instance, wait_tokens,
+    wait_up, write_bus_toml,
 };
 
 use tilr_bus::bus::reload_request::What;
@@ -1943,9 +1944,28 @@ async fn an_instance_from_bus_toml_is_started_and_answers() {
     assert_eq!(error.code, codes::NOT_FOUND, "{error}");
 }
 
+/// No `bus.toml`: the server runs the built-in pane provider alone, `panes` of the
+/// module `tilr-panes`, up and providing the pane methods.
+#[tokio::test]
+async fn the_built_in_pane_provider_runs_without_bus_toml() {
+    let server = BusServer::start(BusOptions::default());
+    assert!(!server.dir.join("config/bus.toml").exists());
+    let owner = server.owner().await;
+    let panes = wait_up(&server, &owner, "panes").await;
+    assert_eq!(panes.module, "tilr-panes");
+    assert!(panes.pid > 0 && alive(panes.pid), "{panes:?}");
+    assert!(
+        panes.provides.contains(&"pane.create".to_owned()),
+        "{panes:?}"
+    );
+    let listed = listing(&owner).await;
+    assert_eq!(names(&listed), ["panes"]);
+}
+
 #[tokio::test]
 async fn a_bad_bus_toml_leaves_panes_working() {
-    // A misspelt key: logged with the file and the key, no instances, panes as usual.
+    // A misspelt key: logged with the file and the key, no instances but the built-in
+    // pane provider, panes as usual.
     let server = instances_server(
         format!("{}[instances.t-1]\nmodul = \"t\"\n", test_module("t", &[])),
         &[],
@@ -1960,7 +1980,7 @@ async fn a_bad_bus_toml_leaves_panes_working() {
     let mut v1 = Client::connect(&server).await;
     v1.open_pane().await;
     let owner = server.owner().await;
-    assert!(listing(&owner).await.instances.is_empty());
+    assert_eq!(names(&listing(&owner).await), ["panes"]);
 
     // The first round's key names its replacement.
     let server = instances_server(
@@ -1978,9 +1998,10 @@ async fn a_bad_bus_toml_leaves_panes_working() {
         .unwrap();
     assert!(line.contains("[instances.t-1.rights] call"), "{line}");
     let owner = server.owner().await;
-    assert!(listing(&owner).await.instances.is_empty());
+    assert_eq!(names(&listing(&owner).await), ["panes"]);
 
-    // After the file is mended, reload_config starts what it names.
+    // After the file is mended, reload_config starts what it names; the built-in pane
+    // provider runs on.
     write_bus_toml(
         &server,
         &format!("{}{}", test_module("t", &[]), instance("t-1", "t")),
@@ -2012,7 +2033,8 @@ async fn reloading_a_bad_bus_toml_changes_nothing() {
         assert!(error.message.contains("bus.toml"), "{error}");
         let after = info(&owner, "t-1").await;
         assert_eq!((after.pid, after.state.as_str()), (before.pid, "up"));
-        assert_eq!(listing(&owner).await.instances.len(), 1);
+        // t-1 and the built-in pane provider.
+        assert_eq!(listing(&owner).await.instances.len(), 2);
     }
     let error = {
         write_bus_toml(&server, &format!("{good}[instances.t-2]\ncalls = 1\n"));
@@ -2024,7 +2046,7 @@ async fn reloading_a_bad_bus_toml_changes_nothing() {
     // The same file again changes nothing either.
     write_bus_toml(&server, &good);
     let done = reload_config(&owner).await.unwrap();
-    assert_eq!(done.kept, ["t-1"]);
+    assert_eq!(done.kept, ["panes", "t-1"]);
     assert!(done.started.is_empty() && done.stopped.is_empty() && done.reloaded.is_empty());
     assert_eq!(info(&owner, "t-1").await.pid, before.pid);
 }
@@ -2048,7 +2070,7 @@ async fn a_socket_path_that_is_too_long_is_a_config_error() {
         .unwrap();
     assert!(line.contains("bus.toml"), "{line}");
     let owner = server.owner().await;
-    assert!(listing(&owner).await.instances.is_empty());
+    assert_eq!(names(&listing(&owner).await), ["panes"]);
     // The same name over descriptor 3 has no socket and is fine.
     write_bus_toml(
         &server,
@@ -2661,8 +2683,9 @@ async fn control_rights_are_checked_for_each_instance() {
     // bus.reload_config checks each instance the file adds, changes or removes.
     write_bus_toml(&server, &format!("{base}{}", instance("s-2", "t")));
     let done = reload_config().await.unwrap();
-    // Its own token, not narrowed, may list them all.
-    assert_eq!(listing(&me).await.instances.len(), 3);
+    // Its own token, not narrowed, may list them all (the built-in pane provider
+    // too).
+    assert_eq!(listing(&me).await.instances.len(), 4);
     assert_eq!(done.started, ["s-2"]);
     write_bus_toml(
         &server,
@@ -2681,7 +2704,7 @@ async fn control_rights_are_checked_for_each_instance() {
         .into_iter()
         .map(|info| info.name)
         .collect();
-    assert_eq!(names, ["s-1", "s-2", "t-1"]);
+    assert_eq!(names, ["panes", "s-1", "s-2", "t-1"]);
     assert_eq!(info(&owner, "t-1").await.pid, t1.pid);
     let _ = std::fs::remove_file(&tokens);
 }
@@ -2862,7 +2885,7 @@ async fn reloading_bus_toml_applies_the_difference() {
     assert_eq!(done.started, ["t-2"]);
     assert_eq!(done.stopped, ["t-3"]);
     assert_eq!(done.reloaded, ["t-1"]);
-    assert_eq!(done.kept, ["t-4", "t-5"]);
+    assert_eq!(done.kept, ["panes", "t-4", "t-5"]);
 
     let t2 = info(&owner, "t-2").await;
     assert_eq!(t2.state, "up");
@@ -2959,11 +2982,12 @@ async fn participants_and_methods_are_listed() {
     assert_eq!(count.lane, Lane::Interactive as i32);
     assert_eq!(provider_of("bus.ping").providers, ["tilrd"]);
     assert_eq!(provider_of("bus.instances").providers, ["tilrd"]);
-    assert_eq!(provider_of("pane.list").providers, ["tilrd"]);
+    // `pane` is the built-in pane provider's.
+    assert_eq!(provider_of("pane.list").providers, ["instance:panes"]);
     let output = provider_of("pane.output");
     assert_eq!(output.kind, tilr_bus::bus::Kind::Stream as i32);
     assert_eq!(output.lane, Lane::Interactive as i32);
-    assert_eq!(output.providers, ["tilrd"]);
+    assert_eq!(output.providers, ["instance:panes"]);
 
     // Draining is not offered: while t-1 waits for a call it is not a provider. The call
     // takes longer than the drain, so t-1 drains until the call is dropped below.
@@ -3200,34 +3224,94 @@ async fn a_reserved_method_from_an_instance() {
     let _ = std::fs::remove_file(&tokens);
 }
 
+/// A reload of the server keeps the instances that are up (D2): the same process, its
+/// connection (descriptor 3 or the instance socket) held across the exec and greeted
+/// again, its subscriptions made again. One stopped by hand is started by the
+/// successor from `bus.toml`.
 #[tokio::test]
-async fn a_reload_stops_instances_and_the_successor_starts_them() {
+async fn an_instance_keeps_its_process_across_a_reload_of_the_server() {
+    let rights: &[(&str, &[&str])] = &[("provide", &["test.*"]), ("subscribe", &["test.*"])];
+    let subscribe = [("TEST_SUBSCRIBE", "test.ping")];
     let server = instances_server(
         format!(
-            "{}{}{}",
+            "{}{}{}{}",
             test_module("t", &[]),
-            instance("t-1", "t"),
-            instance("t-2", "t")
+            instance_with("t-1", "t", "", rights, &subscribe),
+            instance_with("t-2", "t", "connect = \"socket\"\n", rights, &subscribe),
+            instance("t-3", "t")
         ),
         &[],
     );
     let owner = server.owner().await;
     let t1 = wait_up(&server, &owner, "t-1").await;
     let t2 = wait_up(&server, &owner, "t-2").await;
-    // Stopped by hand: until the handover of `bus-reload` the successor reads `bus.toml`
-    // and starts what it says.
-    stop_instance(&owner, "t-2", None).await.unwrap();
+    let t3 = wait_up(&server, &owner, "t-3").await;
+    stop_instance(&owner, "t-3", None).await.unwrap();
     server.reload().await;
-    assert!(!alive(t1.pid), "the instance did not survive the exec");
     drop(owner);
     let owner = server.owner().await;
+    let echo = |name: &'static str| {
+        let owner = owner.clone();
+        async move {
+            let reply = bounded("test.echo", owner.call("test.echo", name, to(name)))
+                .await
+                .unwrap();
+            String::from_utf8(reply.payload.to_vec()).unwrap()
+        }
+    };
     for (name, before) in [("t-1", t1.pid), ("t-2", t2.pid)] {
-        let after = wait_instance(&server, &owner, name, "a new process", |info| {
-            info.state == "up" && info.pid != before
-        })
-        .await;
+        let after =
+            wait_instance(&server, &owner, name, "up again", |info| info.state == "up").await;
+        assert_eq!(after.pid, before, "{name} kept its process");
         assert_eq!(after.restarts, 0, "{name}");
+        // Its Subscribe went out before this reply: the subscription is back.
+        assert_eq!(echo(name).await, name);
     }
+    bounded("emit", owner.emit("test.ping", "after"))
+        .await
+        .unwrap();
+    for name in ["t-1", "t-2"] {
+        let records = bounded("test.records", owner.call("test.records", "1", to(name)))
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(records.payload.to_vec()).unwrap(),
+            "event test.ping owner after",
+            "{name}"
+        );
+    }
+    let t3_after = wait_instance(&server, &owner, "t-3", "a new process", |info| {
+        info.state == "up" && info.pid != t3.pid
+    })
+    .await;
+    assert_eq!(t3_after.restarts, 0);
+    assert!(!alive(t3.pid));
+}
+
+/// An instance that does not say `Hello` again when told `reloading` (it ends its
+/// connection and exits) is started again by the successor with backoff, and
+/// `restarts` counts it.
+#[tokio::test]
+async fn an_instance_that_exits_on_reloading_is_restarted() {
+    let server = instances_server(
+        format!(
+            "{}{}",
+            test_module("t", &[("TEST_RESUME", "0")]),
+            instance("t-1", "t")
+        ),
+        &[],
+    );
+    let owner = server.owner().await;
+    let before = wait_up(&server, &owner, "t-1").await;
+    server.reload().await;
+    drop(owner);
+    let owner = server.owner().await;
+    let after = wait_instance(&server, &owner, "t-1", "a new process", |info| {
+        info.state == "up" && info.pid != before.pid
+    })
+    .await;
+    assert!(after.restarts >= 1, "{after:?}");
+    assert!(!alive(before.pid));
     assert_eq!(calls(&owner, "test.echo", "x").await.unwrap(), "x");
 }
 
@@ -3281,8 +3365,11 @@ async fn a_reload_of_the_server_does_not_wait_for_a_long_drain() {
     assert_ne!(after.pid, before.pid);
 }
 
+/// A reload whose exec fails leaves the server running with its instances: each
+/// connection held for the exec is attached again here, and the instance says `Hello`
+/// on it again, its process the same.
 #[tokio::test]
-async fn a_failed_reload_starts_the_instances_again() {
+async fn a_failed_reload_keeps_the_instances() {
     let server = BusServer::start(BusOptions {
         bus_toml: Some(format!("{}{}", test_module("t", &[]), instance("t-1", "t"))),
         failpoints: "reload-before-exec=error".into(),
@@ -3292,14 +3379,53 @@ async fn a_failed_reload_starts_the_instances_again() {
     let before = wait_up(&server, &owner, "t-1").await;
     server.signal("-USR1");
     server.wait_logged("reload failed").await;
-    // Stopped before the exec, which did not happen: started again by this server.
-    let after = wait_instance(&server, &owner, "t-1", "a new process", |info| {
-        info.state == "up" && info.pid != before.pid
+    let after = wait_instance(&server, &owner, "t-1", "up again", |info| {
+        info.state == "up"
     })
     .await;
-    assert!(!alive(before.pid));
-    assert_eq!(calls(&owner, "test.echo", "x").await.unwrap(), "x");
+    assert_eq!(after.pid, before.pid);
     assert_eq!(after.restarts, 0);
+    assert_eq!(calls(&owner, "test.echo", "x").await.unwrap(), "x");
+}
+
+/// An instance in the middle of writing an envelope as the server reloads: what the
+/// server had read of it goes to the successor with the connection, which reads on
+/// from there; the instance's `Hello` after it is read whole, and the instance is
+/// kept. The reader is held (`bus-partial-read:t-1`) once it has read part of the
+/// envelope, so the reload is sure to find it so.
+#[cfg(feature = "failpoints")]
+#[tokio::test]
+async fn an_instance_writing_an_envelope_as_the_server_reloads_is_kept() {
+    let server = instances_server(
+        format!("{}{}", test_module("t", &[]), instance("t-1", "t")),
+        &[],
+    );
+    let owner = server.owner().await;
+    let before = wait_up(&server, &owner, "t-1").await;
+    let pauses = common::PauseController::bind(&server.dir);
+    let failpoints = server.dir.join("failpoints");
+    std::fs::write(&failpoints, "bus-partial-read:t-1=pause").unwrap();
+    // Never answered by the instance: the reload answers it `unavailable`.
+    let splitting = tokio::spawn({
+        let owner = owner.clone();
+        async move { owner.call("test.split", "65536", to("t-1")).await }
+    });
+    let paused = pauses.wait("bus-partial-read:t-1").await;
+    std::fs::write(&failpoints, "").unwrap();
+    paused.release().await;
+
+    server.reload().await;
+    let _ = splitting.await;
+    drop(owner);
+    let owner = server.owner().await;
+    let after = wait_instance(&server, &owner, "t-1", "up again", |info| {
+        info.state == "up"
+    })
+    .await;
+    assert_eq!(after.pid, before.pid, "the same process");
+    assert_eq!(after.restarts, 0);
+    assert_eq!(calls(&owner, "test.echo", "x").await.unwrap(), "x");
+    assert!(server.logged("bytes of an envelope read before the reload go to the successor"));
 }
 
 #[tokio::test]
@@ -3330,7 +3456,8 @@ async fn the_control_methods_answer_json() {
     };
 
     let listed = json("bus.instances", "{}").await.unwrap();
-    let t1 = &listed["instances"][0];
+    // After the built-in pane provider (`panes`).
+    let t1 = &listed["instances"][1];
     assert_eq!(
         (t1["name"].as_str(), t1["state"].as_str()),
         (Some("t-1"), Some("up"))
@@ -3384,7 +3511,7 @@ async fn the_control_methods_answer_json() {
     let error = json("bus.start", "[1]").await.unwrap_err();
     assert_eq!(error.code, codes::BAD_REQUEST, "{error}");
     let config = json("bus.reload_config", "{}").await.unwrap();
-    assert_eq!(config["kept"], serde_json::json!(["t-1"]));
+    assert_eq!(config["kept"], serde_json::json!(["panes", "t-1"]));
 }
 
 #[tokio::test]
@@ -3420,7 +3547,7 @@ async fn call_timeout_ms_of_bus_toml_bounds_every_call() {
     // keeps the deadline it names.
     write_bus_toml(&server, &file(0));
     let done = reload_config(&owner).await.unwrap();
-    assert_eq!(done.kept, ["t-1"]);
+    assert_eq!(done.kept, ["panes", "t-1"]);
     let slept = sleep("400", CallOptions::default()).await.unwrap();
     assert_eq!(text(&slept.payload), "slept");
     let error = sleep(
@@ -3876,4 +4003,62 @@ async fn raw_connect_unix_times_out_waiting_for_websocket_handshake() {
         message.contains("waiting for the raw WebSocket handshake"),
         "{message}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// panes-out-of-core
+// ---------------------------------------------------------------------------
+
+/// `[namespaces] demo = "token:holder"`: only `token:holder` provides `demo.*`. A call
+/// before it connects is `unavailable` (known from the configuration, never
+/// `not_found`); the owner and another token with the right to provide `demo.*` are
+/// refused `reserved`, naming the holder; the holder's methods answer once it is up.
+/// `pane` is the built-in pane provider's.
+#[tokio::test]
+async fn a_held_namespace_is_provided_by_its_holder_only() {
+    use common::bus_rights::{Rights, connect, mint};
+    let server = BusServer::start(BusOptions {
+        bus_toml: Some("[namespaces]\ndemo = \"token:holder\"\n".into()),
+        ..Default::default()
+    });
+    let owner = server.owner().await;
+    let error = owner_calls(&owner, "demo.echo", "x").await.unwrap_err();
+    assert_eq!(error.code, codes::UNAVAILABLE, "{error}");
+    assert!(
+        error
+            .message
+            .contains("no provider of demo.echo is connected"),
+        "{error}"
+    );
+    let echo = || Handler::unary(|request: Request| async move { Ok(request.payload) });
+    let providing =
+        |name: &str| ConnectOptions::new(name).provide(MethodSpec::unary("demo.echo"), echo());
+
+    let error = within(server.try_owner_with(providing("pretender")))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, codes::RESERVED, "{error}");
+    assert!(error.message.contains("token:holder"), "{error}");
+    let rights = Rights::default().provide(&["demo.*"]);
+    let (other, _) = mint(&owner, "other", rights.clone()).await;
+    let error = within(connect(&server, &other, providing("other")))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, codes::RESERVED, "{error}");
+    assert!(error.message.contains("token:holder"), "{error}");
+
+    let (holder, _) = mint(&owner, "holder", rights).await;
+    let _holder = within(connect(&server, &holder, providing("holder")))
+        .await
+        .expect("the holder provides demo.echo");
+    assert_eq!(owner_calls(&owner, "demo.echo", "hi").await.unwrap(), "hi");
+
+    // `pane` is held by the built-in pane provider here.
+    let error = within(server.try_owner_with(
+        ConnectOptions::new("pane-pretender").provide(MethodSpec::unary("pane.create"), echo()),
+    ))
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, codes::RESERVED, "{error}");
+    assert!(error.message.contains("instance:panes"), "{error}");
 }

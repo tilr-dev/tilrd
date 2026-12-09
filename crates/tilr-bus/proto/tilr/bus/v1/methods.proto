@@ -14,6 +14,9 @@ syntax = "proto3";
 //   bus.renew          RenewRequest         -> RenewReply
 //   bus.revoke         RevokeRequest        -> RevokeReply         control "revoke"
 //   bus.rotate_key     RotateKeyRequest     -> RotateKeyReply      control "rotate_key"
+//   bus.authorize      AuthorizeRequest     -> AuthorizeReply      the holder of a namespace
+//
+// Event: bus.connection_ended  ConnectionEnded  a connection to the broker ended
 
 package tilr.bus.v1;
 
@@ -178,3 +181,43 @@ message RevokeReply {}
 message RotateKeyRequest {}
 
 message RotateKeyReply {}
+
+// Asked by the holder of a namespace (bus.toml [namespaces]) about a call it is
+// handling: whether the caller may do `request`, decided by the broker with that
+// call's principal, per-call credential, method and target. A `call_id` that is
+// not a call routed to this connection and not yet answered: not_found. A call
+// of a namespace the asker does not hold: denied. A refusal: denied, naming the
+// missing right.
+message AuthorizeRequest {
+  // The call's id as the asking connection received it (Call.id).
+  uint64 call_id = 1;
+  oneof request {
+    PaneCreateCheck pane_create = 2;
+    PaneAccessCheck pane_access = 3;
+  }
+}
+
+// Creating a pane of `profile` (empty: none), with `overrides` when the request
+// sets `command` or `cwd`.
+message PaneCreateCheck {
+  string profile = 1;
+  bool overrides = 2;
+}
+
+// Any access to the pane `pane_id` made by `creator` (an identity).
+message PaneAccessCheck {
+  string pane_id = 1;
+  string creator = 2;
+}
+
+// Allowed.
+message AuthorizeReply {}
+
+// The event bus.connection_ended: the connection `connection_id` ended. The holder
+// of a namespace forgets what it kept for that caller (Call.caller).
+message ConnectionEnded {
+  uint64 connection_id = 1;
+  // The connection of the same participant and client_id that superseded it (B12),
+  // which takes over what was kept for it; 0 if it was not superseded.
+  uint64 superseded_by = 2;
+}

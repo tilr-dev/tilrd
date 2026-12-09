@@ -7,8 +7,7 @@
 use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// Largest packet either side takes.
-pub const MAX_PACKET: usize = 64 << 20;
+pub use tilrd_common::pane_env::MAX_PACKET;
 
 /// Read one packet. `Ok(None)` means the peer closed the socket cleanly.
 pub async fn read_packet<R: AsyncRead + Unpin>(reader: &mut R) -> std::io::Result<Option<Bytes>> {

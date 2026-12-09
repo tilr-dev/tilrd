@@ -91,7 +91,7 @@ impl Handover {
         check_pane_id(pane_id)?;
         let runtime = &self.dirs.runtime;
         let parent = runtime.join("sandbox");
-        crate::clipboard::private_dir(&parent).map_err(|err| format!("sandbox: {err:#}"))?;
+        tilrd_common::paths::private_dir(&parent).map_err(|err| format!("sandbox: {err:#}"))?;
         let path = request_path(runtime, pane_id);
         remove_entry(&path);
         let json = serde_json::to_vec(self).expect("a sandbox request serializes");
@@ -209,11 +209,11 @@ pub fn features() -> Result<Features, String> {
     static FEATURES: OnceLock<Result<Features, String>> = OnceLock::new();
     FEATURES
         .get_or_init(|| {
-            if crate::fail::point("sandbox-unavailable").is_err() {
+            if tilrd_common::fail::point("sandbox-unavailable").is_err() {
                 return Err("failpoint sandbox-unavailable".into());
             }
             let mut features = Current::check()?;
-            if cfg!(target_os = "linux") && crate::fail::point("sandbox-abi-4").is_err() {
+            if cfg!(target_os = "linux") && tilrd_common::fail::point("sandbox-abi-4").is_err() {
                 features.landlock_abi = features.landlock_abi.min(4);
             }
             Ok(features)
@@ -300,7 +300,7 @@ impl Dirs {
     /// [`protect_config_file`]: Dirs::protect_config_file
     /// [`protect_profiles_dir`]: Dirs::protect_profiles_dir
     pub fn current() -> Self {
-        let runtime = crate::clipboard::runtime_dir();
+        let runtime = tilrd_common::paths::runtime_dir();
         let mut dirs = Dirs {
             runtime: runtime.clone(),
             protected: Vec::new(),
@@ -317,17 +317,17 @@ impl Dirs {
         if let Some(parent) = socket.parent() {
             dirs.protect(parent.to_path_buf(), "the directory of the server's socket");
         }
-        let host = crate::host::runtime_socket(Path::new("x.sock"));
+        let host = tilrd_common::paths::runtime_socket(Path::new("x.sock"));
         if let Some(parent) = host.parent() {
             dirs.protect(
                 parent.to_path_buf(),
                 "the directory of the server's sockets",
             );
         }
-        if let Some(state) = crate::identity::state_dir() {
+        if let Some(state) = tilrd_common::paths::state_dir() {
             dirs.protect(state, "the state directory (token, root key)");
         }
-        if let Some(config) = crate::config::default_path()
+        if let Some(config) = tilrd_common::paths::default_config_path()
             .as_deref()
             .and_then(Path::parent)
         {
@@ -540,7 +540,7 @@ fn check_pane_id(pane_id: &str) -> Result<(), String> {
 fn create_pane_dir(runtime: &Path, pane_id: &str) -> Result<PathBuf, String> {
     check_pane_id(pane_id)?;
     let parent = runtime.join("sandbox");
-    crate::clipboard::private_dir(&parent).map_err(|err| format!("sandbox: {err:#}"))?;
+    tilrd_common::paths::private_dir(&parent).map_err(|err| format!("sandbox: {err:#}"))?;
     let dir = pane_dir(runtime, pane_id);
     remove_entry(&dir);
     use std::os::unix::fs::DirBuilderExt;
@@ -812,7 +812,7 @@ fn plan_for(
             tmpdir: tmpdir.clone(),
             warnings: warnings.into_iter().flatten().collect(),
             prepared,
-            fail_apply: crate::fail::point("sandbox-apply").is_err() || tests_fail_apply(),
+            fail_apply: tilrd_common::fail::point("sandbox-apply").is_err() || tests_fail_apply(),
         })
     })();
     if result.is_err() {

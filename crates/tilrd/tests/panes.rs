@@ -97,8 +97,14 @@ async fn bells_are_reported_once_a_second() {
     let mut client = Client::connect(&server).await;
     let pane = client.open_pane().await;
     client.type_line(pane, &command).await;
-    release_activity_fifo(&mut release);
-    client.wait_screen("bell-phase-1").await;
+    // `PaneActivity` keeps no order with the pane's frames (README "Pane
+    // activity"): a late one (`forward-pane-activity`) comes after the screen
+    // that shows the bell rang, so the test waits for the bells it counts.
+    std::fs::write(
+        server.dir.join("failpoints"),
+        "forward-pane-activity=sleep:300",
+    )
+    .unwrap();
     let bells = |client: &Client| {
         client
             .activities
@@ -107,6 +113,20 @@ async fn bells_are_reported_once_a_second() {
             .cloned()
             .collect::<Vec<_>>()
     };
+    async fn wait_bells(client: &mut Client, count: usize) {
+        while client
+            .activities
+            .iter()
+            .filter(|a| a.kind == PaneActivityKind::Bell as i32)
+            .count()
+            < count
+        {
+            client.next().await.expect("connection closed");
+        }
+    }
+    release_activity_fifo(&mut release);
+    client.wait_screen("bell-phase-1").await;
+    wait_bells(&mut client, 1).await;
     let first = bells(&client);
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].pane_id, pane.to_string());
@@ -114,10 +134,12 @@ async fn bells_are_reported_once_a_second() {
     set_test_time(&clock, START + 999_000);
     release_activity_fifo(&mut release);
     client.wait_screen("bell-phase-2").await;
-    assert_eq!(bells(&client).len(), 1);
     set_test_time(&clock, START + 1_000_000);
     release_activity_fifo(&mut release);
     client.wait_screen("bell-phase-3").await;
+    wait_bells(&mut client, 2).await;
+    // The bells of a pane come in the order it rang them: had the one of
+    // phase 2 (999 ms after the first) been reported, it would be the second.
     let reported = bells(&client);
     assert_eq!(reported.len(), 2);
     assert_eq!(reported[1].at_ms, (START + 1_000_000) / 1000);

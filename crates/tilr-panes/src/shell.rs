@@ -29,11 +29,7 @@ pub fn wrapper_dir(runtime_dir: &Path) -> PathBuf {
     runtime_dir.join("shell")
 }
 
-/// The user's `ZDOTDIR`, kept while zsh reads the wrapper's `.zshenv`.
-pub const ZDOTDIR_ENV: &str = "TILR_ZDOTDIR";
-/// Set when the pane set `HISTFILE` only because posix mode would use
-/// ~/.sh_history; the wrapper un-exports it again.
-pub const HISTFILE_ENV: &str = "TILR_BASH_UNEXPORT_HISTFILE";
+pub use tilrd_common::pane_env::{HISTFILE_ENV, ZDOTDIR_ENV};
 
 /// zsh's `.zshenv` in `shell/zsh`.
 pub const ZSHENV: &str = r#"# Written by tilrd: the user's zsh startup files, then the pane tools ($TILR_SHIMS)
@@ -102,12 +98,12 @@ const FILES: [(&str, &str); 2] = [("zsh/.zshenv", ZSHENV), ("bash/env.sh", BASH_
 /// files), each replaced whole. Returns the directory.
 pub fn install_wrappers(runtime_dir: &Path) -> Result<PathBuf> {
     let dir = wrapper_dir(runtime_dir);
-    crate::clipboard::private_dir(&dir)?;
+    tilrd_common::paths::private_dir(&dir)?;
     for (name, text) in FILES {
         // Written aside, synced and renamed, and only when it changed: a
         // pane starting meanwhile, of this server or another of the user's,
         // never reads half a file or finds none.
-        crate::reload::write_shared_file(&dir.join(name), text.as_bytes())?;
+        tilrd_common::reload::write_shared_file(&dir.join(name), text.as_bytes())?;
     }
     Ok(dir)
 }

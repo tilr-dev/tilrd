@@ -1191,7 +1191,12 @@ fn an_attach_superseded_by_its_own_client_id_ends() {
         &terminal.seen[terminal.seen.len().saturating_sub(2000)..]
     );
     assert_eq!(
-        machine.log().matches("superseded").count(),
+        // The forwarding's bus connection is superseded too (`tilrd::bus`); tilr's
+        // own connection once.
+        machine
+            .log()
+            .matches("client superseded by a newer connection")
+            .count(),
         1,
         "superseded once:\n{}",
         machine.log()

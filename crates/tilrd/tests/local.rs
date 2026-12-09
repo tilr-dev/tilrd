@@ -397,7 +397,12 @@ fn rust_log_sets_the_log_level() {
     }
 
     let invalid = log_of_a_failed_handshake(Some("tilrd=[bad"), false);
-    assert_eq!(invalid.matches("RUST_LOG ignored:").count(), 1, "{invalid}");
+    // Once by the server; the pane provider, its child, says so in its own log.
+    let ignored = invalid
+        .lines()
+        .filter(|line| line.contains("RUST_LOG ignored:") && !line.contains("bus panes:"))
+        .count();
+    assert_eq!(ignored, 1, "{invalid}");
     assert!(
         invalid.contains("Unix socket for local clients"),
         "{invalid}"
@@ -635,7 +640,9 @@ async fn a_reload_keeps_the_socket_and_its_lock() {
     let pane = create_pane(&mut ws).await;
     drop(ws);
     daemon.signal(libc::SIGUSR1);
-    wait_logged(&daemon, "resumed after reload with 1 pane(s)");
+    wait_log(&daemon, "1 pane resumed after a reload", |log| {
+        log.lines().any(|line| says_panes_resumed(line, 1))
+    });
     assert!(daemon.running(), "the same process");
     let mut ws = connect(&daemon.socket).await;
     assert!(panes(&mut ws).await.iter().any(|p| p.pane_id == pane));
@@ -867,11 +874,17 @@ fn replace_with_one_that_cannot_take_the_socket(scratch: &Scratch, exe: &Path) {
 /// log reaches the test through a thread some time after the server wrote
 /// it.
 fn wait_logged(daemon: &Daemon, needle: &str) {
+    wait_log(daemon, needle, |log| log.contains(needle));
+}
+
+/// Wait up to [`TIMEOUT`] for the server's log to satisfy `done`; fails with
+/// `what` and the log if it does not.
+fn wait_log(daemon: &Daemon, what: &str, done: impl Fn(&str) -> bool) {
     let deadline = std::time::Instant::now() + TIMEOUT;
-    while !daemon.log_text().contains(needle) {
+    while !done(&daemon.log_text()) {
         assert!(
             std::time::Instant::now() < deadline,
-            "not logged: {needle}\n{}",
+            "not logged: {what}\n{}",
             daemon.log_text()
         );
         std::thread::sleep(Duration::from_millis(20));

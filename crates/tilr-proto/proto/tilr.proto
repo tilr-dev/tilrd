@@ -1119,7 +1119,8 @@ message SupervisorState {
   repeated PaneState panes = 3;
   // Version of this message's layout and meaning. A supervisor only hands
   // over to an executable that reads the version it writes. 0 = written
-  // before versions were recorded, same as 1; 1 named panes by number.
+  // before versions were recorded, same as 1; 1 named panes by number; 3
+  // carries the instances of bus.toml (`instances`).
   uint32 format = 4;
   // The id the next connection gets, so ids (and HelloAck.seq_base) are not
   // given out twice across a reload. 0 = not recorded: start from 1.
@@ -1133,6 +1134,25 @@ message SupervisorState {
   // The last ClipboardWrite.transfer_id given out, so ids only grow across
   // a reload. 0 = not recorded.
   uint64 last_copy_id = 9;
+  // The instances of bus.toml that were up, carried across the exec with
+  // their processes (format 3). Each was told `reloading` on its connection
+  // and says Hello on it again to the successor.
+  repeated InstanceState instances = 10;
+}
+
+message InstanceState {
+  string name = 1;
+  uint32 pid = 2;
+  // Descriptor of the instance's bus connection (descriptor 3 or the
+  // accepted instance socket), left open across the exec.
+  int32 connection = 3;
+  // Descriptors of the pipes from the instance's stdout and stderr; -1: none.
+  int32 stdout = 4;
+  int32 stderr = 5;
+  uint32 restarts = 6;
+  // What the previous image had read of the connection past the last whole
+  // envelope (the start of the next one): the successor reads on after it.
+  bytes unread = 7;
 }
 
 message PaneState {
@@ -1143,6 +1163,37 @@ message PaneState {
   int32 from_pane = 4;
   // Bytes already read from `from_pane` that do not yet make a whole packet.
   bytes unparsed = 5;
+}
+
+// ---------------------------------------------------------------------------
+// Internal: pane provider (`tilrd panes`) -> the pane provider it execs on reload
+// ---------------------------------------------------------------------------
+
+// Written to `panes-<pid>.state` in the runtime directory; an exec keeps the
+// pid, so the successor finds it by its own (`panes-state` in state-formats).
+message PanesState {
+  // Version of this message's layout and meaning, as in SupervisorState.
+  uint32 format = 1;
+  repeated ProvidedPane panes = 2;
+  // The numbered delivery identities of bus callers and the panes each sent
+  // input to: what pane.applied asks the panes about after a reconnect.
+  repeated DeliveredInput delivered = 3;
+  // The last OfferRequest.offer_id given out, so ids only grow.
+  uint64 last_offer = 4;
+}
+
+message ProvidedPane {
+  // The pane, its process and the pipes to it, as a supervisor hands them over.
+  PaneState pane = 1;
+  // PaneInfo.created_by, profile and sandboxed: kept for the pane's life.
+  string created_by = 2;
+  string profile = 3;
+  bool sandboxed = 4;
+}
+
+message DeliveredInput {
+  string identity = 1;
+  repeated string pane_ids = 2;
 }
 
 // ---------------------------------------------------------------------------

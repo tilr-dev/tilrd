@@ -1,4 +1,7 @@
 //! The pane owns the original argument/environment string area before it starts threads.
+//! Its title (`<argv0> pane --id <uuid> … [shell <pid> in <cwd>…]`) replaces the
+//! command line; `tilrd reload` tells a pane process by that form
+//! (`reload_request::is_pane_title` of tilrd), so keep the two in step.
 use std::ffi::{CStr, CString, OsString};
 use std::os::unix::ffi::OsStrExt;
 

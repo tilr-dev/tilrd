@@ -16,6 +16,9 @@
 //   bus.renew          RenewRequest         -> RenewReply
 //   bus.revoke         RevokeRequest        -> RevokeReply         control "revoke"
 //   bus.rotate_key     RotateKeyRequest     -> RotateKeyReply      control "rotate_key"
+//   bus.authorize      AuthorizeRequest     -> AuthorizeReply      the holder of a namespace
+//
+// Event: bus.connection_ended  ConnectionEnded  a connection to the broker ended
 
 import type { GenFile, GenMessage } from "@bufbuild/protobuf/codegenv2";
 import { fileDesc, messageDesc } from "@bufbuild/protobuf/codegenv2";
@@ -27,7 +30,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file tilr/bus/v1/methods.proto.
  */
 export const file_tilr_bus_v1_methods: GenFile = /*@__PURE__*/
-  fileDesc("Chl0aWxyL2J1cy92MS9tZXRob2RzLnByb3RvEgt0aWxyLmJ1cy52MSIcCgtQaW5nUmVxdWVzdBINCgVub25jZRgBIAEoBCIaCglQaW5nUmVwbHkSDQoFbm9uY2UYASABKAQiEgoQSW5zdGFuY2VzUmVxdWVzdCJyCg5JbnN0YW5jZXNSZXBseRIsCglpbnN0YW5jZXMYASADKAsyGS50aWxyLmJ1cy52MS5JbnN0YW5jZUluZm8SMgoMcGFydGljaXBhbnRzGAIgAygLMhwudGlsci5idXMudjEuUGFydGljaXBhbnRJbmZvIn8KDEluc3RhbmNlSW5mbxIMCgRuYW1lGAEgASgJEg4KBm1vZHVsZRgCIAEoCRIRCgl0cmFuc3BvcnQYAyABKAkSDQoFc3RhdGUYBCABKAkSCwoDcGlkGAUgASgNEhAKCHJlc3RhcnRzGAYgASgNEhAKCHByb3ZpZGVzGAcgAygJIpUBCg9QYXJ0aWNpcGFudEluZm8SEAoIaWRlbnRpdHkYASABKAkSEwoLY2xpZW50X25hbWUYAiABKAkSEQoJY2xpZW50X2lkGAMgASgJEhUKDWNvbm5lY3Rpb25faWQYBCABKAQSDwoHYWRkcmVzcxgFIAEoCRIOCgZvcmlnaW4YBiABKAkSEAoIcHJvdmlkZXMYByADKAkiEAoOTWV0aG9kc1JlcXVlc3QiOAoMTWV0aG9kc1JlcGx5EigKB21ldGhvZHMYASADKAsyFy50aWxyLmJ1cy52MS5NZXRob2RJbmZvIpYBCgpNZXRob2RJbmZvEg4KBm1ldGhvZBgBIAEoCRIfCgRraW5kGAIgASgOMhEudGlsci5idXMudjEuS2luZBIfCgRsYW5lGAMgASgOMhEudGlsci5idXMudjEuTGFuZRIjCgZzZWxlY3QYBCABKA4yEy50aWxyLmJ1cy52MS5TZWxlY3QSEQoJcHJvdmlkZXJzGAUgAygJIiAKDFN0YXJ0UmVxdWVzdBIQCghpbnN0YW5jZRgBIAEoCSIZCgpTdGFydFJlcGx5EgsKA3BpZBgBIAEoDSJDCgtTdG9wUmVxdWVzdBIQCghpbnN0YW5jZRgBIAEoCRIVCghkcmFpbl9tcxgCIAEoDUgAiAEBQgsKCV9kcmFpbl9tcyILCglTdG9wUmVwbHkiTAoNUmVsb2FkUmVxdWVzdBISCghpbnN0YW5jZRgBIAEoCUgAEhAKBm1vZHVsZRgCIAEoCUgAEg0KA2FsbBgDIAEoCEgAQgYKBHdoYXQiNgoLUmVsb2FkUmVwbHkSJwoIcmVsb2FkZWQYASADKAsyFS50aWxyLmJ1cy52MS5SZWxvYWRlZCI+CghSZWxvYWRlZBIQCghpbnN0YW5jZRgBIAEoCRIPCgdvbGRfcGlkGAIgASgNEg8KB25ld19waWQYAyABKA0iFQoTUmVsb2FkQ29uZmlnUmVxdWVzdCJVChFSZWxvYWRDb25maWdSZXBseRIPCgdzdGFydGVkGAEgAygJEg8KB3N0b3BwZWQYAiADKAkSEAoIcmVsb2FkZWQYAyADKAkSDAoEa2VwdBgEIAMoCSKbAQoMVG9rZW5SZXF1ZXN0EgwKBG5hbWUYASABKAkSDAoEY2FsbBgCIAMoCRIPCgdwcm92aWRlGAMgAygJEgwKBGVtaXQYBCADKAkSEQoJc3Vic2NyaWJlGAUgAygJEg8KB2NvbnRyb2wYBiADKAkSDAoEcGFuZRgHIAMoCRIOCgZvcmlnaW4YCCABKAkSDgoGdHRsX21zGAkgASgEIk4KClRva2VuUmVwbHkSEgoKY3JlZGVudGlhbBgBIAEoDBIVCg1leHBpcmVzX2F0X21zGAIgASgEEhUKDXJldm9jYXRpb25faWQYAyABKAkiIgoMUmVuZXdSZXF1ZXN0EhIKCmNyZWRlbnRpYWwYASABKAwiTgoKUmVuZXdSZXBseRISCgpjcmVkZW50aWFsGAEgASgMEhUKDWV4cGlyZXNfYXRfbXMYAiABKAQSFQoNcmV2b2NhdGlvbl9pZBgDIAEoCSJGCg1SZXZva2VSZXF1ZXN0EhQKCmNyZWRlbnRpYWwYASABKAxIABIXCg1yZXZvY2F0aW9uX2lkGAIgASgJSABCBgoEd2hhdCINCgtSZXZva2VSZXBseSISChBSb3RhdGVLZXlSZXF1ZXN0IhAKDlJvdGF0ZUtleVJlcGx5YgZwcm90bzM", [file_bus]);
+  fileDesc("Chl0aWxyL2J1cy92MS9tZXRob2RzLnByb3RvEgt0aWxyLmJ1cy52MSIcCgtQaW5nUmVxdWVzdBINCgVub25jZRgBIAEoBCIaCglQaW5nUmVwbHkSDQoFbm9uY2UYASABKAQiEgoQSW5zdGFuY2VzUmVxdWVzdCJyCg5JbnN0YW5jZXNSZXBseRIsCglpbnN0YW5jZXMYASADKAsyGS50aWxyLmJ1cy52MS5JbnN0YW5jZUluZm8SMgoMcGFydGljaXBhbnRzGAIgAygLMhwudGlsci5idXMudjEuUGFydGljaXBhbnRJbmZvIn8KDEluc3RhbmNlSW5mbxIMCgRuYW1lGAEgASgJEg4KBm1vZHVsZRgCIAEoCRIRCgl0cmFuc3BvcnQYAyABKAkSDQoFc3RhdGUYBCABKAkSCwoDcGlkGAUgASgNEhAKCHJlc3RhcnRzGAYgASgNEhAKCHByb3ZpZGVzGAcgAygJIpUBCg9QYXJ0aWNpcGFudEluZm8SEAoIaWRlbnRpdHkYASABKAkSEwoLY2xpZW50X25hbWUYAiABKAkSEQoJY2xpZW50X2lkGAMgASgJEhUKDWNvbm5lY3Rpb25faWQYBCABKAQSDwoHYWRkcmVzcxgFIAEoCRIOCgZvcmlnaW4YBiABKAkSEAoIcHJvdmlkZXMYByADKAkiEAoOTWV0aG9kc1JlcXVlc3QiOAoMTWV0aG9kc1JlcGx5EigKB21ldGhvZHMYASADKAsyFy50aWxyLmJ1cy52MS5NZXRob2RJbmZvIpYBCgpNZXRob2RJbmZvEg4KBm1ldGhvZBgBIAEoCRIfCgRraW5kGAIgASgOMhEudGlsci5idXMudjEuS2luZBIfCgRsYW5lGAMgASgOMhEudGlsci5idXMudjEuTGFuZRIjCgZzZWxlY3QYBCABKA4yEy50aWxyLmJ1cy52MS5TZWxlY3QSEQoJcHJvdmlkZXJzGAUgAygJIiAKDFN0YXJ0UmVxdWVzdBIQCghpbnN0YW5jZRgBIAEoCSIZCgpTdGFydFJlcGx5EgsKA3BpZBgBIAEoDSJDCgtTdG9wUmVxdWVzdBIQCghpbnN0YW5jZRgBIAEoCRIVCghkcmFpbl9tcxgCIAEoDUgAiAEBQgsKCV9kcmFpbl9tcyILCglTdG9wUmVwbHkiTAoNUmVsb2FkUmVxdWVzdBISCghpbnN0YW5jZRgBIAEoCUgAEhAKBm1vZHVsZRgCIAEoCUgAEg0KA2FsbBgDIAEoCEgAQgYKBHdoYXQiNgoLUmVsb2FkUmVwbHkSJwoIcmVsb2FkZWQYASADKAsyFS50aWxyLmJ1cy52MS5SZWxvYWRlZCI+CghSZWxvYWRlZBIQCghpbnN0YW5jZRgBIAEoCRIPCgdvbGRfcGlkGAIgASgNEg8KB25ld19waWQYAyABKA0iFQoTUmVsb2FkQ29uZmlnUmVxdWVzdCJVChFSZWxvYWRDb25maWdSZXBseRIPCgdzdGFydGVkGAEgAygJEg8KB3N0b3BwZWQYAiADKAkSEAoIcmVsb2FkZWQYAyADKAkSDAoEa2VwdBgEIAMoCSKbAQoMVG9rZW5SZXF1ZXN0EgwKBG5hbWUYASABKAkSDAoEY2FsbBgCIAMoCRIPCgdwcm92aWRlGAMgAygJEgwKBGVtaXQYBCADKAkSEQoJc3Vic2NyaWJlGAUgAygJEg8KB2NvbnRyb2wYBiADKAkSDAoEcGFuZRgHIAMoCRIOCgZvcmlnaW4YCCABKAkSDgoGdHRsX21zGAkgASgEIk4KClRva2VuUmVwbHkSEgoKY3JlZGVudGlhbBgBIAEoDBIVCg1leHBpcmVzX2F0X21zGAIgASgEEhUKDXJldm9jYXRpb25faWQYAyABKAkiIgoMUmVuZXdSZXF1ZXN0EhIKCmNyZWRlbnRpYWwYASABKAwiTgoKUmVuZXdSZXBseRISCgpjcmVkZW50aWFsGAEgASgMEhUKDWV4cGlyZXNfYXRfbXMYAiABKAQSFQoNcmV2b2NhdGlvbl9pZBgDIAEoCSJGCg1SZXZva2VSZXF1ZXN0EhQKCmNyZWRlbnRpYWwYASABKAxIABIXCg1yZXZvY2F0aW9uX2lkGAIgASgJSABCBgoEd2hhdCINCgtSZXZva2VSZXBseSISChBSb3RhdGVLZXlSZXF1ZXN0IhAKDlJvdGF0ZUtleVJlcGx5IpgBChBBdXRob3JpemVSZXF1ZXN0Eg8KB2NhbGxfaWQYASABKAQSMwoLcGFuZV9jcmVhdGUYAiABKAsyHC50aWxyLmJ1cy52MS5QYW5lQ3JlYXRlQ2hlY2tIABIzCgtwYW5lX2FjY2VzcxgDIAEoCzIcLnRpbHIuYnVzLnYxLlBhbmVBY2Nlc3NDaGVja0gAQgkKB3JlcXVlc3QiNQoPUGFuZUNyZWF0ZUNoZWNrEg8KB3Byb2ZpbGUYASABKAkSEQoJb3ZlcnJpZGVzGAIgASgIIjMKD1BhbmVBY2Nlc3NDaGVjaxIPCgdwYW5lX2lkGAEgASgJEg8KB2NyZWF0b3IYAiABKAkiEAoOQXV0aG9yaXplUmVwbHkiPwoPQ29ubmVjdGlvbkVuZGVkEhUKDWNvbm5lY3Rpb25faWQYASABKAQSFQoNc3VwZXJzZWRlZF9ieRgCIAEoBGIGcHJvdG8z", [file_bus]);
 
 /**
  * Answered by the broker at once (the former Ping / Pong).
@@ -702,4 +705,139 @@ export type RotateKeyReply = Message<"tilr.bus.v1.RotateKeyReply"> & {
  */
 export const RotateKeyReplySchema: GenMessage<RotateKeyReply> = /*@__PURE__*/
   messageDesc(file_tilr_bus_v1_methods, 25);
+
+/**
+ * Asked by the holder of a namespace (bus.toml [namespaces]) about a call it is
+ * handling: whether the caller may do `request`, decided by the broker with that
+ * call's principal, per-call credential, method and target. A `call_id` that is
+ * not a call routed to this connection and not yet answered: not_found. A call
+ * of a namespace the asker does not hold: denied. A refusal: denied, naming the
+ * missing right.
+ *
+ * @generated from message tilr.bus.v1.AuthorizeRequest
+ */
+export type AuthorizeRequest = Message<"tilr.bus.v1.AuthorizeRequest"> & {
+  /**
+   * The call's id as the asking connection received it (Call.id).
+   *
+   * @generated from field: uint64 call_id = 1;
+   */
+  callId: bigint;
+
+  /**
+   * @generated from oneof tilr.bus.v1.AuthorizeRequest.request
+   */
+  request: {
+    /**
+     * @generated from field: tilr.bus.v1.PaneCreateCheck pane_create = 2;
+     */
+    value: PaneCreateCheck;
+    case: "paneCreate";
+  } | {
+    /**
+     * @generated from field: tilr.bus.v1.PaneAccessCheck pane_access = 3;
+     */
+    value: PaneAccessCheck;
+    case: "paneAccess";
+  } | { case: undefined; value?: undefined };
+};
+
+/**
+ * Describes the message tilr.bus.v1.AuthorizeRequest.
+ * Use `create(AuthorizeRequestSchema)` to create a new message.
+ */
+export const AuthorizeRequestSchema: GenMessage<AuthorizeRequest> = /*@__PURE__*/
+  messageDesc(file_tilr_bus_v1_methods, 26);
+
+/**
+ * Creating a pane of `profile` (empty: none), with `overrides` when the request
+ * sets `command` or `cwd`.
+ *
+ * @generated from message tilr.bus.v1.PaneCreateCheck
+ */
+export type PaneCreateCheck = Message<"tilr.bus.v1.PaneCreateCheck"> & {
+  /**
+   * @generated from field: string profile = 1;
+   */
+  profile: string;
+
+  /**
+   * @generated from field: bool overrides = 2;
+   */
+  overrides: boolean;
+};
+
+/**
+ * Describes the message tilr.bus.v1.PaneCreateCheck.
+ * Use `create(PaneCreateCheckSchema)` to create a new message.
+ */
+export const PaneCreateCheckSchema: GenMessage<PaneCreateCheck> = /*@__PURE__*/
+  messageDesc(file_tilr_bus_v1_methods, 27);
+
+/**
+ * Any access to the pane `pane_id` made by `creator` (an identity).
+ *
+ * @generated from message tilr.bus.v1.PaneAccessCheck
+ */
+export type PaneAccessCheck = Message<"tilr.bus.v1.PaneAccessCheck"> & {
+  /**
+   * @generated from field: string pane_id = 1;
+   */
+  paneId: string;
+
+  /**
+   * @generated from field: string creator = 2;
+   */
+  creator: string;
+};
+
+/**
+ * Describes the message tilr.bus.v1.PaneAccessCheck.
+ * Use `create(PaneAccessCheckSchema)` to create a new message.
+ */
+export const PaneAccessCheckSchema: GenMessage<PaneAccessCheck> = /*@__PURE__*/
+  messageDesc(file_tilr_bus_v1_methods, 28);
+
+/**
+ * Allowed.
+ *
+ * @generated from message tilr.bus.v1.AuthorizeReply
+ */
+export type AuthorizeReply = Message<"tilr.bus.v1.AuthorizeReply"> & {
+};
+
+/**
+ * Describes the message tilr.bus.v1.AuthorizeReply.
+ * Use `create(AuthorizeReplySchema)` to create a new message.
+ */
+export const AuthorizeReplySchema: GenMessage<AuthorizeReply> = /*@__PURE__*/
+  messageDesc(file_tilr_bus_v1_methods, 29);
+
+/**
+ * The event bus.connection_ended: the connection `connection_id` ended. The holder
+ * of a namespace forgets what it kept for that caller (Call.caller).
+ *
+ * @generated from message tilr.bus.v1.ConnectionEnded
+ */
+export type ConnectionEnded = Message<"tilr.bus.v1.ConnectionEnded"> & {
+  /**
+   * @generated from field: uint64 connection_id = 1;
+   */
+  connectionId: bigint;
+
+  /**
+   * The connection of the same participant and client_id that superseded it (B12),
+   * which takes over what was kept for it; 0 if it was not superseded.
+   *
+   * @generated from field: uint64 superseded_by = 2;
+   */
+  supersededBy: bigint;
+};
+
+/**
+ * Describes the message tilr.bus.v1.ConnectionEnded.
+ * Use `create(ConnectionEndedSchema)` to create a new message.
+ */
+export const ConnectionEndedSchema: GenMessage<ConnectionEnded> = /*@__PURE__*/
+  messageDesc(file_tilr_bus_v1_methods, 30);
 

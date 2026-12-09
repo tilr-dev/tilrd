@@ -39,7 +39,7 @@ use prost::Message;
 use tilr_proto::SupervisorState;
 use uuid::Uuid;
 
-use crate::clipboard;
+use crate::paths;
 
 /// How long `state-formats` and the check of a successor may take.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -60,19 +60,29 @@ const STALE_AFTER: Duration = Duration::from_secs(60 * 60);
 
 /// Version of what a supervisor leaves its successor ([`SupervisorState`]).
 /// Raise it with any change an older or newer supervisor would misread.
-pub const STATE_FORMAT: u32 = 2;
+pub const STATE_FORMAT: u32 = 3;
+/// Version of what a reloading pane process leaves its successor
+/// (`PaneHandover`). Raise it with any change an older or newer pane
+/// process would misread. Kept here, with the supervisor's, because
+/// `state-formats` prints both.
+pub const PANE_STATE_FORMAT: u32 = 3;
+/// Version of what a reloading pane provider (`tilrd panes`) leaves its
+/// successor (`PanesState`). Raise it with any change an older or newer pane
+/// provider would misread.
+pub const PANES_STATE_FORMAT: u32 = 1;
 
 /// What `tilrd state-formats` prints: the versions of the state files
 /// this executable reads, one `name version` per line.
 pub fn formats() -> String {
     format!(
-        "{SUPERVISOR_STATE} {STATE_FORMAT}\n{PANE_STATE} {}\n{UNIX_SOCKET} 1\n{RELOAD_CHECK} 1\n",
-        crate::pane::STATE_FORMAT
+        "{SUPERVISOR_STATE} {STATE_FORMAT}\n{PANE_STATE} {}\n{PANES_STATE} {}\n{UNIX_SOCKET} 1\n{RELOAD_CHECK} 1\n",
+        PANE_STATE_FORMAT, PANES_STATE_FORMAT
     )
 }
 
 const SUPERVISOR_STATE: &str = "supervisor-state";
 const PANE_STATE: &str = "pane-state";
+const PANES_STATE: &str = "panes-state";
 /// Said by an executable that takes over the Unix socket for local clients
 /// (`SupervisorState.local_*`). One that does not say it would ignore those
 /// fields and leave the socket file with nobody serving it: a server that
@@ -95,7 +105,8 @@ pub fn format_matches(written: u32, read: u32) -> bool {
 fn check_formats(printed: &str) -> Result<bool> {
     for (name, written) in [
         (SUPERVISOR_STATE, STATE_FORMAT),
-        (PANE_STATE, crate::pane::STATE_FORMAT),
+        (PANE_STATE, PANE_STATE_FORMAT),
+        (PANES_STATE, PANES_STATE_FORMAT),
     ] {
         let read: u32 = printed
             .lines()
@@ -132,7 +143,9 @@ pub async fn check_executable(exe: &Path) -> Result<bool> {
         .stderr(Stdio::null())
         .kill_on_drop(true);
     #[cfg(feature = "failpoints")]
-    if await_state_formats_startup() {
+    if let Some(scope) = crate::fail::scope() {
+        command.env(crate::fail::SCOPE_ENV, scope);
+    } else if await_state_formats_startup() {
         return check_started_executable(command, exe).await;
     }
     let output = async {
@@ -726,7 +739,7 @@ pub fn take_held_record() -> HeldSignals {
 /// Where this supervisor puts the copy of its state its successor is
 /// checked with.
 pub fn check_path() -> PathBuf {
-    clipboard::runtime_dir().join(format!("server-{}.check.state", std::process::id()))
+    paths::runtime_dir().join(format!("server-{}.check.state", std::process::id()))
 }
 
 /// Where the pane process of pane `pane_id` puts the copy of its state its
@@ -744,7 +757,7 @@ pub fn read_check_file(path: &Path) -> Result<Vec<u8>> {
 /// Where this supervisor leaves its state for the one it execs. An exec
 /// keeps the pid, so the successor finds the file by its own.
 fn state_path() -> PathBuf {
-    clipboard::runtime_dir().join(format!("server-{}.state", std::process::id()))
+    paths::runtime_dir().join(format!("server-{}.state", std::process::id()))
 }
 
 /// Where the pane process of pane `pane_id` leaves its state for the one it
@@ -754,7 +767,7 @@ pub fn pane_state_path(pane_id: &Uuid) -> PathBuf {
 }
 
 fn pane_state_dir() -> PathBuf {
-    clipboard::runtime_dir().join("panes")
+    paths::runtime_dir().join("panes")
 }
 
 /// Write a state file only the user can read. It holds what is on a screen
@@ -793,7 +806,7 @@ pub fn write_shared_file(path: &Path, bytes: &[u8]) -> Result<()> {
 
 fn write_via(path: &Path, temp: &str, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
-    clipboard::private_dir(dir)?;
+    paths::private_dir(dir)?;
     let temp = dir.join(temp);
     let written = File::options()
         .write(true)
@@ -856,8 +869,12 @@ pub fn decode_state(bytes: &[u8]) -> Result<SupervisorState> {
 /// its state and its successor reading it leaves one behind. A reload takes
 /// moments, so a file this old belongs to no reload under way.
 pub fn sweep_stale() {
-    let runtime_dir = clipboard::runtime_dir();
-    for (dir, prefix) in [(runtime_dir, "server-"), (pane_state_dir(), "")] {
+    let runtime_dir = paths::runtime_dir();
+    for (dir, prefix) in [
+        (runtime_dir.clone(), "server-"),
+        (runtime_dir, "panes-"),
+        (pane_state_dir(), ""),
+    ] {
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
@@ -889,7 +906,9 @@ async fn check_timeout<F: std::future::Future>(
     let _ = name;
     tokio::time::timeout(CHECK_TIMEOUT, async {
         #[cfg(feature = "failpoints")]
-        if let Some(deadline) = crate::time::TestDeadline::new(name, CHECK_TIMEOUT).await {
+        if let Some(deadline) =
+            crate::time::TestDeadline::new(&crate::fail::scoped(name), CHECK_TIMEOUT).await
+        {
             return tokio::select! {
                 result = operation => Ok(result),
                 signal = deadline.expired() => {
@@ -1089,7 +1108,7 @@ mod tests {
             printed
         };
         let supervisor = format!("{SUPERVISOR_STATE} {STATE_FORMAT}");
-        let (pane_written, pane_read) = (crate::pane::STATE_FORMAT, crate::pane::STATE_FORMAT + 1);
+        let (pane_written, pane_read) = (PANE_STATE_FORMAT, PANE_STATE_FORMAT + 1);
         let supervisor_read = STATE_FORMAT + 1;
         let cases = [
             (
@@ -1129,6 +1148,11 @@ mod tests {
                 "no pane state",
                 with(&format!("{PANE_STATE} {pane_written}\n"), ""),
                 "does not say which pane-state format it reads".to_string(),
+            ),
+            (
+                "no pane provider state",
+                with(&format!("{PANES_STATE} {PANES_STATE_FORMAT}\n"), ""),
+                "does not say which panes-state format it reads".to_string(),
             ),
             (
                 "a format that is not a number",

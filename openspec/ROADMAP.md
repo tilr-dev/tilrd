@@ -116,7 +116,7 @@ Merge waves: Wave 0: `bus-wire` → `bus-broker-core` (the frozen contract). Wav
 `bus-streams-events`, `bus-instances`, then `bus-core-panes` and `bus-rights`. Wave 2, as
 dependencies land: `bus-core-services`, `pane-profiles`, `bus-pane-rights`, `bus-web`,
 `bus-sdk`, `sandbox-linux`, `sandbox-macos`, `bus-test-clients`, `bus-tilr-client`,
-`bus-connection-calls`. Wave 3:
+`bus-connection-calls`, `panes-out-of-core`. Wave 3:
 `bus-reload` → `remove-tilr-v1`.
 
 | change | goal | size | starts after | merges after (depends on) | blocker | status |
@@ -126,7 +126,8 @@ dependencies land: `bus-core-services`, `pane-profiles`, `bus-pane-rights`, `bus
 | sandbox-macos | sandboxed panes on macOS (Seatbelt), CI job `sandbox-macos` | L | bus-broker-core (tasks 1.1, 1.2 need nothing of the server) | sandbox-linux | no | ready |
 | bus-test-clients | `tilr-driver`, the test harness, every test and itests on the bus | XL | bus-core-panes (the contract alone runs no test) | bus-core-panes, bus-core-services | no | ready |
 | bus-tilr-client | `tilr` and `tilrd ps` on the bus; `tilr bus …`, `tilr new --profile`, `tilr profiles` | L | bus-core-panes (attach needs `pane.*`) | bus-core-services, bus-rights, pane-profiles | no | ready |
-| bus-reload | instances, tokens, profile snapshot, creator and sandbox across a reload; `internal.proto`; `supervisor-state 3`, `bus-state 1` (from a pre-bus build: a restart, M3) | L | bus-instances (handover of the runner's instances) and `pane-profiles` task 1.1 | bus-rights, bus-core-panes, bus-pane-rights, pane-profiles, sandbox-linux | no | ready |
+| panes-out-of-core | panes served by the pane provider `tilrd panes`, the built-in instance `panes`, not by the core; `[namespaces]`, `bus.authorize`, `Event.scope_owner`; instances across a reload; `tilr.v1` pane messages forwarded to the provider (design T1) | XL | bus-core-panes, bus-instances | bus-core-panes, bus-instances, bus-rights | no | ready |
+| bus-reload | tokens, revocations and renewal times across a reload; `internal.proto` (instances, creator, profile and sandbox across a reload are `panes-out-of-core`'s; from a pre-bus build: a restart, M3) | L | bus-instances (handover of the runner's instances) and `pane-profiles` task 1.1 | bus-rights, bus-core-panes, bus-pane-rights, pane-profiles, sandbox-linux | no | ready |
 | bus-web | Tilr Web pages as participants: Origin, origin-bound tokens, `LAST_ACTIVE` providers | M | bus-broker-core (contract) | bus-streams-events, bus-pane-rights | no | ready |
 | remove-tilr-v1 | `tilr.v1` and `crates/tilr-proto` removed, refusal packet, README "Protocol", main specs in bus terms, release-notes text | L | bus-test-clients and bus-tilr-client (task 1.4, the spec text, may start after bus-broker-core) | every other Phase 7 change | no | ready |
 

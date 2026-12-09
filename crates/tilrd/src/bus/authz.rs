@@ -36,8 +36,14 @@ pub enum AuthzRequest<'a> {
         instance: Option<&'a str>,
         call: ForCall<'a>,
     },
-    /// Delivering an event to this subscriber; `scope` is `pane:<id>` or empty.
-    Event { subject: &'a str, scope: &'a str },
+    /// Delivering an event to this subscriber; `scope` is `pane:<id>` or empty,
+    /// `owner` the identity that owns the scoped resource (`Event.scope_owner`, the
+    /// pane's creator) or empty.
+    Event {
+        subject: &'a str,
+        scope: &'a str,
+        owner: &'a str,
+    },
     /// `pane.create` with a profile (empty: none) and whether `command` or `cwd`
     /// override it (T7), checked for `call`.
     PaneCreate {

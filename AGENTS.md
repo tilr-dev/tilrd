@@ -1,8 +1,10 @@
 # Working in this repo
 
 tilrd: the tilr terminal server and its client. A Rust workspace: `tilr-proto` (wire
-protocol), `tilr-screen` (screen model on libghostty-vt), `tilrd` (the server binary
-`tilrd`), `tilr` (the client binary `tilr`, which starts tilrd when none runs) and
+protocol), `tilr-bus` (the bus protocol and its Rust client), `tilr-screen` (screen model
+on libghostty-vt), `tilrd` (the server binary `tilrd`), `tilr-panes` (the pane provider and
+the pane process, built into `tilrd`), `tilrd-common` (what the two share), `tilr` (the
+client binary `tilr`, which starts tilrd when none runs) and
 `tilr-driver` (a scripted client for the black-box tests in `itests/`). README.md describes
 the server, the client, the protocol and the build; USE_CASES.md lists what the tests
 cover, itests/USE_CASES.md what the black-box tests cover. Repo-specific notes go below
@@ -110,13 +112,20 @@ the line.
 
 ## This repo
 
-- One supervisor process routes packets between clients and pane processes (one per pane,
-  owning the pty, the shell and the screen model); a reload execs the new executable in place
-  and hands state over through files in the runtime directory.
+- One supervisor process accepts clients, is the broker of the bus and runs its instances;
+  the panes are served by the pane provider `tilrd panes` (`crates/tilr-panes`), the built-in
+  instance `panes`, whose children are the pane processes (one per pane, owning the pty, the
+  shell and the screen model). `tilr.v1` pane messages are forwarded to it
+  (`crates/tilrd/src/bus/forward.rs`). A reload execs the new executable in place in the
+  supervisor (its instances keep running), then in the pane provider and the pane
+  processes, and hands state over through files in the runtime directory.
+- The cargo feature `panes` of `tilrd` (on by default) builds the pane provider in. CI checks
+  only the default; after a change to what the core and `tilr-panes` share, also run
+  `cargo clippy -p tilrd --all-targets --no-default-features --locked -- -D warnings`.
 - Tests in `crates/tilrd/tests/` (and `crates/tilr/tests/` for the client) start the real server and drive it as a client; the
   shared harness is `tests/common/mod.rs`. A test's name states its use case; add the use case
   to USE_CASES.md with the test.
-- `failpoints` (`crates/tilrd/src/fail.rs`) is a test-only feature; a release is built
+- `failpoints` (`crates/tilrd-common/src/fail.rs`) is a test-only feature; a release is built
   without it.
 - The protocol schema is `crates/tilr-proto/proto/tilr.proto`; clients copy it from here
   (the `server` plugin's `npm run proto`, the test client), so a change there is a protocol

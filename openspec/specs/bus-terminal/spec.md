@@ -1,10 +1,13 @@
 # The terminal on the bus
 
 ## Purpose
-The participant `tilrd` serves panes on `tilr.bus.v1` as on `tilr.v1`: `pane.*` calls create,
-list, close, resize and type into panes, `pane.output` streams a pane's frames as the pane
-process encoded them, paced by the stream's window and credit, `pane.read` reads a pane as
-text, and `pane.*` events scoped to the pane tell what changed.
+The pane provider (`tilrd panes`, the built-in instance `panes`, holder of the namespace
+`pane`) serves panes on `tilr.bus.v1`, and through the server's forwarding to `tilr.v1`
+clients: `pane.*` calls create, list, close, resize and type into panes, `pane.output` streams
+a pane's frames as the pane process encoded them, paced by the stream's window and credit,
+`pane.read` reads a pane as text, and `pane.*` events scoped to the pane tell what changed.
+The participant `tilrd` serves the server's own methods (`server.*`, `fs.*`, `exec.*`,
+`clipboard.*`).
 
 ## Requirements
 
@@ -104,9 +107,9 @@ A `pane.output` consumer whose connection's interactive lane has held a packet o
 
 ### Requirement: Numbered input is applied once across reconnects
 **ID**: bus-terminal-numbered-input-is-applied-once-across-reconnects
-Input with `input_seq` > 0 SHALL need a `client_id` in `Hello` (else `bad_request: numbered input requires a stable client_id`) and SHALL be applied at most once per `client_id` and pane; `pane.applied {}` SHALL answer within 5 s the caller's applied counters per running pane it sent numbered input to; input naming a missing pane SHALL get a terminal `not_found`, no counter changed. `pane.input_finalize {}` SHALL end the session; an unfinalized one is forgotten an hour after its last connection.
+Input with `input_seq` > 0 SHALL need a `client_id` in `Hello` (else `bad_request: numbered input requires a stable client_id`) and SHALL be applied at most once per `client_id` and pane; input naming a missing pane SHALL get a terminal `not_found`, no counter changed.
 
-**Verified by**: `input_delivery::applied_input_with_a_lost_ack_is_not_applied_twice`, `input_delivery::numbered_input_requires_a_stable_client_id`, `input_delivery::missing_pane_input_is_rejected_and_reclaimed_across_reconnect`, `input_delivery::finalized_sessions_do_not_accumulate_delivery_history`, `input_delivery::a_stuck_pane_does_not_block_other_panes_hello`, `bus_terminal::numbered_input_is_applied_once_across_reconnects`, `bus_terminal::failpoints::an_input_whose_reply_was_lost_is_applied_once`, `bus_terminal::a_replayed_input_still_pending_is_written_once`, `bus_terminal::failpoints::a_stuck_pane_is_closed_by_pane_applied`, `bus_terminal::internal_fields_cannot_be_forged`.
+**Verified by**: `input_delivery::applied_input_with_a_lost_ack_is_not_applied_twice`, `input_delivery::numbered_input_requires_a_stable_client_id`, `input_delivery::missing_pane_input_is_rejected_and_reclaimed_across_reconnect`, `bus_terminal::numbered_input_is_applied_once_across_reconnects`, `bus_terminal::failpoints::an_input_whose_reply_was_lost_is_applied_once`, `bus_terminal::a_replayed_input_still_pending_is_written_once`, `bus_terminal::internal_fields_cannot_be_forged`.
 
 #### Scenario: Lost acknowledgement
 - **WHEN** a connection ends after input was applied but before its reply arrived, and the client reconnects within an hour and calls `pane.applied`
@@ -120,6 +123,20 @@ Input with `input_seq` > 0 SHALL need a `client_id` in `Hello` (else `bad_reques
 - **WHEN** another input would exceed the client library's 4 MiB or 4096 queued inputs
 - **THEN** admission fails visibly, the call is not sent and the queued input stays available for replay
 
+#### Scenario: Every pane named
+- **WHEN** a pane runs that a `tilr.v1` client with a new `client_id` never typed into, and that client says `Hello`
+- **THEN** its `HelloAck.applied_input` lists that pane with `seq` 0: the server asked `pane.applied` naming every pane the pane provider lists
+
+#### Scenario: Internal fields cannot be forged
+- **WHEN** a participant sends `pane.input` with fields the pane provider uses internally towards pane processes
+- **THEN** no such field exists in `tilr.pane.v1`, and no other identity's delivery state changes
+
+### Requirement: `pane.applied` reports the applied input until the session ends
+**ID**: bus-terminal-pane-applied-reports-the-applied-input-until-the-session-ends
+`pane.applied {}` SHALL answer within 5 s the caller's applied counters per running pane it sent numbered input to, and `pane.applied {pane_ids}` those of the running panes named (a pane that does not run is left out). `pane.input_finalize {}` SHALL end the session; an unfinalized one is forgotten an hour after its last connection.
+
+**Verified by**: `input_delivery::finalized_sessions_do_not_accumulate_delivery_history`, `input_delivery::a_stuck_pane_does_not_block_other_panes_hello`, `bus_terminal::failpoints::a_stuck_pane_is_closed_by_pane_applied`, `bus_terminal::numbered_input_is_applied_once_across_reconnects`.
+
 #### Scenario: Finalized and expired sessions
 - **WHEN** a client finalizes after all its input was answered, and another disconnects without finalizing for an hour
 - **THEN** `pane.applied` reports no counters for either afterwards, numbered input on the finalized connection is refused, and bytes still queued for a pty are written
@@ -127,10 +144,6 @@ Input with `input_seq` > 0 SHALL need a `client_id` in `Hello` (else `bad_reques
 #### Scenario: A stuck pane does not block the others
 - **WHEN** a pane process the client sent numbered input to stops reading its input pipe and the client calls `pane.applied`
 - **THEN** within 5 s the stuck pane is closed and the answer carries the counters of the other panes
-
-#### Scenario: Internal fields cannot be forged
-- **WHEN** a participant sends `pane.input` with fields the supervisor uses internally towards pane processes
-- **THEN** no such field exists in `tilr.pane.v1`, and no other identity's delivery state changes
 
 ### Requirement: Reading a pane's text
 **ID**: bus-terminal-reading-a-pane-s-text
@@ -145,16 +158,6 @@ Input with `input_seq` > 0 SHALL need a `client_id` in `Hello` (else `bad_reques
 #### Scenario: Deadline shorter than the wait
 - **WHEN** the call's `timeout_ms` is 500 and `wait_ms` is 5000 and nothing changes
 - **THEN** the answer comes before 500 ms with `seq` S, not a `timeout`
-
-### Requirement: tilrd provides the terminal's methods on the bus
-**ID**: bus-terminal-tilrd-provides-the-terminal-s-methods-on-the-bus
-The participant `tilrd` SHALL be the provider of the pane methods and of `server.info`, `server.reload`, `server.update`, `server.command`, `fs.list`, `fs.stat`, `fs.read`, `fs.write`, `fs.mkdir`, `fs.rename`, `fs.delete`, `fs.watch`, `fs.unwatch`, `exec.run`, `exec.input`, `exec.signal`, `clipboard.put` and `clipboard.get` on a server started with default options; `fs.read`, `exec.run`, `clipboard.get`, `server.update` and `server.command` SHALL be streams on the bulk lane.
-
-**Verified by**: `bus_terminal::services::tilrd_provides_the_terminal_methods`.
-
-#### Scenario: Methods listed
-- **WHEN** the owner calls `bus.methods` on a server started with default options
-- **THEN** `tilrd` is the only provider of `pane.create`, `pane.list`, `pane.close`, `pane.resize`, `pane.input`, `pane.read`, `pane.applied`, `pane.input_finalize`, `pane.output` and each service method above, and `fs.read`, `exec.run`, `clipboard.get`, `server.update` and `server.command` are listed as bulk streams
 
 ### Requirement: server.info describes the server
 **ID**: bus-terminal-server-info-describes-the-server
@@ -270,13 +273,31 @@ The participant `tilrd` SHALL be the provider of the pane methods and of `server
 
 ### Requirement: Copies in a pane on the bus
 **ID**: bus-terminal-copies-in-a-pane-on-the-bus
-A copy made in a pane SHALL emit `pane.copied {pane_id, transfer_id, mime, total_size}` (scope `pane:<id>`), and `clipboard.get {transfer_id}` SHALL stream its content on the bulk lane, `pane_id`, `mime` and `total_size` on the first chunk, until a newer copy replaces it (then `not_found`); a caller the authorizer does not let access the copy's pane SHALL get `not_found` as well.
+A copy made in a pane SHALL emit `pane.copied {pane_id, transfer_id, mime, total_size}` from `tilrd` (scope `pane:<id>`, `scope_owner` the pane's creator), and `clipboard.get {transfer_id}` SHALL stream its content on the bulk lane, `pane_id`, `mime` and `total_size` on the first chunk, until a newer copy replaces it (then `not_found`); a caller the authorizer does not let access the copy's pane SHALL get `not_found` as well.
 
 **Verified by**: `bus_terminal::services::a_copy_in_a_pane_is_an_event_and_its_content_a_stream`, `bus_terminal::services::failpoints::a_copy_of_a_pane_the_caller_may_not_access_is_not_found`, `clipboard::a_large_copy_comes_in_chunks_and_a_newer_one_replaces_it`.
 
 #### Scenario: Copy reaches a subscriber
 - **WHEN** a subscriber of `pane.copied` watches while a program prints OSC 52 with `hello`
 - **THEN** it receives `pane.copied` with scope `pane:<id>` and `clipboard.get` with its `transfer_id` streams `hello`; after a newer copy the old `transfer_id` is `not_found`
+
+### Requirement: The pane provider offers a pane's copies to the core
+**ID**: bus-terminal-the-pane-provider-offers-a-panes-copies-to-the-core
+The pane provider SHALL hand an OSC 52 copy to the clipboard with `clipboard.offer {offer_id, pane_id, creator, mime, total_size, data, last}`, one call per chunk, answered with the `transfer_id` on the `last`; `clipboard.offer` from anyone but the holder of `pane` SHALL be `denied`. A shim copy SHALL be owned by the pane's creator as `pane.list` says, asked when the copy comes if the server has not listed the pane yet; a copy naming a pane not listed SHALL be refused.
+
+**Verified by**: `bus_terminal::pane_provider::a_copy_in_a_pane_of_the_pane_provider_is_offered_to_the_core`, `bus_terminal::pane_provider::a_copy_of_the_clipboard_shims_is_owned_by_the_panes_creator`, `bus_terminal::failpoints::a_copy_made_before_the_core_heard_of_its_pane_is_kept`.
+
+#### Scenario: Offered by the pane provider
+- **WHEN** a program prints OSC 52 with `hello` in a pane that `token:web` created
+- **THEN** `pane.copied` comes from `tilrd` with `scope_owner` `token:web`, `token:web` reads `hello` with `clipboard.get`, and a `clipboard.offer` by another participant is `denied`
+
+#### Scenario: A copy of the clipboard shims
+- **WHEN** a program runs `wl-copy shimmed` in a pane that `token:web` created
+- **THEN** `pane.copied` has `scope_owner` `token:web` and `token:web` reads `shimmed` with `clipboard.get`
+
+#### Scenario: A copy before the server listed the pane
+- **WHEN** a program runs `wl-copy` in a pane `token:web` created, before the server heard of the pane, and then `wl-copy` naming a pane id that does not exist
+- **THEN** the first succeeds and `pane.copied` has `scope_owner` `token:web`; the second fails
 
 ### Requirement: The shared clipboard on the bus
 **ID**: bus-terminal-the-shared-clipboard-on-the-bus
@@ -343,3 +364,69 @@ A client SHALL make up its `Hello.client_id` when its process starts and SHALL u
 #### Scenario: A reused id can lose input
 - **WHEN** a new process connects with the `client_id` of an earlier process, with an empty outbox, while a pane has accepted more of that identity's input than it applied
 - **THEN** the setup is unsupported: input the new process numbers from the applied counter can be taken for duplicates and dropped silently
+
+### Requirement: The core and the pane provider share the terminal's methods
+**ID**: bus-terminal-the-core-and-the-pane-provider-share-the-terminal-s-methods
+On a server started with default options the built-in instance `panes` SHALL be the only provider of the `pane.*` methods, and `tilrd` SHALL provide the `server.*`, `fs.*`, `exec.*` and `clipboard.*` methods and no `pane.*` method; `fs.read`, `exec.run`, `clipboard.get`, `server.update` and `server.command` SHALL be streams on the bulk lane, `pane.output` an interactive stream.
+
+**Verified by**: `bus_terminal::services::tilrd_provides_the_terminal_methods`, `bus_terminal::the_pane_methods_are_provided_by_the_pane_provider`.
+
+#### Scenario: Methods listed
+- **WHEN** the owner calls `bus.methods` on a server started with default options
+- **THEN** `instance:panes` is the only provider of `pane.create`, `pane.list`, `pane.close`, `pane.resize`, `pane.input`, `pane.read`, `pane.applied`, `pane.input_finalize`, `pane.profiles` and `pane.output`, `tilrd` provides none of them, and `tilrd` is the only provider of `server.info`, `server.reload`, `server.update`, `server.command`, `fs.list`, `fs.stat`, `fs.read`, `fs.write`, `fs.mkdir`, `fs.rename`, `fs.delete`, `fs.watch`, `fs.unwatch`, `exec.run`, `exec.input`, `exec.signal`, `clipboard.put` and `clipboard.get`
+
+#### Scenario: Calls answered as before
+- **WHEN** the owner creates a pane, watches it with `pane.output`, types `echo hi` and reads it with `pane.read`
+- **THEN** the frames and the text show `hi`, and `pane.created` and `pane.exited` reach a subscriber of `pane.*` with scope `pane:<id>`, as before the pane provider was separate
+
+### Requirement: Pane methods without a pane provider are refused
+**ID**: bus-terminal-pane-methods-without-a-pane-provider-are-refused
+A server whose pane provider is not running (`[instances.panes] autostart = false`, stopped, or between its restarts) SHALL start and serve every other method; each `pane.*` call SHALL be answered `unavailable` with `no provider of <method> is connected`, the connection kept, and a `tilr.v1` pane message SHALL be answered with an `Error` carrying the same reason once the provider is known not to be starting.
+
+**Verified by**: `bus_terminal::without_a_pane_provider_pane_calls_are_refused`.
+
+#### Scenario: No panes configured
+- **WHEN** `bus.toml` says `[instances.panes] autostart = false`, the server starts and the owner calls `pane.create {}` and then `server.info`
+- **THEN** `pane.create` is `unavailable` with `no provider of pane.create is connected` and `server.info` answers
+
+### Requirement: Another participant can provide the panes
+**ID**: bus-terminal-another-participant-can-provide-the-panes
+A participant named for `pane` in `[namespaces]` SHALL be the provider of the `pane.*` methods it declares and the only emitter of `pane.*` events besides `tilrd`; the built-in instance `panes` SHALL then not be started.
+
+**Verified by**: `bus_terminal::another_participant_provides_the_panes`.
+
+#### Scenario: A test provider
+- **WHEN** `bus.toml` says `[namespaces] pane = "t-1"` and instance `t-1` of the test runtime provides `pane.create`, and the owner calls `pane.create {}`
+- **THEN** `t-1` answers it, `bus.instances` lists no `panes`, and `bus.methods` lists `pane.create` under `instance:t-1` only
+
+### Requirement: tilr.v1 pane messages are forwarded to the pane provider
+**ID**: bus-terminal-tilr-v1-pane-messages-are-forwarded-to-the-pane-provider
+While `tilr.v1` is served, the server SHALL answer its pane messages (create, close, list, subscribe, input, resize, finalize, the pushed pane list, frames, exits, input acknowledgements and the applied counters of `HelloAck`) by calls and streams to the pane provider made on a bus connection of its own for each `tilr.v1` client, with identity `owner` and that client's `client_id`; a pane made by either protocol SHALL be seen, typed into and closed by both.
+
+**Verified by**: `panes::a_pane_runs_commands_and_reports_how_its_shell_exited`, `bus_terminal::a_pane_of_tilr_v1_is_served_by_the_pane_provider`, unit test `bus::forward::tests::a_failed_subscribe_leaves_no_watcher_behind` (crates/tilrd/src/bus/forward.rs).
+
+#### Scenario: Created over tilr.v1
+- **WHEN** a `tilr.v1` client creates a pane, subscribes and types `echo hi`
+- **THEN** its frames show `hi`, and the owner's `pane.list` on the bus lists the pane with `created_by` `owner`
+
+### Requirement: A tilr.v1 Hello waits only for a pane provider on its way
+**ID**: bus-terminal-a-tilr-v1-hello-waits-only-for-a-pane-provider-on-its-way
+A `tilr.v1` client's `HelloAck` SHALL wait for the holder of `pane` (at most 30 s) only while that holder is an instance meant to run: starting, restarting after a failure (not once it failed again after that restart, until it is up), reloading or held across a reload. Otherwise it SHALL go at once, without panes; the client's pane messages SHALL get `Error` with the `unavailable` refusal until a holder provides `pane.create`, and then SHALL be forwarded on the same connection.
+
+**Verified by**: `bus_terminal::a_v1_hello_is_answered_at_once_when_no_pane_provider_is_on_its_way`, `bus_terminal::a_v1_hello_is_answered_at_once_while_the_pane_provider_keeps_crashing`, `bus_terminal::a_v1_client_greeted_before_the_holder_of_pane_connects_is_served_once_it_does`, `reload::a_v1_hello_waits_for_the_pane_provider_on_its_way_back`.
+
+#### Scenario: No provider on its way
+- **WHEN** `bus.toml` says `[instances.panes] autostart = false` and a `tilr.v1` client says `Hello`, then `ListPanes`
+- **THEN** `HelloAck` comes at once without applied counters, and `ListPanes` gets `Error` starting with `unavailable`
+
+#### Scenario: The provider keeps crashing
+- **WHEN** the instance holding `pane` exits at every start and has failed again after its first restart, and a `tilr.v1` client says `Hello`
+- **THEN** `HelloAck` comes at once, and `ListPanes` gets `Error` starting with `unavailable`
+
+#### Scenario: The holder connects later
+- **WHEN** `pane` is held by `token:late-panes`, a `tilr.v1` client is greeted before that participant connects, and it connects
+- **THEN** the client is sent that holder's `PaneList` without asking, and its next `ListPanes` is answered from it, on the same connection
+
+#### Scenario: The provider is on its way back
+- **WHEN** the pane provider was exec'd by its own reload and has not said `Hello` yet, and a `tilr.v1` client says `Hello`
+- **THEN** `HelloAck` waits for the provider and lists the provider's panes in `applied_input`

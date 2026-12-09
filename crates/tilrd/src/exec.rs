@@ -572,7 +572,7 @@ fn spawn(start: &Program) -> Result<Child, String> {
         .kill_on_drop(true);
     // What the service manager told the server is not the program's; its
     // own `env` may still set any of it.
-    for name in crate::pty::SERVICE_MANAGER_ENV {
+    for name in crate::pane_env::SERVICE_MANAGER_ENV {
         cmd.env_remove(name);
     }
     for entry in &start.env {

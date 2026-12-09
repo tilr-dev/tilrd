@@ -6,7 +6,13 @@
 //!   non-draining provider of the method by its `Select` (in turn in connection
 //!   order, or the provider that sent `Activate` last, else the last connected).
 //!   The namespaces of [`tilr_bus::names::RESERVED_NAMESPACES`] are the native
-//!   participant `tilrd`'s. A method is known while a connection provides it,
+//!   participant `tilrd`'s, and so are those of [`CORE_UNLESS_HELD`] while
+//!   `bus.toml` names no holder for them. A namespace with a holder (`[namespaces]`,
+//!   [`BrokerHandle::set_namespaces`]) is routed to the holder's connections only:
+//!   with none live, its methods are `unavailable`; only the holder provides and
+//!   emits in it, and only the holder sets an event's `scope` and `scope_owner`
+//!   there. The holder asks the broker about a call it handles with
+//!   `bus.authorize` ([`BrokerHandle::authorize_call`]). A method is known while a connection provides it,
 //!   or when the configuration names it, a client method or a spec method
 //!   ([`SEEDED_METHODS`]); a known method with no live, non-draining provider
 //!   is `unavailable`, any other `not_found`. Names a connection added are
@@ -78,7 +84,7 @@ use tilr_bus::{BusError, CallOptions, Reply, codes, limits, names};
 use tokio::sync::{Notify, oneshot, watch};
 use tokio::time::Instant;
 
-use super::authz::{Authorizer, AuthzRequest};
+use super::authz::{Authorizer, AuthzRequest, ForCall};
 use super::events::{self, Subscriptions};
 use super::identity::{CallCtx, CancelToken, Identity, Principal, Seat, Transport};
 use super::streams::{Chunk, Closed, NativeHandler, NativeMethod, StreamOut, TrySendError};
@@ -108,6 +114,9 @@ pub const CHUNK_COST: u64 = 1 << 10;
 /// the core calls on clients: without a provider they are `unavailable` from the
 /// start.
 const SEEDED_METHODS: &[&str] = &["ui.notify", "ui.pick_file"];
+/// Namespaces the native participant provides while `bus.toml` names no holder for
+/// them (`[namespaces]`); a holder named takes the namespace over.
+const CORE_UNLESS_HELD: &[&str] = &["pane"];
 
 /// What the broker is made with.
 pub struct BrokerOptions {
@@ -117,6 +126,14 @@ pub struct BrokerOptions {
     pub next_connection_id: Arc<AtomicU64>,
     /// Drop a WebSocket participant nothing was heard from for this long.
     pub client_timeout: Option<Duration>,
+}
+
+/// How the refusal of a call no provider took begins: nobody saw the call.
+const NO_PROVIDER: &str = "no provider of ";
+
+/// Whether a refusal's message says that no provider took the call.
+pub(crate) fn is_no_provider(message: &str) -> bool {
+    message.starts_with(NO_PROVIDER)
 }
 
 /// The broker, as everything else holds it. Clones share it.
@@ -258,9 +275,33 @@ struct State {
     /// without a provider they are `unavailable`. So are the methods provided
     /// now and [`SEEDED_METHODS`]; any other is `not_found`.
     configured: HashSet<String>,
+    /// `[namespaces]` of bus.toml: the identity that holds each namespace named.
+    holders: HashMap<String, String>,
+    /// The address of the `tilr.v1` client each connection made in process serves
+    /// ([`BrokerHandle::attach_in_process`]).
+    addresses: HashMap<ConnId, String>,
 }
 
 impl State {
+    /// The identity that holds the namespace of `name` (a method or a subject), if
+    /// bus.toml names one.
+    fn holder(&self, name: &str) -> Option<&str> {
+        self.holders.get(names::namespace(name)).map(String::as_str)
+    }
+
+    /// Who provides and emits in the namespace of `name`.
+    fn namespace_rule(&self, name: &str) -> NamespaceRule {
+        let namespace = names::namespace(name);
+        if names::is_reserved(name) {
+            return NamespaceRule::Core;
+        }
+        match self.holder(name) {
+            Some(holder) => NamespaceRule::Held(holder.to_owned()),
+            None if CORE_UNLESS_HELD.contains(&namespace) => NamespaceRule::Core,
+            None => NamespaceRule::Open,
+        }
+    }
+
     /// Whether a call of `method` without a provider is `unavailable` rather
     /// than `not_found`.
     fn known(&self, method: &str) -> bool {
@@ -392,6 +433,10 @@ impl Route {
 /// A call a connection is to answer.
 struct Served {
     caller: Caller,
+    /// The call's method, target and per-call credential, for `bus.authorize`.
+    method: String,
+    target: String,
+    credential: Bytes,
     kind: Kind,
     lane: Lane,
     /// The `Call` is queued for the callee. Until it is, a `Cancel` of it is not
@@ -650,6 +695,28 @@ fn answer_msg(
     answer(st, conn, id, unique, packet, grants);
 }
 
+/// Who provides and emits in a namespace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NamespaceRule {
+    /// The native participant `tilrd` alone.
+    Core,
+    /// This identity alone (`bus.toml` `[namespaces]`).
+    Held(String),
+    /// Any participant its rights allow.
+    Open,
+}
+
+/// What a holder asks with `bus.authorize` about a call it handles (D5): the pane
+/// rights of the call's caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallCheck {
+    /// Creating a pane of `profile` (empty: none), `overrides` when the request sets
+    /// `command` or `cwd`.
+    PaneCreate { profile: String, overrides: bool },
+    /// Any access to the pane `pane_id` made by `creator`.
+    PaneAccess { pane_id: String, creator: String },
+}
+
 /// How an attached connection is doing, for its runner.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConnState {
@@ -760,6 +827,22 @@ fn wire_to_result(reply: WireReply) -> Result<Reply, BusError> {
     }
 }
 
+/// What the holder of a namespace is told of a call's caller (`Call.caller`).
+fn caller_info(principal: &Principal, address: Option<&String>) -> tilr_bus::bus::CallerInfo {
+    tilr_bus::bus::CallerInfo {
+        connection_id: principal.connection_id,
+        client_id: principal.client_id.clone(),
+        client_name: principal.client_name.clone(),
+        transport: match principal.transport {
+            Transport::UnixSocket => "unix",
+            Transport::Tcp => "tcp",
+            Transport::InstanceFd | Transport::InstanceSocket => "instance",
+        }
+        .into(),
+        address: address.cloned().unwrap_or_default(),
+    }
+}
+
 fn kind_of(spec: &MethodSpec) -> Kind {
     Kind::try_from(spec.kind).unwrap_or(Kind::Unary)
 }
@@ -847,6 +930,88 @@ impl BrokerHandle {
     pub fn set_call_timeout(&self, timeout: Duration) {
         let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
         self.0.call_timeout_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Take `[namespaces]` of bus.toml: namespace to the identity that holds it. A
+    /// connection already providing methods of a namespace now held by another keeps
+    /// them but gets no more calls of them.
+    pub fn set_namespaces(&self, holders: impl IntoIterator<Item = (String, String)>) {
+        self.lock().holders = holders.into_iter().collect();
+    }
+
+    /// Who provides and emits in the namespace of `name` (a method or a subject).
+    pub fn namespace_rule(&self, name: &str) -> NamespaceRule {
+        self.lock().namespace_rule(name)
+    }
+
+    /// `bus.authorize` (D5): decide `check` for the call `call_id` the broker routed
+    /// to `asker` and that is not answered yet, with that call's principal, per-call
+    /// credential, method and target, as for a call the core handles. Only the holder
+    /// of the call's namespace asks; a call of the core's own (`tilrd` calling) is
+    /// allowed.
+    pub fn authorize_call(
+        &self,
+        asker: ConnId,
+        call_id: u64,
+        check: &CallCheck,
+    ) -> Result<(), BusError> {
+        let (principal, credential, method, target) = {
+            let st = self.lock();
+            let Some(conn) = st.conns.get(&asker) else {
+                return Err(BusError::unavailable("gone"));
+            };
+            let Some(served) = conn.served.get(&call_id) else {
+                return Err(BusError::new(
+                    codes::NOT_FOUND,
+                    format!("bus.authorize: no call {call_id} is pending on this connection"),
+                ));
+            };
+            if st.holder(&served.method) != Some(conn.identity.as_str()) {
+                return Err(BusError::new(
+                    codes::DENIED,
+                    format!(
+                        "bus.authorize: {} does not hold the namespace {}",
+                        conn.identity,
+                        names::namespace(&served.method)
+                    ),
+                ));
+            }
+            let principal = match &served.caller {
+                Caller::Conn { conn: caller, .. } => st
+                    .conns
+                    .get(caller)
+                    .map(|caller| Arc::clone(&caller.principal))
+                    .ok_or_else(|| BusError::unavailable("the caller is gone"))?,
+                Caller::Native(_) => return Ok(()),
+            };
+            (
+                principal,
+                served.credential.clone(),
+                served.method.clone(),
+                served.target.clone(),
+            )
+        };
+        let call = ForCall {
+            method: &method,
+            target: &target,
+        };
+        let request = match check {
+            CallCheck::PaneCreate { profile, overrides } => AuthzRequest::PaneCreate {
+                profile,
+                overrides: *overrides,
+                call,
+            },
+            CallCheck::PaneAccess { pane_id, creator } => AuthzRequest::PaneAccess {
+                pane_id,
+                creator,
+                call,
+            },
+        };
+        let credential = (!credential.is_empty()).then_some(credential.as_ref());
+        self.0
+            .authz
+            .authorize(&principal, credential, &request)
+            .map_err(BusError::from)
     }
 
     /// Methods a participant will provide (an instance in bus.toml): calls of
@@ -1035,7 +1200,7 @@ impl BrokerHandle {
         };
         for old in superseded {
             tracing::info!(target: "tilrd::bus", connection = old, by = id, "superseded");
-            if let Some(out) = self.disconnect(old) {
+            if let Some(out) = self.disconnect_superseded(old, id) {
                 out.close(
                     tilr_bus::close::SUPERSEDED,
                     tilr_bus::close::SUPERSEDED_REASON,
@@ -1083,11 +1248,18 @@ impl BrokerHandle {
     /// stream's behind its chunks), the calls it made are cancelled. Returns its
     /// writer, for the caller to close.
     pub(super) fn disconnect(&self, id: ConnId) -> Option<Out> {
+        self.disconnect_superseded(id, 0)
+    }
+
+    /// [`disconnect`](Self::disconnect) of a connection that `by` superseded (0:
+    /// none), as `bus.connection_ended` says.
+    fn disconnect_superseded(&self, id: ConnId, by: ConnId) -> Option<Out> {
         let mut sends: Vec<(Out, Msg)> = Vec::new();
         let mut natives: Vec<oneshot::Sender<Result<Reply, BusError>>> = Vec::new();
         let mut stopped: Vec<Route> = Vec::new();
         let conn = {
             let mut st = self.lock();
+            st.addresses.remove(&id);
             let mut conn = st.conns.remove(&id)?;
             for method in conn.provides.keys() {
                 if let Some(list) = st.providers.get_mut(method) {
@@ -1160,6 +1332,17 @@ impl BrokerHandle {
             out.send(msg, Lane::Interactive);
         }
         ConnState::end(&state, "disconnected", None);
+        // The holder of a namespace forgets what it kept for this caller.
+        self.emit(
+            Identity::Tilrd,
+            tilr_bus::methods::events::BUS_CONNECTION_ENDED,
+            prost::Message::encode_to_vec(&tilr_bus::bus::ConnectionEnded {
+                connection_id: id,
+                superseded_by: by,
+            })
+            .into(),
+            None,
+        );
         Some(out)
     }
 
@@ -1179,12 +1362,36 @@ impl BrokerHandle {
         Some(route)
     }
 
+    /// End a connection made in process ([`attach_in_process`](Self::attach_in_process))
+    /// now: gone from the broker, `bus.connection_ended` emitted, before anything
+    /// that comes after (its socket's end is noticed later).
+    pub fn end_in_process(&self, id: ConnId) {
+        self.disconnect(id);
+    }
+
     /// Close a connection with a WebSocket close code (on a stream socket: close it).
     pub fn close_connection(&self, id: ConnId, code: u16, reason: &'static str) {
         let out = self.lock().conns.get(&id).map(|conn| conn.out.clone());
         if let Some(out) = out {
             out.close(code, reason);
         }
+    }
+
+    /// Hold an instance's stream connection for a reload of the server (D2): no new
+    /// calls routed to it, `ConnectionError{reloading}` sent, the connection left open
+    /// and unread for the successor and forgotten here. Answers what was read of an
+    /// envelope not yet whole, which the successor reads on from; `None` if it could
+    /// not be held.
+    pub async fn hold_for_reload(&self, id: ConnId) -> Option<Bytes> {
+        let out = self.lock().conns.get(&id).map(|conn| conn.out.clone());
+        let out = out?;
+        self.set_draining(id, true);
+        let unread = out.hold_for_reload().await?;
+        // Gone from the broker: the calls it was serving are answered `unavailable`
+        // (B13), and its descriptor is attached again as a new connection, by the
+        // successor or, when the exec fails, by this image.
+        self.disconnect(id);
+        Some(unread)
     }
 
     /// A draining connection gets no new calls routed by method (B5).
@@ -1372,6 +1579,36 @@ impl BrokerHandle {
             connection_id,
             state: watched,
         }
+    }
+
+    /// Attach a connection of tilrd's own, made in process (`tilr.v1`
+    /// forwarding): the other end of `fd` greets as on the Unix socket, the
+    /// owner. The holder of a namespace it calls is told `address`, the
+    /// `tilr.v1` client's, as where it comes from. Removed with `tilr.v1`.
+    pub fn attach_in_process(&self, fd: OwnedFd, address: String) -> Attached {
+        let connection_id = self.next_connection_id();
+        if !address.is_empty() {
+            self.lock().addresses.insert(connection_id, address);
+        }
+        let (state, watched) = watch::channel(ConnState::AwaitingHello);
+        super::transport::spawn_in_process(self.clone(), connection_id, fd, state);
+        Attached {
+            connection_id,
+            state: watched,
+        }
+    }
+
+    /// Wait until a live connection that is not draining provides `method`,
+    /// woken by each change of the state (no polling), or until `deadline`;
+    /// whether one does.
+    pub async fn wait_for_provider(&self, method: &str, deadline: Instant) -> bool {
+        self.wait_state(deadline, |st| {
+            st.providers.get(method).is_some_and(|ids| {
+                ids.iter()
+                    .any(|id| st.conns.get(id).is_some_and(|conn| !conn.draining))
+            })
+        })
+        .await
     }
 
     // -----------------------------------------------------------------------
@@ -1702,6 +1939,9 @@ impl BrokerHandle {
                             conn: from,
                             id: call.id,
                         },
+                        method: call.method.clone(),
+                        target: call.target.clone(),
+                        credential: call.credential.clone(),
                         kind,
                         lane: lane_of(&spec),
                         offered: false,
@@ -1709,6 +1949,9 @@ impl BrokerHandle {
                 );
                 let callee_out = callee_conn.out.clone();
                 let callee_identity = callee_conn.identity.clone();
+                // The holder of the call's namespace is told who calls (D5).
+                let caller = (st.holder(&call.method) == Some(callee_identity.as_str()))
+                    .then(|| caller_info(principal, st.addresses.get(&from)));
                 if let Some((key, _)) = timer {
                     self.arm(key);
                 }
@@ -1723,6 +1966,7 @@ impl BrokerHandle {
                         timeout_ms: timeout_ms.unwrap_or(0),
                         window: forwarded_window
                             .map_or(call.window, |window| u32::try_from(window).unwrap_or(0)),
+                        caller,
                         ..call
                     },
                 })
@@ -1732,16 +1976,28 @@ impl BrokerHandle {
 
     /// Who answers `method` for a call naming `target` (empty: by method).
     fn resolve(&self, st: &mut State, method: &str, target: &str) -> Result<Callee, BusError> {
-        if target == "tilrd" || (target.is_empty() && names::is_reserved(method)) {
+        let rule = st.namespace_rule(method);
+        if target == "tilrd" || (target.is_empty() && rule == NamespaceRule::Core) {
             return self.native_method(method).map(Callee::Native);
         }
+        // A held namespace goes to its holder only: a connection that provided its
+        // methods before bus.toml named another holder gets no more calls.
+        let holder = match &rule {
+            NamespaceRule::Held(holder) => Some(holder.as_str()),
+            _ => None,
+        };
+        let held_by = |conn: &Conn| holder.is_none_or(|holder| conn.identity == holder);
         let candidates: Vec<ConnId> = if target.is_empty() {
             st.providers
                 .get(method)
                 .into_iter()
                 .flatten()
                 .copied()
-                .filter(|id| st.conns.get(id).is_some_and(|conn| !conn.draining))
+                .filter(|id| {
+                    st.conns
+                        .get(id)
+                        .is_some_and(|conn| !conn.draining && held_by(conn))
+                })
                 .collect()
         } else {
             let named: Vec<ConnId> = st
@@ -1758,7 +2014,7 @@ impl BrokerHandle {
                 .filter(|id| {
                     st.conns
                         .get(id)
-                        .is_some_and(|conn| conn.provides.contains_key(method))
+                        .is_some_and(|conn| conn.provides.contains_key(method) && held_by(conn))
                 })
                 .collect();
             if providing.is_empty() {
@@ -1770,14 +2026,15 @@ impl BrokerHandle {
             providing
         };
         if candidates.is_empty() {
-            if !st.known(method) {
+            // A method of a held namespace is known from the configuration.
+            if holder.is_none() && !st.known(method) {
                 return Err(BusError::new(
                     codes::NOT_FOUND,
                     format!("no method {method}: no participant provides it"),
                 ));
             }
             return Err(BusError::unavailable(format!(
-                "no provider of {method} is connected"
+                "{NO_PROVIDER}{method} is connected"
             )));
         }
         let spec_of = |st: &State, id: ConnId| {
@@ -2669,10 +2926,20 @@ impl BrokerHandle {
             tracing::info!(target: "tilrd::bus::audit", connection = from, identity = %principal.identity, subject = event.subject, "dropped an event with a bad subject");
             return;
         }
-        if names::is_reserved(&event.subject) {
-            tracing::info!(target: "tilrd::bus::audit", connection = from, identity = %principal.identity, subject = event.subject, "dropped an event in a namespace of tilrd");
-            return;
-        }
+        let identity = principal.identity.to_string();
+        let rule = self.lock().namespace_rule(&event.subject);
+        let holder = match rule {
+            NamespaceRule::Core => {
+                tracing::info!(target: "tilrd::bus::audit", connection = from, identity, subject = event.subject, "dropped an event in a namespace of tilrd");
+                return;
+            }
+            NamespaceRule::Held(holder) if holder != identity => {
+                tracing::info!(target: "tilrd::bus::audit", connection = from, identity, subject = event.subject, holder, "dropped an event in a namespace another participant holds");
+                return;
+            }
+            NamespaceRule::Held(_) => true,
+            NamespaceRule::Open => false,
+        };
         if let Err(denied) = self.0.authz.authorize(
             &principal,
             None,
@@ -2683,13 +2950,19 @@ impl BrokerHandle {
             tracing::info!(target: "tilrd::bus::audit", connection = from, identity = %principal.identity, subject = event.subject, "dropped an event: {denied}");
             return;
         }
-        // The scope is set only by the core.
+        // The scope is set only by the core and the holder of the namespace.
+        let (scope, scope_owner) = if holder {
+            (event.scope, event.scope_owner)
+        } else {
+            (String::new(), String::new())
+        };
         self.deliver(
-            principal.identity.to_string(),
+            identity,
             event.subject,
             event.payload,
             event.content_type,
-            String::new(),
+            scope,
+            scope_owner,
         );
     }
 
@@ -2705,6 +2978,31 @@ impl BrokerHandle {
             payload,
             String::new(),
             scope.unwrap_or_default(),
+            String::new(),
+        );
+    }
+
+    /// [`emit`](Self::emit) with `owner` as the event's `scope_owner`: the identity
+    /// that owns the scoped resource (the creator of the pane a copy was made in).
+    pub fn emit_owned(
+        &self,
+        from: Identity,
+        subject: &str,
+        payload: Bytes,
+        scope: String,
+        owner: String,
+    ) {
+        if !names::valid_subject(subject) {
+            tracing::error!(target: "tilrd::bus", subject, "the core emitted a bad subject");
+            return;
+        }
+        self.deliver(
+            from.to_string(),
+            subject.to_owned(),
+            payload,
+            String::new(),
+            scope,
+            owner,
         );
     }
 
@@ -2717,6 +3015,7 @@ impl BrokerHandle {
         payload: Bytes,
         content_type: String,
         scope: String,
+        scope_owner: String,
     ) {
         let subscribers: Vec<(Arc<Principal>, Out)> = self
             .lock()
@@ -2733,6 +3032,7 @@ impl BrokerHandle {
                 &AuthzRequest::Event {
                     subject: &subject,
                     scope: &scope,
+                    owner: &scope_owner,
                 },
             );
             if allowed.is_err() {
@@ -2744,6 +3044,7 @@ impl BrokerHandle {
                 content_type: content_type.clone(),
                 from: from.clone(),
                 scope: scope.clone(),
+                scope_owner: scope_owner.clone(),
             })) else {
                 continue;
             };
@@ -2799,6 +3100,9 @@ impl BrokerHandle {
                 hop,
                 Served {
                     caller: Caller::Native(tx),
+                    method: method.to_owned(),
+                    target: target.clone(),
+                    credential: Bytes::new(),
                     kind: kind_of(&spec),
                     lane: lane_of(&spec),
                     offered: false,
@@ -2818,6 +3122,7 @@ impl BrokerHandle {
                     content_type: options.content_type.unwrap_or_default(),
                     credential: Bytes::new(),
                     window: 0,
+                    caller: None,
                 },
             )
         };
@@ -3115,6 +3420,8 @@ mod tests {
                     transport: Transport::InstanceFd,
                     peer: Peer::Child { pid: None },
                     check: None,
+                    resumed: false,
+                    unread: bytes::Bytes::new(),
                 },
             );
             theirs.set_nonblocking(true).unwrap();

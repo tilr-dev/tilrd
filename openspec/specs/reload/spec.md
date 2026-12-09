@@ -8,13 +8,17 @@ Covers how a running `tilrd` picks up a new executable without ending any shell:
 
 ### Requirement: SIGUSR1 reloads the server
 **ID**: reload-sigusr1-reloads-the-server
-Only on an explicit reload request (`SIGUSR1`), including one sent after `tilr update` or installation, the supervisor SHALL exec the executable it was started from in place and then have every pane process do the same; every pane SHALL keep its shell (same pid) with its variables and jobs, its title, directory and creation time.
+Only on an explicit reload request (`SIGUSR1`), including one sent after `tilr update` or installation, the server SHALL exec the executable it was started from in place, and the pane provider SHALL then exec it in place too and have every pane process do the same; every pane SHALL keep its shell (same pid) with its variables and jobs, its title, directory, creation time, `created_by`, `profile` and `sandboxed`.
 
-**Verified by**: `reload::panes_survive_a_reload_asked_for_with_a_signal`, `reload::every_pane_keeps_its_own_shell_across_a_reload`, `reload::the_title_and_directory_of_a_pane_are_kept_across_a_reload`.
+**Verified by**: `reload::panes_survive_a_reload_asked_for_with_a_signal`, `reload::every_pane_keeps_its_own_shell_across_a_reload`, `reload::the_title_and_directory_of_a_pane_are_kept_across_a_reload`, `reload::a_pane_keeps_its_creator_and_profile_across_a_reload`.
 
 #### Scenario: Reload on a signal
 - **WHEN** a pane's shell has set `KEPT=yes` and the server receives `SIGUSR1`
 - **THEN** after the client reconnects the pane lists with the same shell pid and `test "$KEPT" = yes` exits 0
+
+#### Scenario: Creator and profile kept
+- **WHEN** instance `t-1` created a pane with profile `agent` and the server reloads
+- **THEN** `pane.list` lists the pane with `created_by` `instance:t-1` and `profile` `agent`, and `t-1` may still access it
 
 ### Requirement: Reloads work with no panes and again and again
 **ID**: reload-reloads-work-with-no-panes-and-again-and-again
@@ -44,7 +48,7 @@ A pane's screen, terminal modes (alternate screen, mouse, hidden cursor), scroll
 **ID**: reload-the-successor-must-run-and-read-the-state-formats
 Before handing over, the supervisor SHALL run the executable on disk as `tilrd state-formats` (10 s limit) and SHALL go on with the reload only if it exits 0, prints `supervisor-state` and `pane-state` versions equal to the ones this server writes (2 and 3 at HEAD; 0 counts as 1) and prints `reload-check 1`. Else it SHALL log `not reloading: ...` and carry on with its code and every connection; so no release before the reload check is reloaded into.
 
-**Verified by**: `reload::a_broken_executable_is_not_reloaded_into`, `reload::an_executable_that_reads_another_state_format_is_not_reloaded_into`, unit test `reload::tests::check_formats_rejects_every_format_mismatch` (crates/tilrd/src/reload.rs); itests `UC-067` (`uc_067.py::a_version_with_another_state_format_is_not_reloaded_into_and_the_shells_live_on`).
+**Verified by**: `reload::a_broken_executable_is_not_reloaded_into`, `reload::an_executable_that_reads_another_state_format_is_not_reloaded_into`, unit test `reload::tests::check_formats_rejects_every_format_mismatch` (crates/tilrd-common/src/reload.rs); itests `UC-067` (`uc_067.py::a_version_with_another_state_format_is_not_reloaded_into_and_the_shells_live_on`).
 
 #### Scenario: Executable that does not run
 - **WHEN** the executable is replaced by a script that exits 1 and an explicit reload is requested
@@ -536,9 +540,43 @@ A dedicated regression SHALL distinguish successor initialization from the reloa
 - **AND** the test waits for the additional reload queued by that signal before verifying the original shell
 - **AND** buffered receipts from earlier storm signals cannot satisfy the fence
 
+### Requirement: The pane provider follows the server's reload
+**ID**: reload-the-pane-provider-follows-the-server-s-reload
+Told `reloading` by the server, the pane provider SHALL check the executable on disk as the server does (`state-formats` and the successor check) and, when the check passes, exec it in place with its bus connection, the pipes to the pane processes and `panes-<pid>.state` (`panes-state 1`), then say `Hello` again and ask every pane process to reload; when the check fails it SHALL say `Hello` again with its old code and log why, its panes kept.
+
+**Verified by**: `reload::the_pane_provider_reloads_after_the_server`, `reload::failpoints::a_pane_provider_whose_successor_fails_its_check_keeps_its_panes`.
+
+#### Scenario: New code in the pane provider
+- **WHEN** the executable on disk is replaced and the server reloads
+- **THEN** the pane provider keeps its pid, runs the new executable, and its panes keep their shells
+
+#### Scenario: A successor that fails its check
+- **WHEN** the pane provider's successor check fails during a reload of the server
+- **THEN** the pane provider says `Hello` again, the log says why, and its panes keep their shells
+
+### Requirement: Only a pane provider exec'd by its predecessor takes its state
+**ID**: reload-only-a-pane-provider-exec-d-by-its-predecessor-takes-its-state
+A reloading pane provider SHALL exec its successor with `TILR_PANES_RESUME` set to its pid, and a provider SHALL take `panes-<pid>.state` only when that variable names its own pid; one started afresh SHALL remove a file there (left by a provider with the same pid that died before its exec) without taking its descriptors. No pane SHALL get the variable.
+
+**Verified by**: `provider::reload::tests::a_provider_started_afresh_removes_a_stale_state_file_of_its_pid` and `provider::reload::tests::a_provider_execd_by_its_predecessor_takes_its_state` (`crates/tilr-panes/src/provider/reload.rs`).
+
+#### Scenario: A stale state file
+- **WHEN** a pane provider starts afresh and `panes-<its pid>.state` exists
+- **THEN** it removes the file and starts with no panes
+
+### Requirement: Stuck panes hold up the pane provider's reload for a bounded time
+**ID**: reload-stuck-panes-hold-up-the-pane-provider-s-reload-for-a-bounded-time
+Before its exec the pane provider SHALL wait for its pane processes to take their queued input within one 5 s deadline for all of them, and SHALL reap the stuck ones it kills within one more 5 s, so that however many are stuck its successor says `Hello` within the server's limit.
+
+**Verified by**: `provider::reload::tests::stuck_panes_are_waited_for_within_one_deadline_together` (`crates/tilr-panes/src/provider/reload.rs`).
+
+#### Scenario: Three stuck panes
+- **WHEN** three pane processes do not take their input during the provider's reload
+- **THEN** the wait for them ends 5 s after it began, not 15 s
+
 ## Notes
 
-- Write-whole state files and the write sweep have no cargo integration test; they are covered by itests UC-064 / UC-065 and by unit tests in `crates/tilrd/src/reload.rs` (`a_state_file_is_replaced_whole_and_nothing_else_is_left`, `a_state_file_that_cannot_be_written_leaves_nothing_behind`).
+- Write-whole state files and the write sweep have no cargo integration test; they are covered by itests UC-064 / UC-065 and by unit tests in `crates/tilrd-common/src/reload.rs` (`a_state_file_is_replaced_whole_and_nothing_else_is_left`, `a_state_file_that_cannot_be_written_leaves_nothing_behind`).
 - Also covered: `reload::stopping_the_server_ends_the_shells` (SIGTERM without a reload); `uc_061.py::htop_keeps_its_modes_across_a_reload_and_answers_keys_and_the_mouse`, `uc_062.py::ctrl_c_after_a_reload_interrupts_a_foreground_sleep`, `uc_062.py::a_sleep_running_through_a_reload_is_interrupted_by_ctrl_c`.
 - UC-064 and UC-065 were red until 2026-10-17 per itests/USE_CASES.md:136-137 and are green at HEAD; no known red reload case.
 - Failpoints (`TILR_FAILPOINTS`, `TILR_FAILPOINTS_FILE`; actions `error`, `panic`, `exit`, `kill`, `sleep:MS`, `pause`) used here: `reload-before-exec`, `supervisor-resume` and `pane-resume`, `pane-resume:<pane id>` (in the check run of a successor), `supervisor-resume-live` and `pane-resume-live`, `pane-resume-live:<pane id>` (in the live resume after the exec), `pane-reload-before-exec`, `pane-reload-after-snapshot` (after the pane's state snapshot, before the successor check; used by `metrics::the_last_input_and_input_still_waiting_survive_a_reload`), `reload-after-drain`, `reload-exec`, `reload-exec-missing`, `spawn-unblocked`. A `sleep:MS` action logs `failpoint NAME: sleeping MS ms` first, for a test to act while the process sleeps. Only with the `failpoints` feature; a release has none.

@@ -172,6 +172,25 @@ impl PauseController {
         .await
         .unwrap_or_else(|_| panic!("did not reach pause {name}"))
     }
+
+    /// The next paused point, whichever of `names` it is, with its name.
+    pub async fn wait_any(&self, names: &[&str]) -> (String, PausedPoint) {
+        use tokio::io::AsyncBufReadExt;
+        tokio::time::timeout(TIMEOUT, async {
+            let (socket, _) = self.0.accept().await.unwrap();
+            let mut socket = tokio::io::BufReader::new(socket);
+            let mut reached = String::new();
+            socket.read_line(&mut reached).await.unwrap();
+            let reached = reached.trim_end().to_owned();
+            assert!(
+                names.contains(&reached.as_str()),
+                "unexpected paused point {reached}"
+            );
+            (reached, PausedPoint(socket.into_inner()))
+        })
+        .await
+        .unwrap_or_else(|_| panic!("did not reach a pause of {names:?}"))
+    }
 }
 
 /// One paused invocation. Dropping it without release fails the point.
@@ -352,7 +371,7 @@ impl Server {
     }
 
     /// Start a server in which things go wrong where `failpoints` says, see
-    /// `src/fail.rs`. It hands them on to what it reloads into.
+    /// `tilrd-common/src/fail.rs`. It hands them on to what it reloads into.
     pub fn start_failing(dir: PathBuf, exe: &Path, args: &[&str], failpoints: &str) -> Self {
         Self::start_full(dir, exe, args, failpoints, &[])
     }
@@ -512,6 +531,16 @@ impl Server {
         .unwrap_or_else(|_| panic!("successor did not start\n{}", log_text(&self.log)));
         #[cfg(not(feature = "failpoints"))]
         let _ = after;
+    }
+
+    /// Wait up to [`TIMEOUT`] for the panes to have resumed after a reload,
+    /// `count` of them ([`says_panes_resumed`]).
+    pub async fn wait_panes_resumed(&self, count: usize) {
+        let what = format!("not logged within {TIMEOUT:?}: {count} pane(s) resumed after a reload");
+        self.wait_log(&what, |log| {
+            log.iter().any(|line| says_panes_resumed(line, count))
+        })
+        .await;
     }
 
     /// Wait up to [`TIMEOUT`] for the server to log a line with `needle`.
@@ -1484,6 +1513,14 @@ pub async fn eventually_within(what: &str, within: Duration, mut condition: impl
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("did not happen within {within:?}: {what}");
+}
+
+/// Whether a line of the server's log says that `count` panes resumed after a
+/// reload: the pane provider (`tilrd panes`) says so as it takes them over.
+pub fn says_panes_resumed(line: &str, count: usize) -> bool {
+    line.contains(&format!(
+        "pane provider took over {count} pane(s) after a reload"
+    ))
 }
 
 /// Ask the server to reload and connect again once it has.
