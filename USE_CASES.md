@@ -739,7 +739,9 @@ itests/tests -p test_coverage.py`.
   or changing either installed program.
 - `release::manifest_signing_supports_keg_only_openssl_and_reports_unsupported_tools`
   signs with keg-only Homebrew OpenSSL on both macOS architectures and reports the
-  selected binary and version when an explicit OpenSSL override cannot sign Ed25519.
+  selected binary and version when an explicit OpenSSL override cannot sign Ed25519,
+  including when it fails during public-key extraction. With suitable OpenSSL, a
+  malformed signing secret produces a key-read error.
 
 Direct host screen erase (`crates/tilr-screen/tests/direct_erase.rs`) preserves
 split CSI/OSC/DCS commands, rendition, origin mode, margins and paste mode,

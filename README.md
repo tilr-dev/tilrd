@@ -2145,7 +2145,10 @@ are ignored. Before changing keys, distribute a build that trusts the replacemen
 Manual builds also need `TILR_UPDATE_PUBLIC_KEY` exported; manual publication additionally
 needs `TILR_UPDATE_SIGNING_KEY` containing the PEM. The signer requires OpenSSL with
 Ed25519 support (OpenSSL 3.0 or newer); `OPENSSL` can name its executable. On macOS it
-prefers Homebrew OpenSSL to the system LibreSSL. It checks the private/public pair and
+prefers Homebrew OpenSSL to the system LibreSSL. If the selected OpenSSL can sign with
+Ed25519 but cannot load the secret, the signer reports `signing key cannot be read:`
+with OpenSSL's error output. An OpenSSL that lacks Ed25519 signing support is reported
+with its executable and version. The signer checks the private/public pair and
 prepares every selected manifest before uploading anything. Each archive and checksum
 is uploaded before its signed channel manifest and legacy pointer. Manifest envelopes
 are JSON with a `payload` string and hex `signature`; Ed25519 covers the exact UTF-8 payload

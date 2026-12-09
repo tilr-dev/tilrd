@@ -10,16 +10,44 @@ import sys
 import tempfile
 
 
-def run_openssl(openssl, *args):
+# Public test fixture: PKCS#8 Ed25519 private key with an all-zero seed.
+ED25519_PROBE_KEY = """-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+-----END PRIVATE KEY-----
+"""
+
+
+def openssl_error(openssl, error):
     try:
-        return subprocess.check_output([openssl, *args], stderr=subprocess.PIPE)
-    except (subprocess.CalledProcessError, OSError) as error:
-        try:
-            version = subprocess.check_output([openssl, "version"], stderr=subprocess.STDOUT).decode().strip()
-        except (subprocess.CalledProcessError, OSError):
-            version = "version unavailable"
-        detail = error.stderr.decode(errors="replace").strip() if isinstance(error, subprocess.CalledProcessError) else str(error)
-        sys.exit(f"{openssl} ({version}) cannot sign Ed25519 update manifests: {detail}")
+        version = subprocess.check_output([openssl, "version"], stderr=subprocess.STDOUT).decode().strip()
+    except (subprocess.CalledProcessError, OSError):
+        version = "version unavailable"
+    detail = error.stderr.decode(errors="replace").strip() if isinstance(error, subprocess.CalledProcessError) else str(error)
+    sys.exit(f"{openssl} ({version}) cannot sign Ed25519 update manifests: {detail}")
+
+
+def run_openssl(openssl, *args):
+    return subprocess.check_output([openssl, *args], stderr=subprocess.PIPE)
+
+
+def public_key(openssl, key_path):
+    return run_openssl(openssl, "pkey", "-in", str(key_path), "-pubout", "-outform", "DER")
+
+
+def sign(openssl, key_path, message):
+    return run_openssl(openssl, "pkeyutl", "-sign", "-rawin", "-inkey", str(key_path), "-in", str(message))
+
+
+def supports_ed25519(openssl, directory):
+    key_path = directory / "probe.pem"
+    key_path.write_text(ED25519_PROBE_KEY)
+    message = directory / "probe-message"
+    message.write_bytes(b"Ed25519 capability probe")
+    try:
+        public_key(openssl, key_path)
+        return len(sign(openssl, key_path, message)) == 64
+    except (subprocess.CalledProcessError, OSError):
+        return False
 
 
 def main():
@@ -35,7 +63,15 @@ def main():
         key_path = Path(temp) / "key.pem"
         key_path.write_text(key)
         key_path.chmod(0o600)
-        public = run_openssl(openssl, "pkey", "-in", str(key_path), "-pubout", "-outform", "DER")
+        try:
+            public = public_key(openssl, key_path)
+        except subprocess.CalledProcessError as error:
+            if supports_ed25519(openssl, key_path.parent):
+                detail = error.stderr.decode(errors="replace").strip()
+                sys.exit(f"signing key cannot be read: {detail}")
+            openssl_error(openssl, error)
+        except OSError as error:
+            openssl_error(openssl, error)
         expected = os.environ.get("TILR_UPDATE_PUBLIC_KEY", "").lower()
         if len(public) != 44 or public[:12].hex() != "302a300506032b6570032100" or public[12:].hex() != expected:
             sys.exit("signing key does not match TILR_UPDATE_PUBLIC_KEY (hex Ed25519 public key)")
@@ -47,9 +83,10 @@ def main():
                                  separators=(",", ":"))
             message = Path(temp) / "payload"
             message.write_bytes(payload.encode())
-            signature = run_openssl(
-                openssl, "pkeyutl", "-sign", "-rawin", "-inkey", str(key_path),
-                "-in", str(message))
+            try:
+                signature = sign(openssl, key_path, message)
+            except (subprocess.CalledProcessError, OSError) as error:
+                openssl_error(openssl, error)
             if len(signature) != 64:
                 sys.exit("signing key is not Ed25519")
             target = Path("dist/cdn/releases") / platform / f"{pointer}.manifest.json"

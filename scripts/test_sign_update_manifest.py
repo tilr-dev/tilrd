@@ -43,12 +43,16 @@ class SignerTests(unittest.TestCase):
         archive.write_bytes(b"release archive")
         (self.root / "dist/cdn/releases/linux-x86_64").mkdir()
 
-    def test_keg_only_openssl_signs_without_a_brew_bin_symlink(self):
-        real_which = shutil.which
-        real_openssl = os.environ.get("OPENSSL") or real_which(
+    def real_openssl(self):
+        real_openssl = os.environ.get("OPENSSL") or shutil.which(
             "openssl", path="/opt/homebrew/opt/openssl@3/bin:/usr/local/opt/openssl@3/bin:/opt/homebrew/bin:/usr/local/bin:" + os.environ["PATH"]
         )
         self.assertIsNotNone(real_openssl)
+        return real_openssl
+
+    def test_keg_only_openssl_signs_without_a_brew_bin_symlink(self):
+        real_which = shutil.which
+        real_openssl = self.real_openssl()
         for prefix in ["/opt/homebrew", "/usr/local"]:
             with self.subTest(prefix=prefix):
                 keg = self.root / prefix.lstrip("/") / "opt/openssl@3/bin"
@@ -70,15 +74,43 @@ class SignerTests(unittest.TestCase):
                     self.assertEqual(json.loads(manifest["payload"])["channel"], channel)
                 (keg / "openssl").unlink()
 
-    def test_unsupported_override_reports_binary_and_version(self):
-        self.env["OPENSSL"] = str(self.unsupported)
+    def signing_error(self):
         with patch.dict(os.environ, self.env, clear=True), patch("sys.argv", [str(SCRIPT), "9.8.7", "latest", "linux-x86_64"]):
             with self.assertRaises(SystemExit) as error:
                 self.main()
-        self.assertIn(str(self.unsupported), str(error.exception))
-        self.assertIn("LibreSSL 3.3.6", str(error.exception))
-        self.assertIn("Ed25519", str(error.exception))
         self.assertFalse((self.root / "dist/cdn/releases/linux-x86_64/latest.manifest.json").exists())
+        return str(error.exception)
+
+    def test_unreadable_key_reports_key_error(self):
+        self.env.update(OPENSSL=self.real_openssl(), TILR_UPDATE_SIGNING_KEY="invalid PEM")
+        self.assertRegex(self.signing_error(), r"^signing key cannot be read: .+")
+
+    def test_unsupported_override_reports_binary_and_version(self):
+        self.env["OPENSSL"] = str(self.unsupported)
+        self.assertEqual(
+            self.signing_error(),
+            f"{self.unsupported} (LibreSSL 3.3.6) cannot sign Ed25519 update manifests: unknown option -rawin",
+        )
+
+    def test_unsupported_raw_signing_reports_binary_and_version(self):
+        self.unsupported.write_text(
+            '#!/bin/sh\ncase "$1" in\n'
+            '  version) echo "LibreSSL stub";;\n'
+            '  pkey) exec "$REAL_OPENSSL" "$@";;\n'
+            '  pkeyutl) echo "unknown option -rawin" >&2; exit 1;;\n'
+            'esac\n'
+        )
+        self.env.update(OPENSSL=str(self.unsupported), REAL_OPENSSL=self.real_openssl())
+        with self.subTest(key="valid"):
+            self.assertEqual(
+                self.signing_error(),
+                f"{self.unsupported} (LibreSSL stub) cannot sign Ed25519 update manifests: unknown option -rawin",
+            )
+        with self.subTest(key="malformed"):
+            self.env["TILR_UPDATE_SIGNING_KEY"] = "invalid PEM"
+            self.assertTrue(self.signing_error().startswith(
+                f"{self.unsupported} (LibreSSL stub) cannot sign Ed25519 update manifests:"
+            ))
 
 
 if __name__ == "__main__":
