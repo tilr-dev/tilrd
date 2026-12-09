@@ -337,6 +337,15 @@ impl Order {
         (prev, done)
     }
 
+    /// Forget every connection's last call: none of them is in flight (a
+    /// reload of the server stopped the handlers and answered their calls).
+    pub fn clear(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
     pub fn forget(&self, conn: u64) {
         self.0
             .lock()
@@ -1009,6 +1018,26 @@ pub fn connection_ended(h: &mut Host, conn: u64, superseded_by: u64) {
         }
     }
     forget_delivered(h);
+}
+
+/// The provider was told the server reloads and carried on without an exec of
+/// its own (it declined: a pane still starting, a successor check failed, no
+/// descriptor to hand over). No `bus.connection_ended` comes for the callers'
+/// connections the server's exec ended, so every session ends here, its
+/// numbered identity kept as a disconnected one's is: as its own successor
+/// would have started. A caller whose connection lives on (the server's exec
+/// failed) makes its session again with its next call.
+pub fn sessions_end_with_reload(h: &mut Host) {
+    let conns: Vec<u64> = h.st.sessions.keys().copied().collect();
+    if !conns.is_empty() {
+        tracing::info!(
+            sessions = conns.len(),
+            "carrying on after the server's reload: the callers' sessions end"
+        );
+    }
+    for conn in conns {
+        connection_ended(h, conn, 0);
+    }
 }
 
 fn drop_acks(st: &mut PanesState, why: &str, which: impl Fn(&(String, PaneId), &AckWait) -> bool) {
@@ -2559,6 +2588,29 @@ impl Wait<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Declined its own reload: the sessions of the callers from before end as
+    /// if `bus.connection_ended` had come for each, their numbered identities
+    /// kept as disconnected ones (expiring in an hour), nothing left behind.
+    #[tokio::test]
+    async fn sessions_end_when_the_provider_carries_on_after_a_reload() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut h = Host::new(HostHandle(tx), Vec::new(), None, Arc::default());
+        for (conn, numbered) in [(5, "numbered-a"), (6, "")] {
+            h.st.sessions.insert(
+                conn,
+                Session {
+                    numbered: numbered.into(),
+                    plain: format!("bus:{conn}"),
+                    next_plain: 0,
+                },
+            );
+        }
+        sessions_end_with_reload(&mut h);
+        assert!(h.st.sessions.is_empty());
+        assert!(h.input_retention.disconnected.contains_key("numbered-a"));
+        assert!(!h.input_retention.disconnected.contains_key(""));
+    }
 
     #[test]
     fn the_text_after_a_change_is_waited_for_within_the_reads_wait() {

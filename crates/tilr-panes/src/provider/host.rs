@@ -308,6 +308,9 @@ impl Host {
                 Event::Shutdown => break,
                 Event::Reload(done) => {
                     let shut_down = super::reload::reload(&mut self, &mut events).await;
+                    if !shut_down {
+                        super::serve::sessions_end_with_reload(&mut self);
+                    }
                     let _ = done.send(());
                     if shut_down {
                         break;

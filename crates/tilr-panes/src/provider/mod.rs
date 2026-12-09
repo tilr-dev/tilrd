@@ -103,15 +103,20 @@ async fn serve() -> Result<()> {
         ended: serve::EndedConnections::default(),
     };
     let reloading = handle.clone();
+    let reloading_order = Arc::clone(&order);
     let options = ConnectOptions::new("tilr-panes")
         .resume_on_reload(true)
         .on_reloading(ReloadingHook::new(move || {
             let host = reloading.clone();
+            let order = Arc::clone(&reloading_order);
             async move {
                 let (done, reloaded) = oneshot::channel();
                 if host.send(Event::Reload(done)) {
                     let _ = reloaded.await;
                 }
+                // Carried on without an exec: the callers' sessions ended
+                // (`serve::sessions_end_with_reload`), and so did their order.
+                order.clear();
             }
         }));
     let options = serve::provide(options, &serving);
