@@ -560,7 +560,10 @@ impl Host {
         }
     }
 
-    fn expire_input(&mut self, now: Instant) {
+    /// Forget the input of identities disconnected for longer than they are kept:
+    /// on every tick, and as a connection makes its session, as `tilr.v1`'s
+    /// `Hello` did.
+    pub fn expire_input(&mut self, now: Instant) {
         // Tests can expire disconnected identities without waiting an hour.
         let retention = if tilrd_common::fail::point("input-retention").is_err() {
             Duration::ZERO

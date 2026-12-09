@@ -186,6 +186,7 @@ fn offer_chunk(
         Some(offer) => offer,
         None => {
             if request.total_size > max {
+                tracing::warn!(pane = %request.pane_id, size = request.total_size, "clipboard: a copy over the limit was dropped");
                 return Err(refused(format!(
                     "a copy of {} bytes is over the limit of {max}",
                     request.total_size

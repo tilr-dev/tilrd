@@ -151,6 +151,9 @@ struct WatchShared {
     wake: Notify,
     /// The pane's, once the stream watches it.
     tally: OnceLock<Arc<super::metrics::FrameTally>>,
+    /// Whether the consumer cancelled the stream: its watcher goes before the next
+    /// call of its connection is served ([`unwatch_cancelled`]).
+    ended: OnceLock<tilr_bus::StreamEnded>,
 }
 
 impl WatchShared {
@@ -361,6 +364,10 @@ where
     W: FnOnce(&mut Host, &Caller, &Access) -> R + Send + 'static,
 {
     let refused = tilrd_common::fail::point("bus-pane-access").is_err();
+    let work = move |h: &mut Host, caller: &Caller, access: &Access| {
+        unwatch_cancelled(h, caller.conn);
+        work(h, caller, access)
+    };
     let (prev, mine) = serve.order.ticket(caller.conn);
     let prev = pending(prev);
     if caller.trusted && prev.is_none() {
@@ -1342,8 +1349,10 @@ fn numbered_identity(identity: &str, client_id: &str) -> String {
 fn session<'a>(h: &'a mut Host, caller: &Caller) -> &'a mut Session {
     let conn = caller.conn;
     if !h.st.sessions.contains_key(&conn) {
+        // Its own identity is back before the others' are expired.
         let numbered = numbered_identity(&caller.from, &caller.client_id);
         h.input_retention.reconnect(&numbered);
+        h.expire_input(std::time::Instant::now());
         h.st.sessions.insert(
             conn,
             Session {
@@ -1720,6 +1729,22 @@ fn start_watching(
 }
 
 /// The stream `token` is over: its caller is no viewer any more.
+/// The watchers of `conn` whose streams it cancelled: gone before its next call is
+/// served (their handlers are dropped some time after), so a `pane.list` after
+/// cancelling a `pane.output` no longer counts the viewer.
+fn unwatch_cancelled(h: &mut Host, conn: u64) {
+    let cancelled: Vec<u64> =
+        h.st.watchers
+            .values()
+            .flatten()
+            .filter(|w| w.conn == conn && w.shared.ended.get().is_some_and(|e| e.is_ended()))
+            .map(|w| w.token)
+            .collect();
+    for token in cancelled {
+        unwatch(h, token);
+    }
+}
+
 fn unwatch(h: &mut Host, token: u64) {
     let st = &mut h.st;
     let Some(pane_id) = st
@@ -1748,6 +1773,7 @@ fn output_handler(serve: &Serve) -> Handler {
         let caller = Caller::of(&request);
         let conn = caller.conn;
         let shared = Arc::new(WatchShared::default());
+        let _ = shared.ended.set(out.ended());
         let (feed, frames) = mpsc::channel(FEED);
         let token = next_token();
         // The guard exists before the host's part runs: the watcher goes with it.
@@ -1756,21 +1782,43 @@ fn output_handler(serve: &Serve) -> Handler {
             f: Some(move |h: &mut Host| unwatch(h, token)),
         };
         let host = serve.host.clone();
-        let started =
-            json::decode::<pane::OutputRequest>(wants_json, &request.method, &request.payload).map(
-                |request| {
-                    let shared = Arc::clone(&shared);
-                    let named = request.pane_id.clone();
-                    run(
-                        &serve,
-                        caller,
-                        move |h, _| named_target(h, &named),
-                        move |h, caller, access| {
-                            start_watching(h, caller, access, &request, token, feed, shared)
-                        },
-                    )
-                },
-            );
+        let decoded =
+            json::decode::<pane::OutputRequest>(wants_json, &request.method, &request.payload);
+        let start = {
+            let serve = serve.clone();
+            let shared = Arc::clone(&shared);
+            move |request: pane::OutputRequest| {
+                let named = request.pane_id.clone();
+                run(
+                    &serve,
+                    caller,
+                    move |h, _| named_target(h, &named),
+                    move |h, caller, access| {
+                        start_watching(h, caller, access, &request, token, feed, shared)
+                    },
+                )
+            }
+        };
+        // reconnect-subscribe:<pane>: before the watcher is registered and a full
+        // frame asked for.
+        #[cfg(feature = "failpoints")]
+        let held = decoded
+            .as_ref()
+            .ok()
+            .map(|request| format!("reconnect-subscribe:{}", request.pane_id))
+            .filter(|point| tilrd_common::fail::armed(point));
+        #[cfg(feature = "failpoints")]
+        let started = match held {
+            Some(point) => decoded.map(|request| -> BoxFuture<_> {
+                Box::pin(async move {
+                    tilrd_common::fail::point_async(point).await;
+                    start(request).await
+                })
+            }),
+            None => decoded.map(start),
+        };
+        #[cfg(not(feature = "failpoints"))]
+        let started = decoded.map(start);
         async move {
             let _unwatch = unwatch;
             let pane_id = started?.await??;
@@ -2011,6 +2059,11 @@ impl Watch<'_> {
                 return Step::Go;
             }
         };
+        // reconnect-full-frame:<pane>: before a full frame goes to the consumer.
+        #[cfg(feature = "failpoints")]
+        if head.full {
+            failpoint(format!("reconnect-full-frame:{}", self.pacing.pane_id)).await;
+        }
         let mut chunks = chunks.into_iter();
         if let Some(first) = chunks.next() {
             let len = first.len();
@@ -2019,6 +2072,12 @@ impl Watch<'_> {
                 // No credit: lagging, this frame skipped; a full frame is asked for
                 // once there is credit for this chunk.
                 Ok(false) => {
+                    // reconnect-client-lagging:<pane>: lag found, before this frame is skipped.
+                    #[cfg(feature = "failpoints")]
+                    if !self.pacing.lagging {
+                        failpoint(format!("reconnect-client-lagging:{}", self.pacing.pane_id))
+                            .await;
+                    }
                     self.shared.tally(super::metrics::FrameTally::skipped);
                     self.pacing.skip(0);
                     self.pacing.own_seq = carried;
@@ -2040,6 +2099,14 @@ impl Watch<'_> {
         self.need = 1;
         self.sent = n;
         Step::Go
+    }
+}
+
+/// Pass the point `name` if a test set it (a detour to a blocking thread only then).
+#[cfg(feature = "failpoints")]
+async fn failpoint(name: String) {
+    if tilrd_common::fail::armed(&name) {
+        tilrd_common::fail::point_async(name).await;
     }
 }
 

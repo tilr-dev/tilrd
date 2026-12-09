@@ -635,7 +635,25 @@ pub struct StreamWriter {
     window: u32,
 }
 
+/// Whether a provided stream has ended ([`StreamWriter::ended`]).
+#[derive(Clone)]
+pub struct StreamEnded(Arc<CreditGate>);
+
+impl StreamEnded {
+    /// True once the reader cancelled the stream, from the moment its `Cancel` is
+    /// read: before any message its connection sent after it is handled.
+    pub fn is_ended(&self) -> bool {
+        lock(&self.0.state).1
+    }
+}
+
 impl StreamWriter {
+    /// What tells whether the stream has ended, for whoever keeps track of the
+    /// stream apart from its handler (which is stopped some time after a `Cancel`).
+    pub fn ended(&self) -> StreamEnded {
+        StreamEnded(Arc::clone(&self.gate))
+    }
+
     pub fn id(&self) -> u64 {
         self.id
     }
