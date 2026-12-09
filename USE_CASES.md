@@ -734,7 +734,7 @@ the client tests drive a partner in the test that plays the broker (`tests/commo
 | Envelope variants and fields of a later version are ignored | `codec::tests::unknown_envelope_variants_are_ignored` |
 | Methods and subjects are two or more segments of `[a-z0-9_-]` | `names::tests::methods_and_subjects_have_two_or_more_segments` |
 | Patterns match as NATS subjects (`*` one segment, a trailing `>` one or more) | `names::tests::patterns_match_as_nats_subjects`, `names::tests::a_pattern_is_segments_stars_and_a_trailing_tail` |
-| `bus`, `pane`, `server`, `fs`, `exec` and `clipboard` are the core's namespaces | `names::tests::the_core_namespaces_are_reserved`, `methods::tests::every_core_method_is_a_valid_name_in_a_reserved_namespace` |
+| `bus`, `server`, `fs`, `exec` and `clipboard` are the core's namespaces; `pane` is the core's while `[namespaces]` names no holder | `names::tests::the_core_namespaces_are_reserved`, `methods::tests::every_core_method_is_a_valid_name_in_a_reserved_namespace_or_pane` |
 | The bulk streams are `server.update`, `server.command`, `fs.read`, `exec.run` and `clipboard.get`; `pane.output` is interactive | `methods::tests::bulk_streams_are_the_ones_design_t3_names` |
 | The core's event subjects are valid | `methods::tests::event_subjects_are_valid` |
 | A `tilr.v1` `Frame` decodes as `tilr.pane.v1.Frame` and encodes back to the same bytes | `schema::a_tilr_v1_frame_decodes_as_a_pane_frame` |

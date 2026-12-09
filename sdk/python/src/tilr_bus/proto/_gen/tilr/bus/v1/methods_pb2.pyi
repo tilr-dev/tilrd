@@ -224,3 +224,33 @@ class RotateKeyRequest(_message.Message):
 class RotateKeyReply(_message.Message):
     __slots__ = ()
     def __init__(self) -> None: ...
+
+class AuthorizeRequest(_message.Message):
+    __slots__ = ("call_id", "pane_create", "pane_access")
+    CALL_ID_FIELD_NUMBER: _ClassVar[int]
+    PANE_CREATE_FIELD_NUMBER: _ClassVar[int]
+    PANE_ACCESS_FIELD_NUMBER: _ClassVar[int]
+    call_id: int
+    pane_create: PaneCreateCheck
+    pane_access: PaneAccessCheck
+    def __init__(self, call_id: _Optional[int] = ..., pane_create: _Optional[_Union[PaneCreateCheck, _Mapping]] = ..., pane_access: _Optional[_Union[PaneAccessCheck, _Mapping]] = ...) -> None: ...
+
+class PaneCreateCheck(_message.Message):
+    __slots__ = ("profile", "overrides")
+    PROFILE_FIELD_NUMBER: _ClassVar[int]
+    OVERRIDES_FIELD_NUMBER: _ClassVar[int]
+    profile: str
+    overrides: bool
+    def __init__(self, profile: _Optional[str] = ..., overrides: _Optional[bool] = ...) -> None: ...
+
+class PaneAccessCheck(_message.Message):
+    __slots__ = ("pane_id", "creator")
+    PANE_ID_FIELD_NUMBER: _ClassVar[int]
+    CREATOR_FIELD_NUMBER: _ClassVar[int]
+    pane_id: str
+    creator: str
+    def __init__(self, pane_id: _Optional[str] = ..., creator: _Optional[str] = ...) -> None: ...
+
+class AuthorizeReply(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...

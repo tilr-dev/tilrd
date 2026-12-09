@@ -20,11 +20,15 @@
 //! provide = ["ui.*"]
 //! [instances.deno-1.env]
 //! WORKERS = "2"
+//! [namespaces]                 # who alone provides and emits in a namespace
+//! ui = "deno-1"                # an instance's name, `token:<name>` or `owner`
 //! ```
 //!
 //! Strict: an unknown key, a wrong type, an instance naming no module, an empty
-//! command, a reserved or unusable instance name and a socket path over the platform
-//! limit are errors, reported with the file and the reason. A missing file is an empty
+//! command, a reserved or unusable instance name, a socket path over the platform
+//! limit, a `[namespaces]` key that is a namespace of the core or no namespace and a
+//! holder that names no participant are errors, reported with the file and the
+//! reason. A missing file is an empty
 //! configuration. [`diff`] says what a changed file means for the running instances.
 
 use std::collections::BTreeMap;
@@ -59,6 +63,9 @@ pub struct BusConfig {
     pub drain_ms: u64,
     pub modules: BTreeMap<String, Module>,
     pub instances: BTreeMap<String, InstanceSpec>,
+    /// `[namespaces]`: the identity (`instance:<name>`, `token:<name>`, `owner`) that
+    /// alone provides and emits in each namespace named, by namespace.
+    pub namespaces: BTreeMap<String, String>,
 }
 
 impl Default for BusConfig {
@@ -68,6 +75,7 @@ impl Default for BusConfig {
             drain_ms: DEFAULT_DRAIN_MS,
             modules: BTreeMap::new(),
             instances: BTreeMap::new(),
+            namespaces: BTreeMap::new(),
         }
     }
 }
@@ -125,6 +133,8 @@ struct RawConfig {
     modules: BTreeMap<String, Module>,
     #[serde(default)]
     instances: BTreeMap<String, RawInstance>,
+    #[serde(default)]
+    namespaces: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -192,6 +202,7 @@ pub fn parse(text: &str, runtime_dir: &Path) -> Result<BusConfig, ConfigError> {
         drain_ms: raw.drain_ms.unwrap_or(DEFAULT_DRAIN_MS),
         modules: raw.modules,
         instances: BTreeMap::new(),
+        namespaces: BTreeMap::new(),
     };
     if config.drain_ms > MAX_DRAIN_MS {
         return Err(ConfigError(format!(
@@ -244,7 +255,39 @@ pub fn parse(text: &str, runtime_dir: &Path) -> Result<BusConfig, ConfigError> {
             },
         );
     }
+    for (namespace, holder) in raw.namespaces {
+        let identity = holder_identity(&namespace, &holder)?;
+        config.namespaces.insert(namespace, identity);
+    }
     Ok(config)
+}
+
+/// The identity a `[namespaces]` entry names as the holder of `namespace`: an
+/// instance's name (`instance:<name>`), `token:<name>` or `owner`. The namespace is
+/// one segment of a method name and not one of the core's.
+fn holder_identity(namespace: &str, holder: &str) -> Result<String, ConfigError> {
+    let bad = |why: String| Err(ConfigError(format!("[namespaces] {namespace}: {why}")));
+    if namespace.contains('.') || !tilr_bus::names::valid_subject(&format!("{namespace}.x")) {
+        return bad("not a namespace: letters a-z, digits, `_` and `-`".into());
+    }
+    if tilr_bus::names::is_reserved(namespace) {
+        return bad("a namespace of tilrd, which no participant holds".into());
+    }
+    if holder == "owner" {
+        return Ok(holder.to_owned());
+    }
+    if let Some(name) = holder.strip_prefix("token:") {
+        if name.is_empty() {
+            return bad("`token:` names no token".into());
+        }
+        return Ok(holder.to_owned());
+    }
+    if let Err(ConfigError(why)) = check_name(holder) {
+        return bad(format!(
+            "{holder:?} is not an instance's name, `token:<name>` or `owner` ({why})"
+        ));
+    }
+    Ok(format!("instance:{holder}"))
 }
 
 /// An instance's name is its identity (`instance:<name>`) and the name of its socket
@@ -303,6 +346,8 @@ pub struct Diff {
     pub changed: Vec<String>,
     /// In both, the same.
     pub kept: Vec<String>,
+    /// The namespaces whose holder changed (`[namespaces]`), sorted.
+    pub namespaces: Vec<String>,
 }
 
 /// Compare two configurations, instance by instance, in name order.
@@ -328,6 +373,13 @@ pub fn diff(old: &BusConfig, new: &BusConfig) -> Diff {
             diff.removed.push(name.clone());
         }
     }
+    let namespaces: std::collections::BTreeSet<&String> =
+        old.namespaces.keys().chain(new.namespaces.keys()).collect();
+    diff.namespaces = namespaces
+        .into_iter()
+        .filter(|namespace| old.namespaces.get(*namespace) != new.namespaces.get(*namespace))
+        .cloned()
+        .collect();
     diff
 }
 
@@ -441,6 +493,48 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_namespace_is_held_by_an_instance_a_token_or_the_owner() {
+        let config = parse(
+            "[namespaces]\npane = \"panes\"\nui = \"token:web\"\ndemo = \"owner\"\n",
+            &runtime(),
+        )
+        .unwrap();
+        assert_eq!(config.namespaces["pane"], "instance:panes");
+        assert_eq!(config.namespaces["ui"], "token:web");
+        assert_eq!(config.namespaces["demo"], "owner");
+        assert!(BusConfig::default().namespaces.is_empty());
+        for (entry, why) in [
+            ("bus = \"x\"", "a namespace of tilrd"),
+            ("clipboard = \"x\"", "a namespace of tilrd"),
+            ("\"a.b\" = \"x\"", "not a namespace"),
+            ("Pane = \"x\"", "not a namespace"),
+            ("pane = \"tilrd\"", "not an instance's name"),
+            ("pane = \"token:\"", "names no token"),
+            ("pane = \"a b\"", "not an instance's name"),
+            ("pane = 1", "string"),
+        ] {
+            let reason = refused(&format!("[namespaces]\n{entry}\n"));
+            assert!(reason.contains(why), "{entry}: {reason}");
+        }
+    }
+
+    #[test]
+    fn a_changed_holder_is_in_the_diff() {
+        let old = parse("[namespaces]\npane = \"a\"\nui = \"owner\"\n", &runtime()).unwrap();
+        let new = parse(
+            "[namespaces]\npane = \"b\"\nui = \"owner\"\nx = \"c\"\n",
+            &runtime(),
+        )
+        .unwrap();
+        assert_eq!(diff(&old, &new).namespaces, ["pane", "x"]);
+        assert_eq!(
+            diff(&new, &BusConfig::default()).namespaces,
+            ["pane", "ui", "x"]
+        );
+        assert!(diff(&new, &new).namespaces.is_empty());
     }
 
     #[test]

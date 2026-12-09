@@ -1218,16 +1218,23 @@ fn request_facts<'a>(request: &AuthzRequest<'a>) -> Result<Request<'a>, Denied> 
                 },
             }
         }
-        AuthzRequest::Event { subject, scope } => {
+        AuthzRequest::Event {
+            subject,
+            scope,
+            owner,
+        } => {
             facts.push(fact("subject", &[s(subject)]));
             facts.push(fact("scope", &[s(scope)]));
+            if !owner.is_empty() {
+                facts.push(fact("pane_creator", &[s(owner)]));
+            }
             Request {
                 kind: "event",
                 what: format!("receive {subject}"),
                 audit: format!("subject={subject}"),
                 target: "",
                 facts,
-                key: vec![subject, scope],
+                key: vec![subject, scope, owner],
             }
         }
         AuthzRequest::PaneCreate {
@@ -3031,7 +3038,7 @@ mod tests {
         }));
         // Reserved namespaces are tilrd's alone.
         assert!(!ok(AuthzRequest::Emit {
-            subject: "pane.exited"
+            subject: "server.reloaded"
         }));
         assert!(ok(AuthzRequest::Subscribe { pattern: ">" }));
         let call_only = holder(minted(&f, &rights(|r| r.call = strings(&["*"]))));
@@ -3478,7 +3485,14 @@ mod tests {
         // or no right reaches is a control method: one added to the core without
         // its action would be a plain call that `call = ["bus.*"]` reaches.
         for method in tilr_bus::methods::CORE.iter().map(|m| m.name) {
-            let open = ["bus.ping", "bus.renew", "server.info", "server.command"];
+            // `bus.authorize`: a plain call; the broker answers it to a namespace's holder only.
+            let open = [
+                "bus.ping",
+                "bus.renew",
+                "bus.authorize",
+                "server.info",
+                "server.command",
+            ];
             if !(method.starts_with("bus.") || method.starts_with("server."))
                 || open.contains(&method)
             {

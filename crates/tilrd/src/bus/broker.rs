@@ -6,7 +6,13 @@
 //!   non-draining provider of the method by its `Select` (in turn in connection
 //!   order, or the provider that sent `Activate` last, else the last connected).
 //!   The namespaces of [`tilr_bus::names::RESERVED_NAMESPACES`] are the native
-//!   participant `tilrd`'s. A method is known while a connection provides it,
+//!   participant `tilrd`'s, and so are those of [`CORE_UNLESS_HELD`] while
+//!   `bus.toml` names no holder for them. A namespace with a holder (`[namespaces]`,
+//!   [`BrokerHandle::set_namespaces`]) is routed to the holder's connections only:
+//!   with none live, its methods are `unavailable`; only the holder provides and
+//!   emits in it, and only the holder sets an event's `scope` and `scope_owner`
+//!   there. The holder asks the broker about a call it handles with
+//!   `bus.authorize` ([`BrokerHandle::authorize_call`]). A method is known while a connection provides it,
 //!   or when the configuration names it, a client method or a spec method
 //!   ([`SEEDED_METHODS`]); a known method with no live, non-draining provider
 //!   is `unavailable`, any other `not_found`. Names a connection added are
@@ -78,7 +84,7 @@ use tilr_bus::{BusError, CallOptions, Reply, codes, limits, names};
 use tokio::sync::{Notify, oneshot, watch};
 use tokio::time::Instant;
 
-use super::authz::{Authorizer, AuthzRequest};
+use super::authz::{Authorizer, AuthzRequest, ForCall};
 use super::events::{self, Subscriptions};
 use super::identity::{CallCtx, CancelToken, Identity, Principal, Seat, Transport};
 use super::streams::{Chunk, Closed, NativeHandler, NativeMethod, StreamOut, TrySendError};
@@ -108,6 +114,9 @@ pub const CHUNK_COST: u64 = 1 << 10;
 /// the core calls on clients: without a provider they are `unavailable` from the
 /// start.
 const SEEDED_METHODS: &[&str] = &["ui.notify", "ui.pick_file"];
+/// Namespaces the native participant provides while `bus.toml` names no holder for
+/// them (`[namespaces]`); a holder named takes the namespace over.
+const CORE_UNLESS_HELD: &[&str] = &["pane"];
 
 /// What the broker is made with.
 pub struct BrokerOptions {
@@ -258,9 +267,30 @@ struct State {
     /// without a provider they are `unavailable`. So are the methods provided
     /// now and [`SEEDED_METHODS`]; any other is `not_found`.
     configured: HashSet<String>,
+    /// `[namespaces]` of bus.toml: the identity that holds each namespace named.
+    holders: HashMap<String, String>,
 }
 
 impl State {
+    /// The identity that holds the namespace of `name` (a method or a subject), if
+    /// bus.toml names one.
+    fn holder(&self, name: &str) -> Option<&str> {
+        self.holders.get(names::namespace(name)).map(String::as_str)
+    }
+
+    /// Who provides and emits in the namespace of `name`.
+    fn namespace_rule(&self, name: &str) -> NamespaceRule {
+        let namespace = names::namespace(name);
+        if names::is_reserved(name) {
+            return NamespaceRule::Core;
+        }
+        match self.holder(name) {
+            Some(holder) => NamespaceRule::Held(holder.to_owned()),
+            None if CORE_UNLESS_HELD.contains(&namespace) => NamespaceRule::Core,
+            None => NamespaceRule::Open,
+        }
+    }
+
     /// Whether a call of `method` without a provider is `unavailable` rather
     /// than `not_found`.
     fn known(&self, method: &str) -> bool {
@@ -392,6 +422,10 @@ impl Route {
 /// A call a connection is to answer.
 struct Served {
     caller: Caller,
+    /// The call's method, target and per-call credential, for `bus.authorize`.
+    method: String,
+    target: String,
+    credential: Bytes,
     kind: Kind,
     lane: Lane,
     /// The `Call` is queued for the callee. Until it is, a `Cancel` of it is not
@@ -650,6 +684,28 @@ fn answer_msg(
     answer(st, conn, id, unique, packet, grants);
 }
 
+/// Who provides and emits in a namespace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NamespaceRule {
+    /// The native participant `tilrd` alone.
+    Core,
+    /// This identity alone (`bus.toml` `[namespaces]`).
+    Held(String),
+    /// Any participant its rights allow.
+    Open,
+}
+
+/// What a holder asks with `bus.authorize` about a call it handles (D5): the pane
+/// rights of the call's caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallCheck {
+    /// Creating a pane of `profile` (empty: none), `overrides` when the request sets
+    /// `command` or `cwd`.
+    PaneCreate { profile: String, overrides: bool },
+    /// Any access to the pane `pane_id` made by `creator`.
+    PaneAccess { pane_id: String, creator: String },
+}
+
 /// How an attached connection is doing, for its runner.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConnState {
@@ -847,6 +903,88 @@ impl BrokerHandle {
     pub fn set_call_timeout(&self, timeout: Duration) {
         let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
         self.0.call_timeout_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Take `[namespaces]` of bus.toml: namespace to the identity that holds it. A
+    /// connection already providing methods of a namespace now held by another keeps
+    /// them but gets no more calls of them.
+    pub fn set_namespaces(&self, holders: impl IntoIterator<Item = (String, String)>) {
+        self.lock().holders = holders.into_iter().collect();
+    }
+
+    /// Who provides and emits in the namespace of `name` (a method or a subject).
+    pub fn namespace_rule(&self, name: &str) -> NamespaceRule {
+        self.lock().namespace_rule(name)
+    }
+
+    /// `bus.authorize` (D5): decide `check` for the call `call_id` the broker routed
+    /// to `asker` and that is not answered yet, with that call's principal, per-call
+    /// credential, method and target, as for a call the core handles. Only the holder
+    /// of the call's namespace asks; a call of the core's own (`tilrd` calling) is
+    /// allowed.
+    pub fn authorize_call(
+        &self,
+        asker: ConnId,
+        call_id: u64,
+        check: &CallCheck,
+    ) -> Result<(), BusError> {
+        let (principal, credential, method, target) = {
+            let st = self.lock();
+            let Some(conn) = st.conns.get(&asker) else {
+                return Err(BusError::unavailable("gone"));
+            };
+            let Some(served) = conn.served.get(&call_id) else {
+                return Err(BusError::new(
+                    codes::NOT_FOUND,
+                    format!("bus.authorize: no call {call_id} is pending on this connection"),
+                ));
+            };
+            if st.holder(&served.method) != Some(conn.identity.as_str()) {
+                return Err(BusError::new(
+                    codes::DENIED,
+                    format!(
+                        "bus.authorize: {} does not hold the namespace {}",
+                        conn.identity,
+                        names::namespace(&served.method)
+                    ),
+                ));
+            }
+            let principal = match &served.caller {
+                Caller::Conn { conn: caller, .. } => st
+                    .conns
+                    .get(caller)
+                    .map(|caller| Arc::clone(&caller.principal))
+                    .ok_or_else(|| BusError::unavailable("the caller is gone"))?,
+                Caller::Native(_) => return Ok(()),
+            };
+            (
+                principal,
+                served.credential.clone(),
+                served.method.clone(),
+                served.target.clone(),
+            )
+        };
+        let call = ForCall {
+            method: &method,
+            target: &target,
+        };
+        let request = match check {
+            CallCheck::PaneCreate { profile, overrides } => AuthzRequest::PaneCreate {
+                profile,
+                overrides: *overrides,
+                call,
+            },
+            CallCheck::PaneAccess { pane_id, creator } => AuthzRequest::PaneAccess {
+                pane_id,
+                creator,
+                call,
+            },
+        };
+        let credential = (!credential.is_empty()).then_some(credential.as_ref());
+        self.0
+            .authz
+            .authorize(&principal, credential, &request)
+            .map_err(BusError::from)
     }
 
     /// Methods a participant will provide (an instance in bus.toml): calls of
@@ -1702,6 +1840,9 @@ impl BrokerHandle {
                             conn: from,
                             id: call.id,
                         },
+                        method: call.method.clone(),
+                        target: call.target.clone(),
+                        credential: call.credential.clone(),
                         kind,
                         lane: lane_of(&spec),
                         offered: false,
@@ -1732,16 +1873,28 @@ impl BrokerHandle {
 
     /// Who answers `method` for a call naming `target` (empty: by method).
     fn resolve(&self, st: &mut State, method: &str, target: &str) -> Result<Callee, BusError> {
-        if target == "tilrd" || (target.is_empty() && names::is_reserved(method)) {
+        let rule = st.namespace_rule(method);
+        if target == "tilrd" || (target.is_empty() && rule == NamespaceRule::Core) {
             return self.native_method(method).map(Callee::Native);
         }
+        // A held namespace goes to its holder only: a connection that provided its
+        // methods before bus.toml named another holder gets no more calls.
+        let holder = match &rule {
+            NamespaceRule::Held(holder) => Some(holder.as_str()),
+            _ => None,
+        };
+        let held_by = |conn: &Conn| holder.is_none_or(|holder| conn.identity == holder);
         let candidates: Vec<ConnId> = if target.is_empty() {
             st.providers
                 .get(method)
                 .into_iter()
                 .flatten()
                 .copied()
-                .filter(|id| st.conns.get(id).is_some_and(|conn| !conn.draining))
+                .filter(|id| {
+                    st.conns
+                        .get(id)
+                        .is_some_and(|conn| !conn.draining && held_by(conn))
+                })
                 .collect()
         } else {
             let named: Vec<ConnId> = st
@@ -1758,7 +1911,7 @@ impl BrokerHandle {
                 .filter(|id| {
                     st.conns
                         .get(id)
-                        .is_some_and(|conn| conn.provides.contains_key(method))
+                        .is_some_and(|conn| conn.provides.contains_key(method) && held_by(conn))
                 })
                 .collect();
             if providing.is_empty() {
@@ -1770,7 +1923,8 @@ impl BrokerHandle {
             providing
         };
         if candidates.is_empty() {
-            if !st.known(method) {
+            // A method of a held namespace is known from the configuration.
+            if holder.is_none() && !st.known(method) {
                 return Err(BusError::new(
                     codes::NOT_FOUND,
                     format!("no method {method}: no participant provides it"),
@@ -2669,10 +2823,20 @@ impl BrokerHandle {
             tracing::info!(target: "tilrd::bus::audit", connection = from, identity = %principal.identity, subject = event.subject, "dropped an event with a bad subject");
             return;
         }
-        if names::is_reserved(&event.subject) {
-            tracing::info!(target: "tilrd::bus::audit", connection = from, identity = %principal.identity, subject = event.subject, "dropped an event in a namespace of tilrd");
-            return;
-        }
+        let identity = principal.identity.to_string();
+        let rule = self.lock().namespace_rule(&event.subject);
+        let holder = match rule {
+            NamespaceRule::Core => {
+                tracing::info!(target: "tilrd::bus::audit", connection = from, identity, subject = event.subject, "dropped an event in a namespace of tilrd");
+                return;
+            }
+            NamespaceRule::Held(holder) if holder != identity => {
+                tracing::info!(target: "tilrd::bus::audit", connection = from, identity, subject = event.subject, holder, "dropped an event in a namespace another participant holds");
+                return;
+            }
+            NamespaceRule::Held(_) => true,
+            NamespaceRule::Open => false,
+        };
         if let Err(denied) = self.0.authz.authorize(
             &principal,
             None,
@@ -2683,13 +2847,19 @@ impl BrokerHandle {
             tracing::info!(target: "tilrd::bus::audit", connection = from, identity = %principal.identity, subject = event.subject, "dropped an event: {denied}");
             return;
         }
-        // The scope is set only by the core.
+        // The scope is set only by the core and the holder of the namespace.
+        let (scope, scope_owner) = if holder {
+            (event.scope, event.scope_owner)
+        } else {
+            (String::new(), String::new())
+        };
         self.deliver(
-            principal.identity.to_string(),
+            identity,
             event.subject,
             event.payload,
             event.content_type,
-            String::new(),
+            scope,
+            scope_owner,
         );
     }
 
@@ -2705,6 +2875,7 @@ impl BrokerHandle {
             payload,
             String::new(),
             scope.unwrap_or_default(),
+            String::new(),
         );
     }
 
@@ -2717,6 +2888,7 @@ impl BrokerHandle {
         payload: Bytes,
         content_type: String,
         scope: String,
+        scope_owner: String,
     ) {
         let subscribers: Vec<(Arc<Principal>, Out)> = self
             .lock()
@@ -2733,6 +2905,7 @@ impl BrokerHandle {
                 &AuthzRequest::Event {
                     subject: &subject,
                     scope: &scope,
+                    owner: &scope_owner,
                 },
             );
             if allowed.is_err() {
@@ -2744,6 +2917,7 @@ impl BrokerHandle {
                 content_type: content_type.clone(),
                 from: from.clone(),
                 scope: scope.clone(),
+                scope_owner: scope_owner.clone(),
             })) else {
                 continue;
             };
@@ -2799,6 +2973,9 @@ impl BrokerHandle {
                 hop,
                 Served {
                     caller: Caller::Native(tx),
+                    method: method.to_owned(),
+                    target: target.clone(),
+                    credential: Bytes::new(),
                     kind: kind_of(&spec),
                     lane: lane_of(&spec),
                     offered: false,

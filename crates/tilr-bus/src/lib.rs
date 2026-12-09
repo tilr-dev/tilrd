@@ -189,10 +189,14 @@ pub mod codes {
     pub const EXPECTED_HELLO: &str = "expected_hello";
     /// `ConnectionError.code`: `Hello.protocol_version` is not this server's.
     pub const UNSUPPORTED_VERSION: &str = "unsupported_version";
-    /// `ConnectionError.code`: a `Hello` provides a method of a reserved namespace.
+    /// `ConnectionError.code`: a `Hello` provides a method of a reserved namespace,
+    /// or of a namespace another participant holds (`bus.toml` `[namespaces]`).
     pub const RESERVED: &str = "reserved";
     /// `ConnectionError.code`: a WebSocket message did not decode; the connection stays.
     pub const BAD_FRAME: &str = "bad_frame";
+    /// `ConnectionError.code` to an instance: the server is about to exec itself
+    /// and keeps the connection open across it; say `Hello` again on it.
+    pub const RELOADING: &str = "reloading";
 
     /// The `ConnectionError` codes; `denied` (a wrong token or credential) is one too.
     pub const CONNECTION: &[&str] = &[
@@ -201,6 +205,7 @@ pub mod codes {
         DENIED,
         RESERVED,
         BAD_FRAME,
+        RELOADING,
     ];
 }
 

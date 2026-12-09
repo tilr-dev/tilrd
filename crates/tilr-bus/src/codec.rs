@@ -248,6 +248,7 @@ mod tests {
                 content_type: "application/x-protobuf".into(),
                 from: "tilrd".into(),
                 scope: "pane:1".into(),
+                scope_owner: "owner".into(),
             })),
             env(Msg::Subscribe(Subscribe {
                 id: 4,

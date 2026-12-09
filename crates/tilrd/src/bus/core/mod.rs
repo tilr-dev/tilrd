@@ -28,6 +28,8 @@
 
 /// `ssh_agent.*`, called on clients (`bus-core-services`).
 pub mod agent;
+/// `bus.authorize`, asked by the holder of a namespace (`panes-out-of-core`).
+pub mod authorize;
 /// `clipboard.*` (`bus-core-services`).
 pub mod clipboard;
 /// What `server`, `fs`, `exec` and `clipboard` share (`bus-core-services`).
@@ -121,6 +123,7 @@ impl Registry {
 pub fn registry(core: &Core) -> Registry {
     let mut registry = Registry::default();
     registry.add(broker::ping());
+    authorize::register(&mut registry, core);
     super::control::register(&mut registry, core);
     super::acl::register(&mut registry, core);
     panes::register(&mut registry, core);

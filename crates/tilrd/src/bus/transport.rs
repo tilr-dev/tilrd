@@ -35,7 +35,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
 
 use super::authz::{AuthzRequest, HelloContext};
-use super::broker::{BrokerHandle, ConnId, ConnState};
+use super::broker::{BrokerHandle, ConnId, ConnState, NamespaceRule};
 use super::identity::{Peer, Principal, Seat, Transport};
 use crate::outbox::{self, Outgoing, ToClient};
 use crate::supervisor::{
@@ -454,15 +454,28 @@ fn accept_hello(
                 format!("{:?} is not a method name", spec.method),
             ));
         }
-        if names::is_reserved(&spec.method) {
-            return Err(connection_error(
-                codes::RESERVED,
-                format!(
-                    "{} is in the namespace {} of tilrd",
-                    spec.method,
-                    names::namespace(&spec.method)
-                ),
-            ));
+        match broker.namespace_rule(&spec.method) {
+            NamespaceRule::Core => {
+                return Err(connection_error(
+                    codes::RESERVED,
+                    format!(
+                        "{} is in the namespace {} of tilrd",
+                        spec.method,
+                        names::namespace(&spec.method)
+                    ),
+                ));
+            }
+            NamespaceRule::Held(holder) if holder != principal.identity.to_string() => {
+                return Err(connection_error(
+                    codes::RESERVED,
+                    format!(
+                        "{} is in the namespace {}, which only {holder} provides",
+                        spec.method,
+                        names::namespace(&spec.method)
+                    ),
+                ));
+            }
+            NamespaceRule::Held(_) | NamespaceRule::Open => {}
         }
         broker
             .authorizer()

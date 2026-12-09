@@ -190,9 +190,14 @@ message Event {
   string content_type = 3;
   // Set by the broker to the emitter's identity.
   string from = 4;
-  // Set only by the core: "pane:<id>"; delivered only to subscribers that may
-  // access the resource.
+  // Set only by the core or the holder of the subject's namespace (bus.toml
+  // [namespaces]), else cleared: "pane:<id>"; delivered only to subscribers that
+  // may access the resource.
   string scope = 5;
+  // The identity that owns the scoped resource (a pane's creator), with `scope`:
+  // the broker authorizes each delivery with it. Kept from the same senders as
+  // `scope`, else cleared.
+  string scope_owner = 6;
 }
 
 // Answered with an empty Reply{id}, or an error Reply.
@@ -217,7 +222,9 @@ message Activate {}
 
 // The connection is refused or broken at the protocol level: expected_hello,
 // unsupported_version, denied, reserved, bad_frame. Except bad_frame on a
-// WebSocket, the connection is closed after it.
+// WebSocket, the connection is closed after it. "reloading", sent to an instance,
+// is not a refusal: the server is about to exec itself and keeps the connection
+// open across it; the instance says Hello again on it (and subscribes again).
 message ConnectionError {
   string code = 1;
   string message = 2;

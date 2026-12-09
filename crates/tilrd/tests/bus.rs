@@ -3877,3 +3877,61 @@ async fn raw_connect_unix_times_out_waiting_for_websocket_handshake() {
         "{message}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// panes-out-of-core
+// ---------------------------------------------------------------------------
+
+/// `[namespaces] demo = "token:holder"`: only `token:holder` provides `demo.*`. A call
+/// before it connects is `unavailable` (known from the configuration, never
+/// `not_found`); the owner and another token with the right to provide `demo.*` are
+/// refused `reserved`, naming the holder; the holder's methods answer once it is up.
+/// `pane`, held by nobody here, stays tilrd's.
+#[tokio::test]
+async fn a_held_namespace_is_provided_by_its_holder_only() {
+    use common::bus_rights::{Rights, connect, mint};
+    let server = BusServer::start(BusOptions {
+        bus_toml: Some("[namespaces]\ndemo = \"token:holder\"\n".into()),
+        ..Default::default()
+    });
+    let owner = server.owner().await;
+    let error = owner_calls(&owner, "demo.echo", "x").await.unwrap_err();
+    assert_eq!(error.code, codes::UNAVAILABLE, "{error}");
+    assert!(
+        error
+            .message
+            .contains("no provider of demo.echo is connected"),
+        "{error}"
+    );
+    let echo = || Handler::unary(|request: Request| async move { Ok(request.payload) });
+    let providing =
+        |name: &str| ConnectOptions::new(name).provide(MethodSpec::unary("demo.echo"), echo());
+
+    let error = within(server.try_owner_with(providing("pretender")))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, codes::RESERVED, "{error}");
+    assert!(error.message.contains("token:holder"), "{error}");
+    let rights = Rights::default().provide(&["demo.*"]);
+    let (other, _) = mint(&owner, "other", rights.clone()).await;
+    let error = within(connect(&server, &other, providing("other")))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, codes::RESERVED, "{error}");
+    assert!(error.message.contains("token:holder"), "{error}");
+
+    let (holder, _) = mint(&owner, "holder", rights).await;
+    let _holder = within(connect(&server, &holder, providing("holder")))
+        .await
+        .expect("the holder provides demo.echo");
+    assert_eq!(owner_calls(&owner, "demo.echo", "hi").await.unwrap(), "hi");
+
+    // `pane` has no holder here: still the namespace of tilrd.
+    let error = within(server.try_owner_with(
+        ConnectOptions::new("pane-pretender").provide(MethodSpec::unary("pane.create"), echo()),
+    ))
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, codes::RESERVED, "{error}");
+    assert!(error.message.contains("of tilrd"), "{error}");
+}

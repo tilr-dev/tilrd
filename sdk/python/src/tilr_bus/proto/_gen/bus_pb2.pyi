@@ -182,17 +182,19 @@ class Cancel(_message.Message):
     def __init__(self, id: _Optional[int] = ..., reason: _Optional[str] = ...) -> None: ...
 
 class Event(_message.Message):
-    __slots__ = ("subject", "payload", "content_type", "scope")
+    __slots__ = ("subject", "payload", "content_type", "scope", "scope_owner")
     SUBJECT_FIELD_NUMBER: _ClassVar[int]
     PAYLOAD_FIELD_NUMBER: _ClassVar[int]
     CONTENT_TYPE_FIELD_NUMBER: _ClassVar[int]
     FROM_FIELD_NUMBER: _ClassVar[int]
     SCOPE_FIELD_NUMBER: _ClassVar[int]
+    SCOPE_OWNER_FIELD_NUMBER: _ClassVar[int]
     subject: str
     payload: bytes
     content_type: str
     scope: str
-    def __init__(self, subject: _Optional[str] = ..., payload: _Optional[bytes] = ..., content_type: _Optional[str] = ..., scope: _Optional[str] = ..., **kwargs) -> None: ...
+    scope_owner: str
+    def __init__(self, subject: _Optional[str] = ..., payload: _Optional[bytes] = ..., content_type: _Optional[str] = ..., scope: _Optional[str] = ..., scope_owner: _Optional[str] = ..., **kwargs) -> None: ...
 
 class Subscribe(_message.Message):
     __slots__ = ("id", "pattern")

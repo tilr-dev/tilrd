@@ -261,8 +261,10 @@ pub struct Event {
     pub content_type: String,
     /// The emitter's identity, set by the broker.
     pub from: String,
-    /// `pane:<id>` for the core's pane events; empty otherwise.
+    /// `pane:<id>` for the pane events; empty otherwise.
     pub scope: String,
+    /// The identity that owns the scoped resource (a pane's creator); empty without.
+    pub scope_owner: String,
 }
 
 impl Event {
@@ -1734,6 +1736,34 @@ impl Bus {
                 content_type: content_type.to_owned(),
                 from: String::new(),
                 scope: String::new(),
+                scope_owner: String::new(),
+            }))
+            .await
+    }
+
+    /// Emit an event limited to who may access `scope` (`pane:<id>`), owned by
+    /// `scope_owner`: kept by the broker only from the holder of the subject's
+    /// namespace (`bus.toml` `[namespaces]`), else cleared.
+    pub async fn emit_scoped(
+        &self,
+        subject: &str,
+        payload: impl Into<Bytes>,
+        scope: &str,
+        scope_owner: &str,
+    ) -> Result<(), BusError> {
+        if !names::valid_subject(subject) {
+            return Err(BusError::bad_request(format!(
+                "{subject:?} is not an event subject"
+            )));
+        }
+        self.inner()
+            .send(Msg::Event(wire::Event {
+                subject: subject.to_owned(),
+                payload: payload.into(),
+                content_type: String::new(),
+                from: String::new(),
+                scope: scope.to_owned(),
+                scope_owner: scope_owner.to_owned(),
             }))
             .await
     }
@@ -2062,6 +2092,7 @@ fn dispatch(inner: &Arc<Inner>, handle: &Weak<Handle>, envelope: Envelope) {
                     content_type: event.content_type.clone(),
                     from: event.from.clone(),
                     scope: event.scope.clone(),
+                    scope_owner: event.scope_owner.clone(),
                 });
                 if let Err(mpsc::error::TrySendError::Full(_)) = sent {
                     queue.dropped.fetch_add(1, Ordering::Relaxed);

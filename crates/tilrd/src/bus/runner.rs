@@ -317,10 +317,12 @@ impl Runner {
     /// deadline of a call that names none and the most one names; 0: none), and the
     /// methods its instances' `provide` rights name exactly, so a call of one with no
     /// provider live is `unavailable`, not `not_found` (a pattern names no method; an
-    /// instance's own methods are known from its first `Hello` on).
+    /// instance's own methods are known from its first `Hello` on), and who holds
+    /// which namespace (`[namespaces]`).
     fn declare(&self, config: &BusConfig) {
         let broker = &self.0.broker;
         broker.set_call_timeout(Duration::from_millis(config.call_timeout_ms));
+        broker.set_namespaces(config.namespaces.clone());
         broker.know_methods(
             config
                 .instances
@@ -657,6 +659,10 @@ impl Runner {
             (diff, Duration::from_millis(table.config.drain_ms))
         };
         self.declare(&new);
+        for namespace in &diff.namespaces {
+            let holder = new.namespaces.get(namespace).map_or("none", String::as_str);
+            tracing::info!(target: "tilrd::bus", namespace, holder, "bus.toml: a namespace has another holder");
+        }
         let mut outcome = ConfigOutcome::default();
         // Removed instances stop first, together.
         let mut stopping = Vec::new();

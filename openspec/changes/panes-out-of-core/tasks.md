@@ -11,9 +11,9 @@ existing pane tests stay green at each step.
 
 ## 2. Broker: namespace holders and pane rights for a provider
 
-- [ ] 2.1 `tilr-bus`: `RESERVED_NAMESPACES` without `pane`; `Event.scope_owner`; connection-error code `reloading`; `bus.authorize` and `clipboard.offer` schemas
-- [ ] 2.2 `bus.toml` `[namespaces]` (config, validation, reload_config diff); routing, `Hello` refusal naming the holder, holder-only emit and scope, `unavailable` while the holder is away; until step 5 the default holds nothing and `pane` stays the core's; verify `bus::a_held_namespace_is_provided_by_its_holder_only`, `bus_acl::only_the_holder_emits_in_a_held_namespace`
-- [ ] 2.3 `bus.authorize {call_id, request}` on the broker's pending calls, decided by the existing pane rights; per-event authorization with `scope_owner`; verify `bus_acl::the_pane_provider_asks_for_the_callers_pane_rights` (test instance as holder), `bus_acl::a_pane_event_reaches_only_who_may_access_the_pane`
+- [x] 2.1 `tilr-bus`: `RESERVED_NAMESPACES` without `pane`; `Event.scope_owner`; connection-error code `reloading`; `bus.authorize` and `clipboard.offer` schemas
+- [x] 2.2 `bus.toml` `[namespaces]` (config, validation, reload_config diff); routing, `Hello` refusal naming the holder, holder-only emit and scope, `unavailable` while the holder is away; until step 5 the default holds nothing and `pane` stays the core's; verify `bus::a_held_namespace_is_provided_by_its_holder_only`, `bus_acl::only_the_holder_emits_in_a_held_namespace`
+- [x] 2.3 `bus.authorize {call_id, request}` on the broker's pending calls, decided by the existing pane rights; per-event authorization with `scope_owner`; verify `bus_acl::the_pane_provider_asks_for_the_callers_pane_rights` (test instance as holder), `bus_acl::a_pane_event_reaches_only_who_may_access_the_pane`
 
 ## 3. Instances across a reload of the server
 

@@ -39,6 +39,7 @@ pub const BUS_TOKEN: Method = unary("bus.token");
 pub const BUS_RENEW: Method = unary("bus.renew");
 pub const BUS_REVOKE: Method = unary("bus.revoke");
 pub const BUS_ROTATE_KEY: Method = unary("bus.rotate_key");
+pub const BUS_AUTHORIZE: Method = unary("bus.authorize");
 
 pub const PANE_CREATE: Method = unary("pane.create");
 pub const PANE_LIST: Method = unary("pane.list");
@@ -121,6 +122,7 @@ pub const CORE: &[Method] = &[
     BUS_RENEW,
     BUS_REVOKE,
     BUS_ROTATE_KEY,
+    BUS_AUTHORIZE,
 ];
 
 /// Methods clients provide and the core calls.
@@ -154,10 +156,14 @@ mod tests {
     use crate::names;
 
     #[test]
-    fn every_core_method_is_a_valid_name_in_a_reserved_namespace() {
+    fn every_core_method_is_a_valid_name_in_a_reserved_namespace_or_pane() {
         for method in CORE {
             assert!(names::valid_method(method.name), "{}", method.name);
-            assert!(names::is_reserved(method.name), "{}", method.name);
+            assert!(
+                names::is_reserved(method.name) || names::namespace(method.name) == "pane",
+                "{}",
+                method.name
+            );
         }
         for method in CLIENT {
             assert!(names::valid_method(method.name), "{}", method.name);
