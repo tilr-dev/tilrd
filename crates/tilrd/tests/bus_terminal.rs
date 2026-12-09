@@ -3208,6 +3208,63 @@ mod pane_provider {
             .unwrap_err();
         assert_eq!(error.code, codes::DENIED, "{error}");
     }
+
+    /// A copy the clipboard shims make in a pane of the pane provider names only
+    /// its pane: the core owns it by the pane's creator, read with `pane.list`
+    /// (D7), so `pane.copied` is owned by the creator and the creator reads the
+    /// content with `clipboard.get`.
+    #[tokio::test]
+    async fn a_copy_of_the_clipboard_shims_is_owned_by_the_panes_creator() {
+        use common::bus_services::{Streamed, stream_all};
+        use tilr_bus::clipboard::{ClipboardData, GetRequest};
+        use tilr_bus::pane::Copied;
+        let server = BusServer::start(BusOptions::default());
+        let owner = server.owner().await;
+        let mut events = owner.subscribe("pane.copied").await.unwrap();
+        let (token, _) = mint(
+            &owner,
+            "web",
+            Rights::default().call(&["pane.*", "clipboard.*"]),
+        )
+        .await;
+        let web = participant(&server, &token, "web").await;
+        let info = create_shell(&web).await;
+        // The shim is refused until the core has heard of the pane (`pane.created`,
+        // then `pane.list`): typed again until it is not.
+        for attempt in 1.. {
+            assert!(attempt <= 50, "wl-copy was refused {attempt} times");
+            let done = format!("try-{attempt} rc=");
+            raw(
+                &web,
+                &info.pane_id,
+                &format!("printf shimmed | wl-copy; echo try-{attempt} rc=$?\n"),
+            )
+            .await
+            .unwrap();
+            let text = wait_text(&web, &info.pane_id, |lines| {
+                lines.iter().any(|line| line.starts_with(&done))
+            })
+            .await;
+            if text.lines.iter().any(|line| *line == format!("{done}0")) {
+                break;
+            }
+        }
+        let event = next_of(&mut events, "pane.copied").await;
+        assert_eq!(event.from, "tilrd");
+        assert_eq!(event.scope, format!("pane:{}", info.pane_id));
+        assert_eq!(event.scope_owner, "token:web");
+        let copied: Copied = event.decode().unwrap();
+        let get = GetRequest {
+            transfer_id: copied.transfer_id,
+        };
+        let Streamed { chunks, end } = stream_all(&web, "clipboard.get", &get, 0).await;
+        end.unwrap();
+        let content: Vec<u8> = chunks
+            .into_iter()
+            .flat_map(|chunk| ClipboardData::decode(chunk).unwrap().data.to_vec())
+            .collect();
+        assert_eq!(content, b"shimmed");
+    }
 }
 
 /// Who serves the panes is a matter of `bus.toml` (panes-out-of-core D4): the

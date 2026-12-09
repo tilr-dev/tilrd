@@ -17,7 +17,9 @@
 //! The pane provider (change `panes-out-of-core`, D7) hands a copy made in one of
 //! its panes with `clipboard.offer` (one call per chunk, only from the holder of
 //! `pane`): kept and told as above, with the pane's creator as the event's owner;
-//! `clipboard.get` then checks access to the pane with that creator.
+//! `clipboard.get` then checks access to the pane with that creator. A copy of the
+//! clipboard shims names its pane only: its creator is the one the core read with
+//! `pane.list` (`forward::Table::known`).
 
 use bytes::Bytes;
 use prost::Message;
@@ -49,9 +51,9 @@ struct Latest(Option<PaneCopy>);
 struct PaneCopy {
     transfer_id: u64,
     pane_id: String,
-    /// The pane's creator, for a copy the pane provider offered; `None` for one of
-    /// the clipboard shims.
-    creator: Option<String>,
+    /// The pane's creator: offered with the copy by the pane provider, or, for a
+    /// copy of the clipboard shims, as `pane.list` said.
+    creator: String,
     mime: String,
     data: Bytes,
 }
@@ -74,7 +76,8 @@ struct Offer {
 
 /// Hook of `bus-core-services` (`Supervisor::send_copy`): a copy made in
 /// `pane_id`, `transfer_id` larger than those before. Kept for
-/// `clipboard.get` and told as `pane.copied`, with scope `pane:<id>`.
+/// `clipboard.get` and told as `pane.copied`, with scope `pane:<id>` and owned by
+/// the pane's creator.
 pub(crate) fn copied(
     s: &mut Supervisor,
     pane_id: PaneId,
@@ -83,6 +86,9 @@ pub(crate) fn copied(
     data: &Bytes,
 ) {
     let Some(broker) = s.bus.broker().cloned() else {
+        return;
+    };
+    let Some(creator) = s.forwarding.known.get(&pane_id).cloned() else {
         return;
     };
     let event = Copied {
@@ -94,15 +100,16 @@ pub(crate) fn copied(
     s.bus.slot::<Latest>().0 = Some(PaneCopy {
         transfer_id,
         pane_id: event.pane_id.clone(),
-        creator: None,
+        creator: creator.clone(),
         mime: event.mime.clone(),
         data: data.clone(),
     });
-    broker.emit(
+    broker.emit_owned(
         Identity::Tilrd,
         PANE_COPIED,
         event.encode_to_vec().into(),
-        Some(format!("pane:{pane_id}")),
+        format!("pane:{pane_id}"),
+        creator,
     );
 }
 
@@ -139,7 +146,7 @@ fn offered(s: &mut Supervisor, offer: Offer) -> u64 {
     s.bus.slot::<Latest>().0 = Some(PaneCopy {
         transfer_id,
         pane_id: offer.pane_id.clone(),
-        creator: Some(offer.creator.clone()),
+        creator: offer.creator.clone(),
         mime: offer.mime.clone(),
         data: data.clone(),
     });
@@ -321,10 +328,8 @@ async fn get(supervisor: SupervisorHandle, ctx: CallCtx, payload: Bytes, out: St
         let (method, target) = (ctx.method.clone(), ctx.target.clone());
         let latest = queue(&supervisor, move |s| {
             let copy = s.bus.slot::<Latest>().0.clone()?;
-            // A copy of a pane the caller may not access is answered as none. A
-            // copy of the clipboard shims names no creator: `owner`'s, as for a
-            // pane of `tilr.v1`.
-            let creator = copy.creator.as_deref().unwrap_or("owner");
+            // A copy of a pane the caller may not access is answered as none.
+            let creator = copy.creator.as_str();
             // A test stands in for a refusing policy.
             #[cfg(feature = "failpoints")]
             if crate::fail::point("bus-pane-access").is_err() {

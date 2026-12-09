@@ -117,8 +117,9 @@ impl Drop for Forward {
 #[derive(Default)]
 pub(crate) struct Table {
     /// The panes of the holder the core knows of (by `pane.list` after its
-    /// events).
-    pub(crate) known: HashSet<PaneId>,
+    /// events), with their creators (`PaneInfo.created_by`): the owner of a copy
+    /// the clipboard shims make in one (D7).
+    pub(crate) known: HashMap<PaneId, String>,
     /// The `tilr.v1` clients watching each pane (`Subscribe`).
     pub(crate) watching: HashMap<PaneId, HashSet<ClientId>>,
     /// [`start_watcher`] ran.
@@ -848,11 +849,16 @@ async fn pane_list(
     holder: Option<&Holder>,
     request_id: u64,
 ) -> Result<tilr_proto::PaneList, BusError> {
-    let reply = match holder {
+    v1_pane_list(&list_reply(bus, holder).await?, request_id)
+}
+
+/// `pane.list` of the holder (through `holder` when given).
+async fn list_reply(bus: &Bus, holder: Option<&Holder>) -> Result<pane::ListReply, BusError> {
+    match holder {
         Some(holder) => {
             holder
                 .typed::<_, pane::ListReply>(bus, methods::PANE_LIST.name, &pane::ListRequest {})
-                .await?
+                .await
         }
         None => {
             bus.call_typed::<_, pane::ListReply>(
@@ -860,9 +866,16 @@ async fn pane_list(
                 &pane::ListRequest {},
                 CallOptions::default(),
             )
-            .await?
+            .await
         }
-    };
+    }
+}
+
+/// A reply of `pane.list` as `tilr.v1`'s `PaneList`.
+fn v1_pane_list(
+    reply: &pane::ListReply,
+    request_id: u64,
+) -> Result<tilr_proto::PaneList, BusError> {
     let panes = reply
         .panes
         .iter()
@@ -1190,8 +1203,8 @@ async fn follow(
 ) -> Result<(), BusError> {
     let (bus, _) = connect(broker, "", "tilrd", "").await?;
     let mut events = bus.subscribe("pane.*").await?;
-    let list = pane_list(&bus, None, 0).await?;
-    let _ = supervisor.with(move |s| s.forwarded_panes(list, None, false));
+    let list = list_reply(&bus, None).await?;
+    let _ = supervisor.with(move |s| s.forwarded_panes(&list, None, false));
     while let Some(event) = events.next().await {
         match event.subject.as_str() {
             methods::events::PANE_CREATED
@@ -1206,8 +1219,8 @@ async fn follow(
                 let exited = (event.subject == methods::events::PANE_EXITED)
                     .then(|| pane::PaneExited::decode(event.payload.as_ref()).ok())
                     .flatten();
-                let list = pane_list(&bus, None, 0).await?;
-                let _ = supervisor.with(move |s| s.forwarded_panes(list, exited, true));
+                let list = list_reply(&bus, None).await?;
+                let _ = supervisor.with(move |s| s.forwarded_panes(&list, exited, true));
             }
             methods::events::PANE_BELL | methods::events::PANE_COMMAND_FINISHED => {
                 if let Ok(activity) = tilr_proto::PaneActivity::decode(event.payload.as_ref()) {
@@ -1226,20 +1239,20 @@ impl Supervisor {
     /// to the forwarded clients.
     pub(crate) fn forwarded_panes(
         &mut self,
-        list: tilr_proto::PaneList,
+        reply: &pane::ListReply,
         exited: Option<pane::PaneExited>,
         push: bool,
     ) {
-        let now: HashSet<PaneId> = list
+        let now: HashMap<PaneId, String> = reply
             .panes
             .iter()
-            .filter_map(|info| info.pane_id.parse().ok())
+            .filter_map(|info| Some((info.pane_id.parse().ok()?, info.created_by.clone())))
             .collect();
         let gone: Vec<PaneId> = self
             .forwarding
             .known
-            .iter()
-            .filter(|id| !now.contains(id))
+            .keys()
+            .filter(|id| !now.contains_key(id))
             .copied()
             .collect();
         for pane_id in gone {
@@ -1248,8 +1261,8 @@ impl Supervisor {
                 agent.close_pane(pane_id);
             }
         }
-        for pane_id in now {
-            if !self.forwarding.known.insert(pane_id) {
+        for (pane_id, creator) in now {
+            if self.forwarding.known.insert(pane_id, creator).is_some() {
                 continue;
             }
             if let Some(agent) = &mut self.agent
@@ -1283,6 +1296,13 @@ impl Supervisor {
             }
         }
         if push {
+            let list = match v1_pane_list(reply, 0) {
+                Ok(list) => list,
+                Err(err) => {
+                    tracing::warn!("tilr.v1 forwarding: {}", err.message);
+                    return;
+                }
+            };
             for client in forwarded {
                 self.send(client, server_message::Msg::PaneList(list.clone()));
             }

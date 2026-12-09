@@ -2387,7 +2387,7 @@ impl Supervisor {
             .pane_id
             .parse::<PaneId>()
             .ok()
-            .filter(|id| self.forwarding.known.contains(id))
+            .filter(|id| self.forwarding.known.contains_key(id))
             .ok_or_else(|| format!("no such pane: {}", request.pane_id))?;
         let subscribers = self.watchers(pane_id);
         let packet = tilr_proto::encode(&ServerMessage::from(server_message::Msg::HostEvent(
@@ -2430,7 +2430,7 @@ impl Supervisor {
         let pane_id = named
             .parse::<PaneId>()
             .ok()
-            .filter(|id| self.forwarding.known.contains(id));
+            .filter(|id| self.forwarding.known.contains_key(id));
         let Some(clipboard) = &self.clipboard else {
             return Err("the clipboard is turned off on this server".into());
         };
@@ -2452,7 +2452,7 @@ impl Supervisor {
     /// copies, in chunks on its bulk lane, ending a copy still being sent to
     /// it. Returns how many clients it goes to.
     fn send_copy(&mut self, pane_id: PaneId, mime: String, data: Bytes) -> usize {
-        if !self.forwarding.known.contains(&pane_id) {
+        if !self.forwarding.known.contains_key(&pane_id) {
             return 0;
         }
         self.last_copy += 1;
