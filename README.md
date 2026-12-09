@@ -1976,7 +1976,8 @@ server.toml path), then run `tilrd update`. With no file or key, or with
 `update_channel = "stable"`, it reads `latest`. Invalid values fail before CDN access.
 The command no longer accepts `--channel`. There is no channel environment variable.
 `tilr update` runs `tilrd update` on the server and reads the server's configuration
-file, including a file selected by `--config PATH`. The installer and `fetch-release`
+file, including a file selected by `--config PATH`; so do the bus methods `server.update`
+and `server.command` with argv `update`. The installer and `fetch-release`
 continue to use stable.
 Missing beta fails without falling back to stable. Stable
 publication leaves beta unchanged: a stable release follows beta testing.

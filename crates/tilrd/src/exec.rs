@@ -90,6 +90,12 @@ pub type Sink = Arc<dyn Fn(Output) + Send + Sync>;
 /// A boxed, sendable future of a [`Report`].
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// The configuration file the server's own `update` command reads: `config`
+/// when `argv` (without the executable) starts with `update`, else none.
+pub fn update_config<'a>(argv: &[String], config: Option<&'a Path>) -> Option<&'a Path> {
+    config.filter(|_| argv.first().is_some_and(|arg| arg == "update"))
+}
+
 /// What to run: the program and its arguments as they are, no shell.
 #[derive(Clone, Debug, Default)]
 pub struct Program {
@@ -98,7 +104,8 @@ pub struct Program {
     pub cwd: String,
     /// `NAME=value`, added to the server's environment.
     pub env: Vec<String>,
-    /// Explicit configuration selected by the server, for its updater.
+    /// The server's own `update` command: the configuration file the server
+    /// was started with, if any.
     pub server_config: Option<std::path::PathBuf>,
     /// Its stdin is fed by [`Execs::input`]; without, it reads end of file.
     pub stdin: bool,

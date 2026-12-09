@@ -692,6 +692,7 @@ pub fn run(options: Options) -> Result<()> {
             let core = bus::Core {
                 supervisor: bus::SupervisorHandle::new(events_tx.clone()),
                 broker: broker.clone(),
+                config_path: options.config_path.clone(),
                 features: bus::core::Features {
                     clipboard: clipboard.is_some(),
                     files: files.is_some(),
@@ -2787,10 +2788,7 @@ impl Supervisor {
                     };
                     return self.send(client_id, server_message::Msg::ExecStarted(refused));
                 };
-                let config_path = self
-                    .config_path
-                    .as_deref()
-                    .filter(|_| start.argv.first().is_some_and(|arg| arg == "update"));
+                let config_path = exec::update_config(&start.argv, self.config_path.as_deref());
                 let mut argv = vec![crate::exe().to_string_lossy().into_owned()];
                 argv.extend(start.argv);
                 let start = tilr_proto::ExecStart { argv, ..start };
