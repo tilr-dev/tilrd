@@ -1473,6 +1473,13 @@ version of the server and `update_channel` (`stable` or `beta`, from `server.tom
 default `stable`), and is the first message the client gets: nothing else is sent to it
 before.
 
+Clients may send requests immediately after a valid `Hello`, including a repeated
+`Hello` on the same connection. While waiting for the pane probes, the server
+queues known messages up to 128 packets and 64 MiB per connection. It sends `HelloAck` before
+processing those packets in arrival order. If either limit is exceeded, the
+server sends `Error { message: "too much data before HelloAck" }` and closes the
+connection.
+
 The server sends a WebSocket ping every third of `--client-timeout`. Browsers and WebSocket
 libraries answer on their own. A client is dropped, and its panes stop counting it as a
 viewer, when nothing came from it for the whole timeout (it dropped off the network without
