@@ -92,9 +92,7 @@ async fn serve() -> Result<()> {
     let (tx, rx) = mpsc::unbounded_channel();
     let handle = HostHandle(tx);
     let mut host = Host::new(handle.clone(), pane_env, agent_dir, metrics);
-    if let Some(state) = reload::take_state()? {
-        reload::resume(&mut host, state);
-    }
+    let resumed = reload::take_state()?.map(|state| reload::resume(&mut host, state));
     // What sandboxed panes of a provider killed with them left (S8); the panes
     // resumed from a reload keep theirs.
     crate::sandbox::at_server_start(&crate::sandbox::server_dirs().runtime, |id| {
@@ -136,6 +134,10 @@ async fn serve() -> Result<()> {
         }
     };
     tracing::info!(identity = bus.identity(), "pane provider connected");
+    // Said once its methods are on the bus: the panes are served again from here.
+    if let Some(panes) = resumed {
+        tracing::info!("pane provider took over {panes} pane(s) after a reload");
+    }
     handle.send(Event::Connected(bus.clone()));
     match bus
         .subscribe(tilr_bus::methods::events::BUS_CONNECTION_ENDED)

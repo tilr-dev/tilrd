@@ -244,9 +244,7 @@ async fn assert_pane_survived(server: &mut Server, mut client: Client, pane_id: 
     assert!(client.clipboard_ack().await.ok);
     let check = script(server, "check.sh", CLAUDE_CHECK_IMAGE);
     assert_eq!(client.run(new_pane, &check).await, 0);
-    server
-        .wait_logged("resumed after reload with 1 pane(s)")
-        .await;
+    server.wait_panes_resumed(1).await;
 }
 
 /// Open a pane and leave marks in its shell for [`assert_pane_survived`].
@@ -459,9 +457,7 @@ async fn a_reload_shows_in_no_command_line_and_leaves_no_file_behind() {
     let mut client = reload(&server, client).await;
     client.subscribe(pane_id).await;
     assert_eq!(client.run(pane_id, "true").await, 0);
-    server
-        .wait_logged("resumed after reload with 1 pane(s)")
-        .await;
+    server.wait_panes_resumed(1).await;
 
     // Same processes, looking the same.
     assert_eq!(client.list_panes().await[0].pid, pane_pid);
@@ -661,9 +657,7 @@ async fn a_closing_pane_is_still_killed_after_a_reload() {
         client.pane_exit_code(pane_id).await;
     }
     assert!(client.list_panes().await.is_empty());
-    server
-        .wait_logged("resumed after reload with 1 pane(s)")
-        .await;
+    server.wait_panes_resumed(1).await;
 }
 
 #[tokio::test]
@@ -1781,6 +1775,7 @@ async fn a_reload_asked_on_the_bus_keeps_the_panes() {
     server
         .wait_logged_event("no reload", |lines| resumed(lines))
         .await;
+    server.wait_panes_resumed(1).await;
     let owner = server.owner().await;
     let panes = common::bus_panes::list(&owner).await;
     assert_eq!(panes.len(), 1);

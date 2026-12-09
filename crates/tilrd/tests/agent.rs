@@ -364,9 +364,7 @@ async fn the_panes_socket_works_after_a_reload() {
     let plain = reload(&server, client).await;
     drop(plain);
     assert_eq!(read_to_end(&mut program).await, b"");
-    server
-        .wait_logged("resumed after reload with 1 pane(s)")
-        .await;
+    server.wait_panes_resumed(1).await;
 
     let mut client = agent_client(&server).await;
     watch(&mut client, pane_id).await;

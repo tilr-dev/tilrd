@@ -503,6 +503,16 @@ impl Server {
         let _ = after;
     }
 
+    /// Wait up to [`TIMEOUT`] for the panes to have resumed after a reload,
+    /// `count` of them ([`says_panes_resumed`]).
+    pub async fn wait_panes_resumed(&self, count: usize) {
+        let what = format!("not logged within {TIMEOUT:?}: {count} pane(s) resumed after a reload");
+        self.wait_log(&what, |log| {
+            log.iter().any(|line| says_panes_resumed(line, count))
+        })
+        .await;
+    }
+
     /// Wait up to [`TIMEOUT`] for the server to log a line with `needle`.
     pub async fn wait_logged(&self, needle: &str) {
         self.wait_logged_within(needle, TIMEOUT).await;
@@ -1473,6 +1483,15 @@ pub async fn eventually_within(what: &str, within: Duration, mut condition: impl
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("did not happen within {within:?}: {what}");
+}
+
+/// Whether a line of the server's log says that `count` panes resumed after a
+/// reload: the holder of `pane` says so once it serves them again, the pane
+/// provider (`tilrd panes`) as it takes them over, the core while it holds them.
+pub fn says_panes_resumed(line: &str, count: usize) -> bool {
+    line.contains(&format!(
+        "pane provider took over {count} pane(s) after a reload"
+    )) || line.contains(&format!("resumed after reload with {count} pane(s)"))
 }
 
 /// Ask the server to reload and connect again once it has.

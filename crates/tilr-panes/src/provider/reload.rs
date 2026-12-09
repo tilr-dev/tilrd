@@ -84,8 +84,8 @@ pub fn check(state: &Path) -> Result<()> {
 }
 
 /// Take the panes the previous provider left: attach their pipes and ask every pane
-/// process to reload.
-pub fn resume(h: &mut Host, state: PanesState) {
+/// process to reload. Returns how many panes it took over.
+pub fn resume(h: &mut Host, state: PanesState) -> usize {
     for provided in state.panes {
         let Some(pane) = provided.pane else { continue };
         let info = pane.info.unwrap_or_default();
@@ -172,10 +172,7 @@ pub fn resume(h: &mut Host, state: PanesState) {
     h.last_offer = state.last_offer;
     // The panes are not new: no `pane.created` is told for them.
     super::serve::seed_listed(h);
-    tracing::info!(
-        "pane provider took over {} pane(s) after a reload",
-        h.panes.len()
-    );
+    h.panes.len()
 }
 
 /// The state to leave: the panes (`(pane, (to, from), unparsed)`) and the
