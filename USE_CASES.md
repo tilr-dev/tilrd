@@ -9,7 +9,7 @@ the `tilrd` built next to it).
 Run: `cargo nextest run --workspace --features tilrd/failpoints --locked`; on Linux from
 another OS, `scripts/linux.sh`. Use cases with a failure halfway through
 (marked †) make something go wrong at a given place in the code through
-failpoints (`src/fail.rs`) and are compiled only with that feature.
+failpoints (`crates/tilrd-common/src/fail.rs`) and are compiled only with that feature.
 
 The test's name is the statement of the use case.
 
@@ -376,7 +376,7 @@ state format; platforms other than `linux-aarch64`.
 | The obsolete auto-reload option is rejected | `the_obsolete_auto_reload_option_is_rejected` |
 | A broken new executable: no reload, the server carries on with the old code | `a_broken_executable_is_not_reloaded_into` |
 | `state-formats` prints this build's formats; a new executable that reads another pane state format is not reloaded into, shells intact; a suitable executable is picked up after that | `an_executable_that_reads_another_state_format_is_not_reloaded_into` |
-| Unit: a successor that reads another supervisor or pane state format, cannot show it can resume (no `reload-check 1`), names no format or an unparseable one is refused with that reason; one with the same formats is accepted (`src/reload.rs`) | `reload::tests::check_formats_rejects_every_format_mismatch`, `reload::tests::an_executable_reading_the_same_formats_can_take_over` |
+| Unit: a successor that reads another supervisor or pane state format, cannot show it can resume (no `reload-check 1`), names no format or an unparseable one is refused with that reason; one with the same formats is accepted (`crates/tilrd-common/src/reload.rs`) | `reload::tests::check_formats_rejects_every_format_mismatch`, `reload::tests::an_executable_reading_the_same_formats_can_take_over` |
 | After a reload the server and pane processes look the same in `ps` as before; the files with the handed-over state are read and removed | `a_reload_shows_in_no_command_line_and_leaves_no_file_behind` |
 | A reload with no panes | `a_reload_with_no_panes_open_works` |
 | A second server of the same user (on `<server_id>-<pid>.sock`) keeps its host socket across a reload: `tilr edit` in a pane from before reaches its clients | `a_second_server_keeps_its_host_socket_across_a_reload` |
@@ -1096,7 +1096,7 @@ server minted for it.
 | A request from an instance's own connection marks its seat open | `supervisor::bus::acl::tests::an_instance_acting_on_its_connection_is_seen` |
 | `mint` never makes a token `verify` refuses (over 16 KiB, too many rights) | `supervisor::bus::acl::tests::mint_never_makes_a_token_verify_refuses` |
 
-## Launch profiles (`pane-profiles`) - `tests/profiles.rs`, `src/profile.rs`, `src/bus/core/profiles.rs`
+## Launch profiles (`pane-profiles`) - `tests/profiles.rs`, `crates/tilr-panes/src/profile.rs`, `crates/tilr-panes/src/provider/serve.rs`
 
 | Use case | Test |
 |---|---|
@@ -1147,9 +1147,9 @@ made to act as (one that misbehaves, or holds a reply back), a fake broker; the 
 | Writes that wait for a stream socket to drain share one wait: no `close` or `drain` listener is left per write | `sdk/deno/test/bus_test.ts::backpressured_writes_add_no_listeners` |
 | A closed connection fails every pending call and stream `unavailable` and completes the closed signal; the latest `CredentialUpdate` is the credential; a `ConnectionError` and then the close keep both the error and the close code | `sdk/deno/test/bus_test.ts::a_closed_connection_ends_pending_calls`, `sdk/python/tests/test_bus.py::test_a_closed_connection_ends_pending_calls` |
 
-## Sandboxed panes on Linux (`sandbox-linux`) - `src/sandbox/`
+## Sandboxed panes on Linux (`sandbox-linux`) - `crates/tilr-panes/src/sandbox/`
 
-The sandbox below the bus: `src/sandbox/tests.rs` makes the restriction of a pane and,
+The sandbox below the bus: `crates/tilr-panes/src/sandbox/tests.rs` makes the restriction of a pane and,
 on Linux, starts real programs under it on a pty (`pty::spawn_with`, as the pane process
 does) and checks what they can and cannot do. Landlock ABI 4 or later is required. Over
 the bus, `tests/sandbox.rs` creates panes from sandboxed profiles on a real server and
