@@ -230,6 +230,28 @@ pub(crate) fn drop_client(s: &mut Supervisor, client: ClientId) {
     });
 }
 
+/// The `client_id` of a client's bus connection: its own, marked with the start
+/// of its `tilr.v1` input identity (of the transport, the token and the
+/// `client_id`), so the broker supersedes it exactly when `tilr.v1` would
+/// (B12: the same identity and `client_id`). Empty without a `client_id`.
+pub(crate) fn bus_client_id(client_id: &str, input_identity: &str) -> String {
+    if client_id.is_empty() {
+        return String::new();
+    }
+    let mark = input_identity.get(..12).unwrap_or(input_identity);
+    format!("{client_id}{CLIENT_ID_MARK}{mark}")
+}
+
+/// What separates a client's `client_id` from its mark ([`bus_client_id`]).
+const CLIENT_ID_MARK: char = '#';
+
+/// A `client_id` as `tilr.v1` shows it: without the mark of [`bus_client_id`].
+fn v1_client_id(client_id: &str) -> &str {
+    client_id
+        .rsplit_once(CLIENT_ID_MARK)
+        .map_or(client_id, |(own, _)| own)
+}
+
 async fn connect(broker: &BrokerHandle, client_id: &str, name: &str) -> Result<Bus, BusError> {
     let (ours, theirs) = std::os::unix::net::UnixStream::pair()
         .map_err(|err| BusError::unavailable(format!("socket pair: {err}")))?;
@@ -493,8 +515,17 @@ async fn pane_list(bus: &Bus, request_id: u64) -> Result<tilr_proto::PaneList, B
         .panes
         .iter()
         .map(|info| tilr_proto::PaneInfo::decode(info.encode_to_vec().as_slice()))
-        .collect::<Result<_, _>>()
+        .collect::<Result<Vec<_>, _>>()
         .map_err(|err| BusError::bad_reply(format!("pane.list: {err}")))?;
+    let panes = panes
+        .into_iter()
+        .map(|mut info| {
+            for viewer in &mut info.viewed_by {
+                viewer.client_id = v1_client_id(&viewer.client_id).to_owned();
+            }
+            info
+        })
+        .collect();
     Ok(tilr_proto::PaneList { panes, request_id })
 }
 

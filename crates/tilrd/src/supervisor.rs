@@ -2712,7 +2712,8 @@ impl Supervisor {
                 self.input_retention.reconnect(&identity);
                 if bus::forward::on(self) {
                     let client = &self.clients[&client_id];
-                    let (id, name) = (client.client_id.clone(), client.name.clone());
+                    let id = bus::forward::bus_client_id(&client.client_id, &identity);
+                    let name = client.name.clone();
                     let forward = bus::forward::start(self, client_id, &id, &name);
                     let client = self.clients.get_mut(&client_id).expect("connected");
                     client.forward = Some(forward);

@@ -902,7 +902,9 @@ async fn a_client_that_stops_watching_gets_no_more_frames() {
             pane_id: pane_id.to_string(),
         }))
         .await;
-    assert_eq!(client.list_panes().await[0].viewers, 0);
+    // The pane provider counts the viewer gone once its stream is: the pushed
+    // list says so.
+    while client.pushed_pane_list().await[0].viewers != 0 {}
     client.frame = None;
     client.type_line(pane_id, "echo more output").await;
     tokio::time::sleep(Duration::from_millis(500)).await;
