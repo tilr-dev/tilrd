@@ -407,7 +407,7 @@ async fn an_executable_that_reads_another_state_format_is_not_reloaded_into() {
         .unwrap();
     assert_eq!(
         String::from_utf8(formats.stdout).unwrap(),
-        "supervisor-state 3\npane-state 3\nunix-socket 1\nreload-check 1\n"
+        "supervisor-state 3\npane-state 3\npanes-state 1\nunix-socket 1\nreload-check 1\n"
     );
 
     // A version that runs fine but keeps the panes' state differently.
@@ -1788,4 +1788,161 @@ async fn a_reload_asked_on_the_bus_keeps_the_panes() {
         (panes[0].pane_id.as_str(), panes[0].pid),
         (pane.pane_id.as_str(), pane.pid)
     );
+}
+
+// ---------------------------------------------------------------------------
+// panes-out-of-core: the pane provider across a reload of the server
+// ---------------------------------------------------------------------------
+
+mod pane_provider {
+    use super::common::bus::{BusOptions, BusServer};
+    use super::common::bus_instances::{wait_instance, wait_up};
+    use super::common::bus_panes::{call, list, raw, wait_text};
+    use super::common::bus_profiles::{secure_dir, write_in};
+    use super::common::bus_rights::{Rights, mint, participant};
+    use tilr_bus::pane::{CreateRequest, PaneInfo};
+
+    /// A server whose panes the pane provider serves, configured by hand, with the
+    /// profile `demo` in its configuration directory.
+    fn start(failpoints: &str) -> BusServer {
+        let config = secure_dir();
+        write_in(
+            &config.join("profiles"),
+            "demo",
+            "command = [\"/bin/sh\"]\n",
+            0o600,
+        );
+        BusServer::start(BusOptions {
+            env: vec![(
+                "TILR_CONFIG_DIR".into(),
+                config.to_str().unwrap().to_owned(),
+            )],
+            failpoints: failpoints.into(),
+            pane_provider: true,
+            ..Default::default()
+        })
+    }
+
+    /// The server reloads; the pane provider, told so, reloads after it with its
+    /// panes: the same process, the pane's shell still running, and its creator,
+    /// profile and sandbox kept (the core lost them).
+    #[tokio::test]
+    async fn a_pane_keeps_its_creator_and_profile_across_a_reload_of_the_pane_provider() {
+        let server = start("");
+        let owner = server.owner().await;
+        let provider = wait_up(&server, &owner, "panes").await;
+        let (token, _) = mint(&owner, "web", Rights::default().call(&["pane.*"])).await;
+        let web = participant(&server, &token, "web").await;
+        let info: PaneInfo = call(
+            &web,
+            "pane.create",
+            &CreateRequest {
+                cols: 80,
+                rows: 24,
+                profile: "demo".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("pane.create");
+        assert_eq!(
+            (
+                info.created_by.as_str(),
+                info.profile.as_str(),
+                info.sandboxed
+            ),
+            ("token:web", "demo", false)
+        );
+        raw(&web, &info.pane_id, "echo before-reload\n")
+            .await
+            .unwrap();
+        wait_text(&web, &info.pane_id, |lines| {
+            lines.iter().any(|line| line == "before-reload")
+        })
+        .await;
+
+        server.reload().await;
+        server
+            .wait_logged("pane provider took over 1 pane(s) after a reload")
+            .await;
+        drop((owner, web));
+        let owner = server.owner().await;
+        let after = wait_instance(&server, &owner, "panes", "up again", |info| {
+            info.state == "up"
+        })
+        .await;
+        assert_eq!(after.pid, provider.pid, "the provider kept its process");
+        let panes = list(&owner).await;
+        assert_eq!(panes.len(), 1);
+        let pane = &panes[0];
+        assert_eq!(pane.pane_id, info.pane_id);
+        assert_eq!(pane.pid, info.pid);
+        assert_eq!(
+            (
+                pane.created_by.as_str(),
+                pane.profile.as_str(),
+                pane.sandboxed
+            ),
+            ("token:web", "demo", false)
+        );
+        // The shell runs on, its screen kept, and takes input.
+        wait_text(&owner, &info.pane_id, |lines| {
+            lines.iter().any(|line| line == "before-reload")
+        })
+        .await;
+        raw(&owner, &info.pane_id, "echo after-reload\n")
+            .await
+            .unwrap();
+        wait_text(&owner, &info.pane_id, |lines| {
+            lines.iter().any(|line| line == "after-reload")
+        })
+        .await;
+    }
+
+    /// A pane provider whose successor cannot resume (its check fails) does not exec:
+    /// it says `Hello` again with the old code and keeps its panes.
+    #[cfg(feature = "failpoints")]
+    #[tokio::test]
+    async fn a_pane_provider_whose_successor_fails_its_check_keeps_its_panes() {
+        let server = start("panes-resume=error");
+        let owner = server.owner().await;
+        let provider = wait_up(&server, &owner, "panes").await;
+        let info: PaneInfo = call(
+            &owner,
+            "pane.create",
+            &CreateRequest {
+                cols: 80,
+                rows: 24,
+                profile: "demo".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("pane.create");
+
+        server.reload().await;
+        server
+            .wait_logged("not reloading: the new executable could not resume")
+            .await;
+        drop(owner);
+        let owner = server.owner().await;
+        let after = wait_instance(&server, &owner, "panes", "up again", |info| {
+            info.state == "up"
+        })
+        .await;
+        assert_eq!(after.pid, provider.pid);
+        let panes = list(&owner).await;
+        assert_eq!(panes.len(), 1);
+        assert_eq!(
+            (panes[0].pane_id.as_str(), panes[0].profile.as_str()),
+            (info.pane_id.as_str(), "demo")
+        );
+        raw(&owner, &info.pane_id, "echo still-here\n")
+            .await
+            .unwrap();
+        wait_text(&owner, &info.pane_id, |lines| {
+            lines.iter().any(|line| line == "still-here")
+        })
+        .await;
+    }
 }

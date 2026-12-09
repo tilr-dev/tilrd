@@ -23,9 +23,11 @@ existing pane tests stay green at each step.
 
 ## 4. The pane provider
 
-- [ ] 4.1 `tilr-panes`: the pane host taken from `supervisor.rs` (pane table, starting panes, pane link, frames, input acknowledgements, viewers, close, exits) as its own actor; `tilrd panes` connects with the Rust client and provides `pane.*` and `pane.output`, emits the pane events (handlers taken from `bus/core/panes.rs` and `profiles.rs`, pane rights through `bus.authorize`); pane environment from `TILR_PANES_ENV`; OSC 52 copies through `clipboard.offer`; `metrics.text`
-- [ ] 4.2 Its own reload (D3): told `reloading`, check, exec with fd 3, pane pipes and `panes-state 1` (`created_by`, `profile`, `sandboxed`), `Hello` again, pane processes reloaded
-- [ ] 4.3 Run against it with `[namespaces] pane = "panes"` and the instance configured by hand: the bus pane tests (`bus_terminal::*` pane cases, `profiles::*` on the bus, the pane rights tests) pass against it while `tilr.v1` still uses the core's panes
+- [x] 4.1 `tilr-panes`: the pane host taken from `supervisor.rs` (pane table, starting panes, pane link, frames, input acknowledgements, viewers, close, exits) as its own actor; `tilrd panes` connects with the Rust client and provides `pane.*` and `pane.output`, emits the pane events (handlers taken from `bus/core/panes.rs` and `profiles.rs`, pane rights through `bus.authorize`); pane environment from `TILR_PANES_ENV`; OSC 52 copies through `clipboard.offer`; `metrics.text`
+- [x] 4.2 Its own reload (D3): told `reloading`, check, exec with fd 3, pane pipes and `panes-state 1` (`created_by`, `profile`, `sandboxed`), `Hello` again, pane processes reloaded
+- [x] 4.3 Run against it with `[namespaces] pane = "panes"` and the instance configured by hand: the bus pane tests (`bus_terminal::*` pane cases, `profiles::*` on the bus, the pane rights tests) pass against it while `tilr.v1` still uses the core's panes
+  - The harness configures it with `BusOptions::pane_provider`, or for every server whose `bus.toml` has no `[namespaces]` with `TILR_TEST_PANE_PROVIDER=1`: `bus_terminal`, `profiles`, `bus_acl` then pass but for what step 5 changes (a `tilr.v1` client does not see the provider's panes; events come `from` `instance:panes` and `bus.methods` lists it as the provider; the instance `panes` in listings and the audit of `pane.*` emits; `clipboard.offer` and the pane environment are the core's in 5.1/5.2) and the macOS exec baseline
+  - In the default run: `bus_terminal::pane_provider::the_pane_provider_serves_the_panes_and_their_events`, `reload::pane_provider::a_pane_keeps_its_creator_and_profile_across_a_reload_of_the_pane_provider`, `reload::pane_provider::a_pane_provider_whose_successor_fails_its_check_keeps_its_panes`
 
 ## 5. The switch
 

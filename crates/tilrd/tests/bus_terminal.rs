@@ -2995,3 +2995,74 @@ mod services {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// panes-out-of-core: the pane provider (`tilrd panes`) configured by hand
+// ---------------------------------------------------------------------------
+
+mod pane_provider {
+    use super::*;
+    use common::bus_rights::{Rights, mint, participant};
+
+    /// The next event of `events` with `subject`.
+    async fn next_of(events: &mut tilr_bus::Subscription, subject: &str) -> tilr_bus::Event {
+        loop {
+            let event = tokio::time::timeout(TIMEOUT, events.next())
+                .await
+                .unwrap_or_else(|_| panic!("no {subject} in time"))
+                .expect("the subscription ended");
+            if event.subject == subject {
+                return event;
+            }
+        }
+    }
+
+    /// With `[namespaces] pane = "panes"` and the instance `panes` running `tilrd
+    /// panes`, the pane provider serves `pane.*` to a caller it asks the broker
+    /// about (`bus.authorize`): the pane is the caller's, its events come from the
+    /// provider scoped to the pane and owned by its creator, it is read, watched and
+    /// counted in `metrics.text`.
+    #[tokio::test]
+    async fn the_pane_provider_serves_the_panes_and_their_events() {
+        let server = BusServer::start(BusOptions {
+            pane_provider: true,
+            ..Default::default()
+        });
+        let owner = server.owner().await;
+        let mut events = owner.subscribe("pane.*").await.unwrap();
+        let (token, _) = mint(&owner, "web", Rights::default().call(&["pane.*"])).await;
+        let web = participant(&server, &token, "web").await;
+        let info = create(&web, 80, 24, sh("echo hello; read a; exit 5")).await;
+        assert_eq!(info.created_by, "token:web");
+
+        let created = next_of(&mut events, "pane.created").await;
+        assert_eq!(created.from, "instance:panes");
+        assert_eq!(created.scope, format!("pane:{}", info.pane_id));
+        assert_eq!(created.scope_owner, "token:web");
+        assert_eq!(list(&web).await.len(), 1);
+        assert_eq!(list(&owner).await.len(), 1);
+        wait_text(&web, &info.pane_id, |lines| {
+            lines.first().is_some_and(|line| line == "hello")
+        })
+        .await;
+        let mut watching = Watching::open(&web, &info.pane_id).await.unwrap();
+        let first = watching.next_frame().await.unwrap().unwrap();
+        assert!(first.full, "the first chunk is a full frame");
+
+        let metrics = owner
+            .call("metrics.text", Bytes::new(), CallOptions::default())
+            .await
+            .unwrap();
+        let text = String::from_utf8(metrics.payload.to_vec()).unwrap();
+        assert!(text.lines().any(|line| line == "tilrd_panes 1"), "{text}");
+
+        raw(&web, &info.pane_id, "\n").await.unwrap();
+        let exited = next_of(&mut events, "pane.exited").await;
+        let exited = PaneExited::decode(exited.payload).unwrap();
+        assert_eq!(
+            (exited.pane_id.as_str(), exited.exit_code),
+            (info.pane_id.as_str(), 5)
+        );
+        assert!(list(&owner).await.is_empty());
+    }
+}

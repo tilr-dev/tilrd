@@ -66,18 +66,23 @@ pub const STATE_FORMAT: u32 = 3;
 /// process would misread. Kept here, with the supervisor's, because
 /// `state-formats` prints both.
 pub const PANE_STATE_FORMAT: u32 = 3;
+/// Version of what a reloading pane provider (`tilrd panes`) leaves its
+/// successor (`PanesState`). Raise it with any change an older or newer pane
+/// provider would misread.
+pub const PANES_STATE_FORMAT: u32 = 1;
 
 /// What `tilrd state-formats` prints: the versions of the state files
 /// this executable reads, one `name version` per line.
 pub fn formats() -> String {
     format!(
-        "{SUPERVISOR_STATE} {STATE_FORMAT}\n{PANE_STATE} {}\n{UNIX_SOCKET} 1\n{RELOAD_CHECK} 1\n",
-        PANE_STATE_FORMAT
+        "{SUPERVISOR_STATE} {STATE_FORMAT}\n{PANE_STATE} {}\n{PANES_STATE} {}\n{UNIX_SOCKET} 1\n{RELOAD_CHECK} 1\n",
+        PANE_STATE_FORMAT, PANES_STATE_FORMAT
     )
 }
 
 const SUPERVISOR_STATE: &str = "supervisor-state";
 const PANE_STATE: &str = "pane-state";
+const PANES_STATE: &str = "panes-state";
 /// Said by an executable that takes over the Unix socket for local clients
 /// (`SupervisorState.local_*`). One that does not say it would ignore those
 /// fields and leave the socket file with nobody serving it: a server that
@@ -101,6 +106,7 @@ fn check_formats(printed: &str) -> Result<bool> {
     for (name, written) in [
         (SUPERVISOR_STATE, STATE_FORMAT),
         (PANE_STATE, PANE_STATE_FORMAT),
+        (PANES_STATE, PANES_STATE_FORMAT),
     ] {
         let read: u32 = printed
             .lines()
@@ -862,7 +868,11 @@ pub fn decode_state(bytes: &[u8]) -> Result<SupervisorState> {
 /// moments, so a file this old belongs to no reload under way.
 pub fn sweep_stale() {
     let runtime_dir = paths::runtime_dir();
-    for (dir, prefix) in [(runtime_dir, "server-"), (pane_state_dir(), "")] {
+    for (dir, prefix) in [
+        (runtime_dir.clone(), "server-"),
+        (runtime_dir, "panes-"),
+        (pane_state_dir(), ""),
+    ] {
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
@@ -1134,6 +1144,11 @@ mod tests {
                 "no pane state",
                 with(&format!("{PANE_STATE} {pane_written}\n"), ""),
                 "does not say which pane-state format it reads".to_string(),
+            ),
+            (
+                "no pane provider state",
+                with(&format!("{PANES_STATE} {PANES_STATE_FORMAT}\n"), ""),
+                "does not say which panes-state format it reads".to_string(),
             ),
             (
                 "a format that is not a number",

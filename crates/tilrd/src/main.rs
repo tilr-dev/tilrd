@@ -153,6 +153,10 @@ enum Command {
     /// Internal: per-pane process started by the supervisor.
     #[command(hide = true)]
     Pane(pane::Args),
+    /// Internal: the pane provider, an instance of the bus (`bus.toml`) that
+    /// holds the namespace `pane` and runs the pane processes.
+    #[command(hide = true)]
+    Panes,
     /// Internal: print the versions of the reload state this executable
     /// reads. A running server asks before reloading into it. Kept for the
     /// Tilr app; see the daemon-lifecycle spec.
@@ -296,6 +300,10 @@ fn main() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
     match cli.command {
         Some(Command::Pane(args)) => pane::run(args)?,
+        Some(Command::Panes) => {
+            pane_provider_dirs(cli.config.as_deref())?;
+            tilr_panes::provider::run()?
+        }
         Some(Command::Reload) => reload_request::request(exe)?,
         Some(Command::StateFormats) => print!("{}", reload::formats()),
         Some(Command::Ps {
@@ -398,6 +406,17 @@ fn server_options(cli: Cli) -> anyhow::Result<supervisor::Options> {
     })
 }
 
+/// Where the pane provider finds the profiles and puts what its sandboxes need:
+/// where the server would, from the same configuration file.
+fn pane_provider_dirs(config_file: Option<&Path>) -> anyhow::Result<()> {
+    let config = config::load(config_file)?;
+    if let Some(dir) = config::profiles_dir(config_file, &config)? {
+        profile::set_dir(dir);
+    }
+    sandbox::set_server_dirs(config_file, profile::dir());
+    Ok(())
+}
+
 /// The check child of a reload (see [`reload`]): take the command line and
 /// the configuration as the successor will, and resume from the copy of the
 /// state at `state` up to where the successor would take over.
@@ -413,7 +432,10 @@ fn check_resume(state: &Path) -> anyhow::Result<()> {
     match cli.command {
         None => supervisor::check(&server_options(cli)?, state),
         Some(Command::Pane(args)) => pane::check(&args, state),
-        Some(_) => anyhow::bail!("not the command line of a server or a pane process"),
+        Some(Command::Panes) => tilr_panes::provider::check(state),
+        Some(_) => {
+            anyhow::bail!("not the command line of a server, a pane process or the pane provider")
+        }
     }
 }
 

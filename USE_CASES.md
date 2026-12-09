@@ -412,6 +412,8 @@ state format; platforms other than `linux-aarch64`.
 | † The supervisor's exec fails in `execvp` (failpoint `reload-exec-missing`), then its stderr reader goes away: the next log line does not end it (SIGPIPE ignored again), the same connection, pane and shell | `a_broken_pipe_after_a_failed_exec_does_not_kill_the_server` |
 | † SIGUSR1 every 20 ms for 3 seconds across reloads, followed by an exec-fenced sentinel: keep the same pid and shell | `a_storm_of_reload_signals_costs_no_shell` |
 | † 150 acknowledged SIGUSR1 signals during paused successor restoration: wait for the queued reload, keeping the same pid and shell | `signals_during_restoration_wait_for_the_queued_reload` |
+| The pane provider reloads after the server: same process, the pane's shell and screen kept, its creator and profile too | `reload::pane_provider::a_pane_keeps_its_creator_and_profile_across_a_reload_of_the_pane_provider` |
+| † The pane provider's successor fails its check (failpoint `panes-resume`): no exec, `Hello` again with the old code, the pane kept | `reload::pane_provider::a_pane_provider_whose_successor_fails_its_check_keeps_its_panes` |
 
 ## Clipboard — `tests/clipboard.rs`
 
@@ -861,6 +863,9 @@ Helpers: `tests/common/bus_panes.rs`.
 | Unit: the pane messages map to proto3 JSON and back | `json::tests::pane_messages_map_to_proto3_json_and_back` |
 | Unit: the screen reads as text with its history, cursor and title (`crates/tilr-screen`) | `ghostty::tests::the_screen_reads_as_text_with_its_history` |
 | Unit: the text of a screen is bounded: history past the bound left out, a viewport over it an error (`crates/tilr-screen`) | `ghostty::tests::the_text_of_a_screen_is_bounded` |
+| The pane provider (`tilrd panes`, configured by hand with `[namespaces] pane = "panes"`) serves a token's pane: created by it, `pane.created` from `instance:panes` scoped to the pane and owned by its creator, listed, read, watched, counted in `metrics.text`, `pane.exited` with its code | `bus_terminal::pane_provider::the_pane_provider_serves_the_panes_and_their_events` |
+| Unit: the pane provider's pane environment (`TILR_PANES_ENV`) is NUL-separated `NAME=VALUE` and names the agent directory | `provider::tests::the_pane_environment_is_nul_separated_and_names_the_agent_directory` |
+| Unit: the pane provider's `metrics.text` keeps the server's pane family names | `provider::metrics::tests::the_pane_families_keep_the_servers_names` |
 
 ## The bus's bounds — `tests/bus.rs`
 

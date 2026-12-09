@@ -36,6 +36,32 @@ pub struct BusOptions {
     pub failpoints: String,
     /// More environment of the server.
     pub env: Vec<(String, String)>,
+    /// Serve the panes by the pane provider (`tilrd panes`) configured by hand in
+    /// `bus.toml` ([`pane_provider_toml`]), and wait until it is up. Also with
+    /// `TILR_TEST_PANE_PROVIDER=1` in the tests' environment, for every server
+    /// whose `bus.toml` names no `[namespaces]` (the existing pane tests run
+    /// against the provider so).
+    pub pane_provider: bool,
+}
+
+/// `bus.toml` of the pane provider configured by hand (panes-out-of-core step 4):
+/// the module `tilr-panes` running `tilrd panes`, its instance `panes` with the
+/// rights it needs, and `[namespaces] pane = "panes"`.
+pub fn pane_provider_toml() -> String {
+    let tilrd = env!("CARGO_BIN_EXE_tilrd");
+    format!(
+        "[modules.tilr-panes]\ncommand = [{tilrd:?}, \"panes\"]\n\
+         [instances.panes]\nmodule = \"tilr-panes\"\n\
+         [instances.panes.rights]\nprovide = [\"pane.*\", \"metrics.text\"]\n\
+         emit = [\"pane.*\"]\ncall = [\"bus.authorize\", \"clipboard.offer\"]\n\
+         subscribe = [\"bus.connection_ended\"]\n\
+         [namespaces]\npane = \"panes\"\n"
+    )
+}
+
+/// Whether the tests' environment asks every server for the pane provider.
+fn pane_provider_by_env() -> bool {
+    std::env::var_os("TILR_TEST_PANE_PROVIDER").is_some_and(|value| value == "1")
 }
 
 /// A running server, for bus tests; derefs to the `tilr.v1` harness's [`Server`].
@@ -88,8 +114,32 @@ impl BusServer {
         let dir = Server::scratch_dir();
         let config = dir.join("config");
         std::fs::create_dir_all(&config).unwrap();
-        if let Some(text) = &options.bus_toml {
+        let own_namespaces = options
+            .bus_toml
+            .as_deref()
+            .is_some_and(|text| text.contains("[namespaces]"));
+        let provider = options.pane_provider || pane_provider_by_env() && !own_namespaces;
+        let bus_toml = match (&options.bus_toml, provider) {
+            (text, true) => Some(format!(
+                "{}\n{}",
+                text.as_deref().unwrap_or_default(),
+                pane_provider_toml()
+            )),
+            (text, false) => text.clone(),
+        };
+        if let Some(text) = &bus_toml {
             std::fs::write(config.join("bus.toml"), text).unwrap();
+        }
+        // A server given a configuration directory of its own reads `bus.toml` there.
+        if provider
+            && let Some((_, own)) = options
+                .env
+                .iter()
+                .find(|(name, _)| name == "TILR_CONFIG_DIR")
+        {
+            let own = Path::new(own).join("bus.toml");
+            let text = std::fs::read_to_string(&own).unwrap_or_default();
+            std::fs::write(own, format!("{text}\n{}", pane_provider_toml())).unwrap();
         }
         if let Some(text) = &options.server_toml {
             std::fs::write(config.join("server.toml"), text).unwrap();
@@ -115,6 +165,9 @@ impl BusServer {
             "no Unix socket at {}",
             bus.socket().display()
         );
+        if provider {
+            bus.wait_logged_blocking("instance panes is up");
+        }
         bus
     }
 

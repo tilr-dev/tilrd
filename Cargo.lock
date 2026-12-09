@@ -1944,6 +1944,7 @@ dependencies = [
  "prost",
  "serde",
  "serde_json",
+ "sha2",
  "tilr-bus",
  "tilr-proto",
  "tilr-screen",
