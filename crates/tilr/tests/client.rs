@@ -2248,6 +2248,77 @@ fn deploy_restores_service_configuration_when_the_manager_refuses_it() {
 }
 
 #[test]
+fn deploy_launchd_rollback_boots_out_only_a_newly_registered_agent() {
+    for (outcome, error, expected_registration) in [
+        ("refused", "foreign plist", Some("previous")),
+        ("standalone", "token failed", Some("previous")),
+        ("bootstrapped", "token failed", None),
+    ] {
+        let machine = Machine::new();
+        let bin = deploy_ssh(&machine, deploy_uname());
+        // Only the remote installer needs to take the Darwin branch.
+        executable_script(&bin.join("uname"), "#!/bin/sh\necho Darwin\n");
+        let config = machine.dir.join("Library/LaunchAgents/sh.tilr.tilrd.plist");
+        let registration = machine.dir.join("launchd.registration");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, b"previous plist").unwrap();
+        std::fs::write(&registration, b"previous").unwrap();
+        executable_script(
+            &bin.join("launchctl"),
+            r#"#!/bin/sh
+case "$1" in
+    print)
+        [ -e "$HOME/launchd.registration" ] || exit 1
+        echo 'state = waiting';;
+    bootout) rm "$HOME/launchd.registration";;
+    *) exit 1;;
+esac
+"#,
+        );
+        let client = br#"#!/bin/sh
+case "$1" in
+    --version) echo 'tilr 9.9.9';;
+    service)
+        path="$HOME/Library/LaunchAgents/sh.tilr.tilrd.plist"
+        case "$INSTALL_OUTCOME" in
+            refused) echo 'foreign plist' >&2; exit 1;;
+            standalone)
+                echo changed > "$path"
+                echo "tilr: installed $path: tilrd starts at login (launchd); one runs already";;
+            bootstrapped)
+                echo changed > "$path"
+                printf replacement > "$HOME/launchd.registration"
+                echo "tilr: installed $path: tilrd starts at login and again if it fails (launchd); its log is log";;
+        esac;;
+    token) echo 'token failed' >&2; exit 1;;
+    *) exit 1;;
+esac
+"#;
+        let archive = deploy_archive(&machine, client, b"#!/bin/sh\necho 'tilrd 9.9.9'\n");
+        let output = machine
+            .command(&[
+                "deploy",
+                "--service",
+                "--archive",
+                archive.to_str().unwrap(),
+                "user@host",
+            ])
+            .env("INSTALL_OUTCOME", outcome)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(error));
+        assert_eq!(std::fs::read(&config).unwrap(), b"previous plist");
+        if let Some(expected) = expected_registration {
+            assert_eq!(std::fs::read_to_string(&registration).unwrap(), expected);
+        } else {
+            assert!(!registration.exists());
+        }
+    }
+}
+
+#[test]
 #[cfg(target_os = "linux")]
 fn deploy_rolls_back_service_start_when_token_fails() {
     for already_running in [false, true] {

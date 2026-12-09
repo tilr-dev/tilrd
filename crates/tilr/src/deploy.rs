@@ -171,6 +171,7 @@ service_kind=
 service_enabled=
 service_active=
 launch_job=
+launch_registered=
 linger_before=
 cron_before=
 cron_saved=
@@ -223,7 +224,14 @@ restore_service() {
   if [ -z "$service_active" ]; then
     case "$service_kind" in
       systemd) systemctl --user stop tilr.service >&2 || : ;;
-      launchd) launchctl bootout "$launch_job" >/dev/null 2>&1 || : ;;
+      launchd)
+        # A registered but idle agent can survive a refused install untouched.
+        # Only a successful bootstrap identifies its replacement.
+        if [ -z "$launch_registered" ] ||
+          grep -Fq ': tilrd starts at login and again if it fails (launchd);' "$tmp/service.out"; then
+          launchctl bootout "$launch_job" >/dev/null 2>&1 || :
+        fi
+        ;;
     esac
   fi
   # The cron fallback reports when it started a standalone daemon.
@@ -307,8 +315,11 @@ if [ -n '@SERVICE@' ]; then
       service_kind=launchd
       service_path="$HOME/Library/LaunchAgents/sh.tilr.tilrd.plist"
       launch_job="gui/$(id -u)/sh.tilr.tilrd"
-      if launchctl print "$launch_job" 2>/dev/null | grep -Eq '^[[:space:]]*pid = [1-9][0-9]*$'; then
-        service_active=1
+      if launch_status=$(launchctl print "$launch_job" 2>/dev/null); then
+        launch_registered=1
+        if printf '%s\n' "$launch_status" | grep -Eq '^[[:space:]]*pid = [1-9][0-9]*$'; then
+          service_active=1
+        fi
       fi
       ;;
     *)
