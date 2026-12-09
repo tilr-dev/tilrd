@@ -1780,7 +1780,7 @@ impl Supervisor {
             // a frame, rather than left waiting for it.
             Event::Exec(exec::Output::Stuck { client }) => self.drop_stuck(client),
             Event::Host { request, reply } if request.name == host::CLIPBOARD_WRITE => {
-                let _ = reply.send(self.on_shim_copy(&request.pane_id, request.copy_id));
+                self.on_shim_copy(&request.pane_id, request.copy_id, reply);
             }
             Event::Host { request, reply } => {
                 let _ = reply.send(self.on_host_event(request));
@@ -2457,40 +2457,79 @@ impl Supervisor {
     }
 
     /// The server's `xclip` or `wl-copy` in a pane put a copy in the store:
-    /// it goes to the clients watching the pane. Returns how many those are.
-    fn on_shim_copy(&mut self, named: &str, copy_id: Option<u64>) -> Result<usize, String> {
-        let pane_id = named
-            .parse::<PaneId>()
-            .ok()
-            .filter(|id| self.forwarding.known.contains_key(id));
-        let Some(clipboard) = &self.clipboard else {
-            return Err("the clipboard is turned off on this server".into());
-        };
-        let Some(pane_id) = pane_id else {
-            return Err(format!("no such pane: {named}"));
+    /// it goes to the clients watching the pane; `reply` gets how many those
+    /// are. A pane the core has not heard of yet (just created) is asked of
+    /// the holder of `pane` first: the copy stays in the store meanwhile, and a
+    /// pane the holder does not have is refused as before.
+    fn on_shim_copy(
+        &mut self,
+        named: &str,
+        copy_id: Option<u64>,
+        reply: tokio::sync::oneshot::Sender<Result<usize, String>>,
+    ) {
+        if self.clipboard.is_none() {
+            let _ = reply.send(Err("the clipboard is turned off on this server".into()));
+            return;
+        }
+        let no_such_pane = format!("no such pane: {named}");
+        let Ok(pane_id) = named.parse::<PaneId>() else {
+            let _ = reply.send(Err(no_such_pane));
+            return;
         };
         let Some(copy_id) = copy_id else {
-            return Err("clipboard-write needs the copy_id of the copy".into());
+            let _ = reply.send(Err("clipboard-write needs the copy_id of the copy".into()));
+            return;
+        };
+        if let Some(creator) = self.forwarding.known.get(&pane_id).cloned() {
+            let _ = reply.send(self.shim_copy(pane_id, creator, copy_id));
+            return;
+        }
+        let Some(asking) = bus::forward::ask_creator(self, pane_id) else {
+            let _ = reply.send(Err(no_such_pane));
+            return;
+        };
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            let creator = asking.await;
+            let _ = events.send(Event::Core(bus::CoreCmd::With(Box::new(move |s| {
+                let answer = match creator {
+                    Some(creator) => s.shim_copy(pane_id, creator, copy_id),
+                    None => {
+                        tracing::info!(pane = %pane_id, "clipboard: a copy for a pane the holder of pane does not have was dropped");
+                        Err(no_such_pane)
+                    }
+                };
+                let _ = reply.send(answer);
+            }))));
+        });
+    }
+
+    /// Copy `copy_id` of the store, made in `pane_id` created by `creator`.
+    fn shim_copy(
+        &mut self,
+        pane_id: PaneId,
+        creator: String,
+        copy_id: u64,
+    ) -> Result<usize, String> {
+        let Some(clipboard) = &self.clipboard else {
+            return Err("the clipboard is turned off on this server".into());
         };
         let Some(content) = clipboard.take_copied(copy_id)? else {
             // Replaced (or expired) before the server heard of it: what
             // replaced it goes its own way.
             return Ok(0);
         };
-        Ok(self.send_copy(pane_id, content.mime, content.data.into()))
+        Ok(self.send_copy(pane_id, creator, content.mime, content.data.into()))
     }
 
-    /// Send a copy made in `pane_id` to each client watching it that takes
-    /// copies, in chunks on its bulk lane, ending a copy still being sent to
-    /// it. Returns how many clients it goes to.
-    fn send_copy(&mut self, pane_id: PaneId, mime: String, data: Bytes) -> usize {
-        if !self.forwarding.known.contains_key(&pane_id) {
-            return 0;
-        }
+    /// Send a copy made in `pane_id` (created by `creator`) to each client
+    /// watching it that takes copies, in chunks on its bulk lane, ending a copy
+    /// still being sent to it. Returns how many clients it goes to.
+    fn send_copy(&mut self, pane_id: PaneId, creator: String, mime: String, data: Bytes) -> usize {
         self.last_copy += 1;
         let transfer_id = self.last_copy;
         // Hook of `bus-core-services`: `pane.copied` and `clipboard.get`.
-        bus::core::clipboard::copied(self, pane_id, transfer_id, &mime, &data);
+        bus::core::clipboard::copied(self, pane_id, creator, transfer_id, &mime, &data);
         self.copy_to_watchers(pane_id, transfer_id, mime, data)
     }
 

@@ -135,6 +135,8 @@ pub(crate) struct Table {
     pub(crate) watching: HashMap<PaneId, HashSet<ClientId>>,
     /// [`start_watcher`] ran.
     watcher: bool,
+    /// Copies waiting for [`ask_creator`].
+    asking: usize,
     /// The pane sizes of the last `pane.list`, published once its `PaneList`
     /// is queued to the clients: a resized pane's frame goes after it.
     listed: tokio::sync::watch::Sender<Sizes>,
@@ -146,6 +148,7 @@ impl Default for Table {
             known: HashMap::new(),
             watching: HashMap::new(),
             watcher: false,
+            asking: 0,
             listed: tokio::sync::watch::Sender::new(Sizes::new()),
         }
     }
@@ -444,6 +447,47 @@ pub(crate) async fn metrics_of_instances(
 /// How long `/metrics` waits for each answer of an instance, below the
 /// scrape's own limit.
 const METRICS_ASK: Duration = Duration::from_secs(2);
+
+/// The creator of the holder's pane `pane_id`, which the core has not heard of
+/// yet (a copy of the clipboard shims made right after the pane started): asked
+/// with `pane.list`, within [`CREATOR_ASK`]; `None` if the holder does not list
+/// it. `None` here: nobody to ask, or [`CREATOR_ASKS`] asks run already.
+pub(crate) fn ask_creator(
+    s: &mut Supervisor,
+    pane_id: PaneId,
+) -> Option<impl Future<Output = Option<String>> + Send + 'static> {
+    if !on(s) || s.forwarding.asking >= CREATOR_ASKS {
+        return None;
+    }
+    let broker = s.bus.broker().cloned()?;
+    s.forwarding.asking += 1;
+    let events = s.events.clone();
+    Some(async move {
+        let named = pane_id.to_string();
+        let asked = async {
+            let (bus, _) = connect(&broker, "", "tilrd", "").await.ok()?;
+            let reply = list_reply(&bus, None).await.ok()?;
+            reply
+                .panes
+                .into_iter()
+                .find(|info| info.pane_id == named)
+                .map(|info| info.created_by)
+        };
+        let creator = tokio::time::timeout(CREATOR_ASK, asked)
+            .await
+            .ok()
+            .flatten();
+        let _ = events.send(Event::Core(super::CoreCmd::With(Box::new(|s| {
+            s.forwarding.asking -= 1;
+        }))));
+        creator
+    })
+}
+
+/// How long a copy waits for the holder to say who created its pane.
+const CREATOR_ASK: Duration = Duration::from_secs(2);
+/// At most this many copies wait for that at once; another is refused.
+const CREATOR_ASKS: usize = 64;
 
 /// The method whose text `/metrics` appends (D8).
 const METRICS_TEXT: &str = "metrics.text";

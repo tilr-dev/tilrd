@@ -1280,7 +1280,8 @@ An OSC 52 copy is the pane provider's to hand over: it offers it to the clipboar
 `clipboard.offer`, naming the pane's creator, and the server keeps it and tells it as above
 only with the clipboard on and within `--clipboard-max` (over it: `bad_request` and the log
 line of a copy over the limit). A copy from `xclip`/`wl-copy` comes to the server directly,
-which takes the pane's creator from `pane.list`.
+which takes the pane's creator from `pane.list` (asked then, within 2 s, for a pane it has
+not listed yet; a pane the pane provider does not list is refused).
 
 `host.open` (for `tilr edit` and `tilr open` in a pane) and the SSH agent
 (`ssh_agent.request`, `ssh_agent.close`) are still served by `tilr.v1` only: they are

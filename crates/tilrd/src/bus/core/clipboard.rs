@@ -19,7 +19,8 @@
 //! `pane`): kept and told as above, with the pane's creator as the event's owner;
 //! `clipboard.get` then checks access to the pane with that creator. A copy of the
 //! clipboard shims names its pane only: its creator is the one the core read with
-//! `pane.list` (`forward::Table::known`).
+//! `pane.list` (`forward::Table::known`), or, for a pane the core has not heard
+//! of yet, the one `pane.list` says when the copy comes (`forward::ask_creator`).
 
 use bytes::Bytes;
 use prost::Message;
@@ -75,20 +76,18 @@ struct Offer {
 }
 
 /// Hook of `bus-core-services` (`Supervisor::send_copy`): a copy made in
-/// `pane_id`, `transfer_id` larger than those before. Kept for
-/// `clipboard.get` and told as `pane.copied`, with scope `pane:<id>` and owned by
-/// the pane's creator.
+/// `pane_id` created by `creator`, `transfer_id` larger than those before. Kept
+/// for `clipboard.get` and told as `pane.copied`, with scope `pane:<id>` and
+/// owned by the pane's creator.
 pub(crate) fn copied(
     s: &mut Supervisor,
     pane_id: PaneId,
+    creator: String,
     transfer_id: u64,
     mime: &str,
     data: &Bytes,
 ) {
     let Some(broker) = s.bus.broker().cloned() else {
-        return;
-    };
-    let Some(creator) = s.forwarding.known.get(&pane_id).cloned() else {
         return;
     };
     let event = Copied {

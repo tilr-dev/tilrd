@@ -283,9 +283,9 @@ A copy made in a pane SHALL emit `pane.copied {pane_id, transfer_id, mime, total
 
 ### Requirement: The pane provider offers a pane's copies to the core
 **ID**: bus-terminal-the-pane-provider-offers-a-panes-copies-to-the-core
-The pane provider SHALL hand an OSC 52 copy to the clipboard with `clipboard.offer {offer_id, pane_id, creator, mime, total_size, data, last}`, one call per chunk, answered with the `transfer_id` on the `last`; `clipboard.offer` from anyone but the holder of `pane` SHALL be `denied`. A copy of the clipboard shims SHALL be owned by the pane's creator as the server read it with `pane.list`.
+The pane provider SHALL hand an OSC 52 copy to the clipboard with `clipboard.offer {offer_id, pane_id, creator, mime, total_size, data, last}`, one call per chunk, answered with the `transfer_id` on the `last`; `clipboard.offer` from anyone but the holder of `pane` SHALL be `denied`. A shim copy SHALL be owned by the pane's creator as `pane.list` says, asked when the copy comes if the server has not listed the pane yet; a copy naming a pane not listed SHALL be refused.
 
-**Verified by**: `bus_terminal::pane_provider::a_copy_in_a_pane_of_the_pane_provider_is_offered_to_the_core`, `bus_terminal::pane_provider::a_copy_of_the_clipboard_shims_is_owned_by_the_panes_creator`.
+**Verified by**: `bus_terminal::pane_provider::a_copy_in_a_pane_of_the_pane_provider_is_offered_to_the_core`, `bus_terminal::pane_provider::a_copy_of_the_clipboard_shims_is_owned_by_the_panes_creator`, `bus_terminal::failpoints::a_copy_made_before_the_core_heard_of_its_pane_is_kept`.
 
 #### Scenario: Offered by the pane provider
 - **WHEN** a program prints OSC 52 with `hello` in a pane that `token:web` created
@@ -294,6 +294,10 @@ The pane provider SHALL hand an OSC 52 copy to the clipboard with `clipboard.off
 #### Scenario: A copy of the clipboard shims
 - **WHEN** a program runs `wl-copy shimmed` in a pane that `token:web` created
 - **THEN** `pane.copied` has `scope_owner` `token:web` and `token:web` reads `shimmed` with `clipboard.get`
+
+#### Scenario: A copy before the server listed the pane
+- **WHEN** a program runs `wl-copy` in a pane `token:web` created, before the server heard of the pane, and then `wl-copy` naming a pane id that does not exist
+- **THEN** the first succeeds and `pane.copied` has `scope_owner` `token:web`; the second fails
 
 ### Requirement: The shared clipboard on the bus
 **ID**: bus-terminal-the-shared-clipboard-on-the-bus

@@ -1332,6 +1332,61 @@ mod failpoints {
     use super::*;
     use common::PauseController;
 
+    /// A copy the clipboard shims make in a pane the core has not heard of yet
+    /// (`forward-pane-created` held) is kept, owned by the pane's creator as the
+    /// pane provider lists it; one naming a pane that does not exist is refused.
+    #[tokio::test]
+    async fn a_copy_made_before_the_core_heard_of_its_pane_is_kept() {
+        use common::bus_rights::{Rights, mint, participant};
+        let server = BusServer::start(BusOptions {
+            failpoints: "forward-pane-created=pause".into(),
+            ..Default::default()
+        });
+        let pauses = PauseController::bind(&server.dir);
+        let owner = server.owner().await;
+        let mut events = owner.subscribe("pane.copied").await.unwrap();
+        let (token, _) = mint(
+            &owner,
+            "web",
+            Rights::default().call(&["pane.*", "clipboard.*"]),
+        )
+        .await;
+        let web = participant(&server, &token, "web").await;
+        let info = create_shell(&web).await;
+        let held = pauses.wait("forward-pane-created").await;
+        let typed = |line: &str, done: &'static str| {
+            let (web, pane_id, line) = (&web, info.pane_id.clone(), line.to_owned());
+            async move {
+                raw(web, &pane_id, &line).await.unwrap();
+                wait_text(web, &pane_id, |lines| {
+                    lines.iter().any(|line| line.starts_with(done))
+                })
+                .await
+                .lines
+                .into_iter()
+                .find(|line| line.starts_with(done))
+                .unwrap()
+            }
+        };
+        let early = typed("printf early | wl-copy; echo early rc=$?\n", "early rc=").await;
+        assert_eq!(early, "early rc=0");
+        let event = loop {
+            let event = within(events.next()).await.expect("subscribed");
+            if event.subject == "pane.copied" {
+                break event;
+            }
+        };
+        assert_eq!(event.scope, format!("pane:{}", info.pane_id));
+        assert_eq!(event.scope_owner, "token:web");
+        let planted = typed(
+            "printf planted | TILR_PANE=00000000-0000-0000-0000-000000000001 wl-copy; echo planted rc=$?\n",
+            "planted rc=",
+        )
+        .await;
+        assert_ne!(planted, "planted rc=0");
+        held.release().await;
+    }
+
     /// What each pane call naming `pane_id` is answered: its error's code and
     /// message.
     async fn pane_errors(bus: &Bus, pane_id: &str) -> Vec<(&'static str, (String, String))> {
@@ -3204,26 +3259,24 @@ mod pane_provider {
         .await;
         let web = participant(&server, &token, "web").await;
         let info = create_shell(&web).await;
-        // The shim is refused until the core has heard of the pane (`pane.created`,
-        // then `pane.list`): typed again until it is not.
-        for attempt in 1.. {
-            assert!(attempt <= 50, "wl-copy was refused {attempt} times");
-            let done = format!("try-{attempt} rc=");
-            raw(
-                &web,
-                &info.pane_id,
-                &format!("printf shimmed | wl-copy; echo try-{attempt} rc=$?\n"),
-            )
-            .await
-            .unwrap();
-            let text = wait_text(&web, &info.pane_id, |lines| {
-                lines.iter().any(|line| line.starts_with(&done))
-            })
-            .await;
-            if text.lines.iter().any(|line| *line == format!("{done}0")) {
-                break;
-            }
-        }
+        // Right after the pane started: the core may not have heard of it yet,
+        // and asks the pane provider who created it.
+        raw(
+            &web,
+            &info.pane_id,
+            "printf shimmed | wl-copy; echo copied rc=$?\n",
+        )
+        .await
+        .unwrap();
+        let text = wait_text(&web, &info.pane_id, |lines| {
+            lines.iter().any(|line| line.starts_with("copied rc="))
+        })
+        .await;
+        assert!(
+            text.lines.iter().any(|line| *line == "copied rc=0"),
+            "{:?}",
+            text.lines
+        );
         let event = next_of(&mut events, "pane.copied").await;
         assert_eq!(event.from, "tilrd");
         assert_eq!(event.scope, format!("pane:{}", info.pane_id));
