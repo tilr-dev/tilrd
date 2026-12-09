@@ -1158,7 +1158,9 @@ sends meanwhile wait as before. Without a provider on its way (`autostart = fals
 first restart and is not up since) `HelloAck` goes at once and the pane
 messages are answered with an `Error` carrying the bus refusal (`unavailable: …`) until a holder
 provides `pane.create`; from then on they are forwarded on the same connection (without latency
-marks: `Frame.last_input_seq` stays 0 for that connection). When the pane provider reloads, a call that meets it gone is
+marks: `Frame.last_input_seq` stays 0 for that connection), and the client is first sent the
+holder's panes in a `PaneList` (`request_id` 0): a `Subscribe` refused meanwhile is the
+client's to send again. When the pane provider reloads, a call that meets it gone is
 made again once it is back, and a client's frames go on: its `pane.output` stream is opened
 again and starts with a full frame.
 

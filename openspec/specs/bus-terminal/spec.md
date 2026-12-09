@@ -425,7 +425,7 @@ A `tilr.v1` client's `HelloAck` SHALL wait for the holder of `pane` (at most 30 
 
 #### Scenario: The holder connects later
 - **WHEN** `pane` is held by `token:late-panes`, a `tilr.v1` client is greeted before that participant connects, and it connects
-- **THEN** the client's next `ListPanes` is answered from it, on the same connection
+- **THEN** the client is sent that holder's `PaneList` without asking, and its next `ListPanes` is answered from it, on the same connection
 
 #### Scenario: The provider is on its way back
 - **WHEN** the pane provider was exec'd by its own reload and has not said `Hello` yet, and a `tilr.v1` client says `Hello`

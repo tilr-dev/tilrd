@@ -278,6 +278,18 @@ pub(crate) fn start(
                 }
             }
         };
+        if greeted {
+            // Its panes, as the core pushed a list on a change: it saw none.
+            match list_reply(&bus, None)
+                .await
+                .and_then(|reply| v1_pane_list(&reply, 0))
+            {
+                Ok(list) => {
+                    let _ = send(&to_client, server_message::Msg::PaneList(list)).await;
+                }
+                Err(err) => tracing::warn!(client, "tilr.v1 forwarding: {}", err.message),
+            }
+        }
         let panes = running_panes(&bus).await.unwrap_or_default();
         if !greeted {
             let applied = if client_id.is_empty() {

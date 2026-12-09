@@ -3708,6 +3708,22 @@ async fn a_v1_client_greeted_before_the_holder_of_pane_connects_is_served_once_i
     ))
     .await
     .expect("the holder connects");
+    // The client saw no panes: it is told the holder's without asking.
+    let pushed = client
+        .wait_for(|msg| match msg {
+            tilr_proto::server_message::Msg::PaneList(list) => Some(list.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(pushed.request_id, 0);
+    assert_eq!(
+        pushed
+            .panes
+            .iter()
+            .map(|pane| pane.pane_id.as_str())
+            .collect::<Vec<_>>(),
+        ["late"]
+    );
     let panes = v1_list_or_error(&mut client).await.expect("served now");
     assert_eq!(
         panes

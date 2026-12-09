@@ -129,7 +129,7 @@ real Linux containers with the same FIFO barrier.
 | Unit: the pane provider that declined its own reload ends its callers' sessions as `bus.connection_ended` would, their numbered identities kept as disconnected ones (`crates/tilr-panes/src/provider/serve.rs`) | `provider::serve::tests::sessions_end_when_the_provider_carries_on_after_a_reload` |
 | A tilr.v1 Hello is answered at once when no pane provider runs or is on its way; pane messages are refused unavailable | `bus_terminal::a_v1_hello_is_answered_at_once_when_no_pane_provider_is_on_its_way` |
 | A tilr.v1 Hello is answered at once while the instance holding pane keeps crashing (failed again after its first restart); pane messages are refused unavailable | `bus_terminal::a_v1_hello_is_answered_at_once_while_the_pane_provider_keeps_crashing` |
-| A tilr.v1 client greeted before the holder of pane connects is served by it once it does, without reconnecting | `bus_terminal::a_v1_client_greeted_before_the_holder_of_pane_connects_is_served_once_it_does` |
+| A tilr.v1 client greeted before the holder of pane connects is sent its PaneList unasked and served by it once it does, without reconnecting | `bus_terminal::a_v1_client_greeted_before_the_holder_of_pane_connects_is_served_once_it_does` |
 | A tilr.v1 Hello during the pane provider's own reload waits for it and gets its applied counters | `reload::a_v1_hello_waits_for_the_pane_provider_on_its_way_back` |
 | An unnumbered resize from an anonymous client publishes the new pane dimensions without an input acknowledgement | `input_delivery::anonymous_unnumbered_resize_updates_the_pane_list_without_input_ack` |
 | Numbered input without a stable client id returns an explicit error | `input_delivery::numbered_input_requires_a_stable_client_id` |
