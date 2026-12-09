@@ -564,6 +564,16 @@ A reloading pane provider SHALL exec its successor with `TILR_PANES_RESUME` set 
 - **WHEN** a pane provider starts afresh and `panes-<its pid>.state` exists
 - **THEN** it removes the file and starts with no panes
 
+### Requirement: Stuck panes hold up the pane provider's reload for a bounded time
+**ID**: reload-stuck-panes-hold-up-the-pane-provider-s-reload-for-a-bounded-time
+Before its exec the pane provider SHALL wait for its pane processes to take their queued input within one 5 s deadline for all of them, and SHALL reap the stuck ones it kills within one more 5 s, so that however many are stuck its successor says `Hello` within the server's limit.
+
+**Verified by**: `provider::reload::tests::stuck_panes_are_waited_for_within_one_deadline_together` (`crates/tilr-panes/src/provider/reload.rs`).
+
+#### Scenario: Three stuck panes
+- **WHEN** three pane processes do not take their input during the provider's reload
+- **THEN** the wait for them ends 5 s after it began, not 15 s
+
 ## Notes
 
 - Write-whole state files and the write sweep have no cargo integration test; they are covered by itests UC-064 / UC-065 and by unit tests in `crates/tilrd-common/src/reload.rs` (`a_state_file_is_replaced_whole_and_nothing_else_is_left`, `a_state_file_that_cannot_be_written_leaves_nothing_behind`).

@@ -379,37 +379,55 @@ pub async fn reload(h: &mut Host, events: &mut mpsc::UnboundedReceiver<Event>) -
             event => h.on_event(event).await,
         }
     }
-    // Let each pane process take the input queued for it, then stop writing.
+    // Let each pane process take the input queued for it, then stop writing: all
+    // of them within one DETACH_TIMEOUT, so that however many are stuck the
+    // successor says `Hello` well within the server's limit.
+    let waits: Vec<_> = h
+        .panes
+        .iter_mut()
+        .filter(|(pane_id, _)| detached.contains_key(*pane_id))
+        .map(|(&pane_id, pane)| {
+            pane.to_pane = mpsc::unbounded_channel().0;
+            (pane_id, &mut pane.link.writer)
+        })
+        .collect();
+    let (ids, writers): (Vec<_>, Vec<_>) = waits.into_iter().unzip();
+    let written = each_by(writers, tokio::time::Instant::now() + DETACH_TIMEOUT).await;
     let mut handed_over = Vec::new();
-    for (pane_id, reader) in detached {
-        let Some(pane) = h.panes.get_mut(&pane_id) else {
+    let mut stuck = Vec::new();
+    for (pane_id, written) in ids.into_iter().zip(written) {
+        let Some(reader) = detached.remove(&pane_id) else {
             continue;
         };
-        pane.to_pane = mpsc::unbounded_channel().0;
-        match tokio::time::timeout(DETACH_TIMEOUT, &mut pane.link.writer).await {
-            Ok(Ok(Some(to_pane))) => handed_over.push((pane_id, to_pane, reader)),
-            _ => {
-                tracing::error!(pane = %pane_id, "pane process is stuck, closing it");
-                pane.link.writer.abort();
-                // SAFETY: kill has no memory-safety preconditions.
-                unsafe {
-                    libc::kill(pane.pid as libc::pid_t, libc::SIGKILL);
-                }
-                let mut process = reader.process;
-                if tokio::time::timeout(DETACH_TIMEOUT, process.wait())
-                    .await
-                    .is_err()
-                {
-                    tokio::spawn(async move { process.wait().await });
-                }
-                h.on_event(Event::PaneLinkClosed {
-                    pane_id,
-                    exit_code: None,
-                    error: None,
-                })
-                .await;
+        if let Some(Ok(Some(to_pane))) = written {
+            handed_over.push((pane_id, to_pane, reader));
+            continue;
+        }
+        tracing::error!(pane = %pane_id, "pane process is stuck, closing it");
+        if let Some(pane) = h.panes.get_mut(&pane_id) {
+            pane.link.writer.abort();
+            // SAFETY: kill has no memory-safety preconditions.
+            unsafe {
+                libc::kill(pane.pid as libc::pid_t, libc::SIGKILL);
             }
         }
+        stuck.push((pane_id, reader.process));
+    }
+    // The killed ones are reaped within one more DETACH_TIMEOUT, all together.
+    let reap_by = tokio::time::Instant::now() + DETACH_TIMEOUT;
+    for (pane_id, mut process) in stuck {
+        if tokio::time::timeout_at(reap_by, process.wait())
+            .await
+            .is_err()
+        {
+            tokio::spawn(async move { process.wait().await });
+        }
+        h.on_event(Event::PaneLinkClosed {
+            pane_id,
+            exit_code: None,
+            error: None,
+        })
+        .await;
     }
     // What is queued for the broker goes before the exec.
     h.flush().await;
@@ -433,6 +451,19 @@ pub async fn reload(h: &mut Host, events: &mut mpsc::UnboundedReceiver<Event>) -
         }
     }
     false
+}
+
+/// Wait for each of `waits` up to one `deadline`: what each gave, or `None` for
+/// one not done by then. However many there are, it is over by the deadline.
+async fn each_by<F: std::future::Future + Unpin>(
+    waits: Vec<F>,
+    deadline: tokio::time::Instant,
+) -> Vec<Option<F::Output>> {
+    let mut done = Vec::with_capacity(waits.len());
+    for wait in waits {
+        done.push(tokio::time::timeout_at(deadline, wait).await.ok());
+    }
+    done
 }
 
 /// Exec the executable on disk, leaving it the bus descriptor, the pipes to the
@@ -519,6 +550,21 @@ mod tests {
         let other = std::ffi::OsStr::new("41");
         assert!(take_state_at(&path, Some(other), 42).unwrap().is_none());
         assert!(!path.exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stuck_panes_are_waited_for_within_one_deadline_together() {
+        let start = tokio::time::Instant::now();
+        let waits: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = u8>>>> = vec![
+            Box::pin(std::future::pending()),
+            Box::pin(async { 1 }),
+            Box::pin(std::future::pending()),
+            Box::pin(std::future::pending()),
+        ];
+        let done = each_by(waits, start + DETACH_TIMEOUT).await;
+        assert_eq!(done, [None, Some(1), None, None]);
+        // Three stuck panes cost one DETACH_TIMEOUT, not three.
+        assert_eq!(start.elapsed(), DETACH_TIMEOUT);
     }
 
     #[test]
