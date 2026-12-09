@@ -44,19 +44,11 @@ pub struct BusOptions {
     pub pane_provider: bool,
 }
 
-/// `bus.toml` of the pane provider configured by hand (panes-out-of-core step 4):
-/// the module `tilr-panes` running `tilrd panes`, its instance `panes` with the
-/// rights it needs, and `[namespaces] pane = "panes"`.
+/// `bus.toml` that gives the panes to the built-in pane provider: `[namespaces]
+/// pane = "panes"`, which brings the instance `panes` of the module `tilr-panes`
+/// (`tilrd panes`) with the rights it needs.
 pub fn pane_provider_toml() -> String {
-    let tilrd = env!("CARGO_BIN_EXE_tilrd");
-    format!(
-        "[modules.tilr-panes]\ncommand = [{tilrd:?}, \"panes\"]\n\
-         [instances.panes]\nmodule = \"tilr-panes\"\n\
-         [instances.panes.rights]\nprovide = [\"pane.*\", \"metrics.text\"]\n\
-         emit = [\"pane.*\"]\ncall = [\"bus.authorize\", \"clipboard.offer\"]\n\
-         subscribe = [\"bus.connection_ended\"]\n\
-         [namespaces]\npane = \"panes\"\n"
-    )
+    "[namespaces]\npane = \"panes\"\n".to_owned()
 }
 
 /// Whether the tests' environment asks every server for the pane provider.

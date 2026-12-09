@@ -2925,6 +2925,30 @@ impl BrokerHandle {
         );
     }
 
+    /// [`emit`](Self::emit) with `owner` as the event's `scope_owner`: the identity
+    /// that owns the scoped resource (the creator of the pane a copy was made in).
+    pub fn emit_owned(
+        &self,
+        from: Identity,
+        subject: &str,
+        payload: Bytes,
+        scope: String,
+        owner: String,
+    ) {
+        if !names::valid_subject(subject) {
+            tracing::error!(target: "tilrd::bus", subject, "the core emitted a bad subject");
+            return;
+        }
+        self.deliver(
+            from.to_string(),
+            subject.to_owned(),
+            payload,
+            String::new(),
+            scope,
+            owner,
+        );
+    }
+
     /// Deliver an event to every connection subscribed to it now; one whose lane
     /// lags does not get it (B6), and that is counted.
     fn deliver(

@@ -72,6 +72,9 @@ pub struct Core {
     pub features: Features,
     /// The instances the previous image left (a reload), for the runner to adopt.
     pub handed_over: Vec<tilr_proto::InstanceState>,
+    /// The panes' environment of the server (its sockets, the clipboard shims, the
+    /// agent directory), which the holder of `pane` gets in `TILR_PANES_ENV`.
+    pub pane_env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 }
 
 /// The features a server can be run without (B14), as `server.info.features` names
@@ -135,6 +138,7 @@ pub fn registry(core: &Core) -> Registry {
     fs::register(&mut registry, core);
     exec::register(&mut registry, core);
     clipboard::register(&mut registry, core);
+    clipboard::register_offer(&mut registry, core);
     host::register(&mut registry, core);
     agent::register(&mut registry, core);
     registry

@@ -863,9 +863,13 @@ Helpers: `tests/common/bus_panes.rs`.
 | Unit: the pane messages map to proto3 JSON and back | `json::tests::pane_messages_map_to_proto3_json_and_back` |
 | Unit: the screen reads as text with its history, cursor and title (`crates/tilr-screen`) | `ghostty::tests::the_screen_reads_as_text_with_its_history` |
 | Unit: the text of a screen is bounded: history past the bound left out, a viewport over it an error (`crates/tilr-screen`) | `ghostty::tests::the_text_of_a_screen_is_bounded` |
-| The pane provider (`tilrd panes`, configured by hand with `[namespaces] pane = "panes"`) serves a token's pane: created by it, `pane.created` from `instance:panes` scoped to the pane and owned by its creator, listed, read, watched, counted in `metrics.text`, `pane.exited` with its code | `bus_terminal::pane_provider::the_pane_provider_serves_the_panes_and_their_events` |
+| The pane provider (`tilrd panes`, the built-in instance `panes` that `[namespaces] pane = "panes"` brings) serves a token's pane: created by it, `pane.created` from `instance:panes` scoped to the pane and owned by its creator, listed, read, watched, counted in `metrics.text`, `pane.exited` with its code | `bus_terminal::pane_provider::the_pane_provider_serves_the_panes_and_their_events` |
 | Unit: the pane provider's pane environment (`TILR_PANES_ENV`) is NUL-separated `NAME=VALUE` and names the agent directory | `provider::tests::the_pane_environment_is_nul_separated_and_names_the_agent_directory` |
 | Unit: the pane provider's `metrics.text` keeps the server's pane family names | `provider::metrics::tests::the_pane_families_keep_the_servers_names` |
+| The built-in pane provider turned off (`[instances.panes] autostart = false`): tilrd starts, the instance is listed stopped, `pane.create` is `unavailable` "no provider of pane.create is connected" | `bus_terminal::pane_holder::without_a_pane_provider_pane_calls_are_refused` |
+| Another participant named the holder of `pane` (`[namespaces] pane = "token:<name>"`) provides `pane.list` and gets its calls; tilrd provides no `pane.*`; no built-in instance | `bus_terminal::pane_holder::another_participant_provides_the_panes` |
+| Unit: `[namespaces] pane = "panes"` brings the built-in instance `panes` of the module `tilr-panes` with its rights; `[instances.panes]` may name no module; another holder leaves it out | `bus::config::tests::the_holder_panes_of_pane_is_the_built_in_pane_provider` |
+| A copy made in a pane of the pane provider reaches the core by `clipboard.offer` (the holder of `pane` alone): `pane.copied` from `tilrd`, scoped to the pane and owned by its creator, the content read by the creator with `clipboard.get` | `bus_terminal::pane_provider::a_copy_in_a_pane_of_the_pane_provider_is_offered_to_the_core` |
 
 ## The bus's bounds — `tests/bus.rs`
 

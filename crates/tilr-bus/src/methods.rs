@@ -73,6 +73,8 @@ pub const EXEC_SIGNAL: Method = unary("exec.signal");
 
 pub const CLIPBOARD_PUT: Method = unary("clipboard.put");
 pub const CLIPBOARD_GET: Method = stream("clipboard.get", Lane::Bulk);
+/// A copy made in a pane, from the holder of `pane` (panes-out-of-core D7).
+pub const CLIPBOARD_OFFER: Method = unary("clipboard.offer");
 
 /// Provided by clients, called by tilrd on the watchers of a pane.
 pub const HOST_OPEN: Method = unary("host.open");
@@ -111,6 +113,7 @@ pub const CORE: &[Method] = &[
     EXEC_SIGNAL,
     CLIPBOARD_PUT,
     CLIPBOARD_GET,
+    CLIPBOARD_OFFER,
     BUS_PING,
     BUS_INSTANCES,
     BUS_METHODS,

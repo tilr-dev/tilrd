@@ -3065,4 +3065,175 @@ mod pane_provider {
         );
         assert!(list(&owner).await.is_empty());
     }
+
+    /// A copy made in a pane of the pane provider reaches the core by
+    /// `clipboard.offer`: `pane.copied` comes from tilrd, scoped to the pane and
+    /// owned by its creator, and the creator reads the content with
+    /// `clipboard.get`.
+    #[tokio::test]
+    async fn a_copy_in_a_pane_of_the_pane_provider_is_offered_to_the_core() {
+        use common::bus_services::{Streamed, stream_all};
+        use tilr_bus::clipboard::{ClipboardData, GetRequest};
+        use tilr_bus::pane::Copied;
+        let server = BusServer::start(BusOptions {
+            pane_provider: true,
+            ..Default::default()
+        });
+        let owner = server.owner().await;
+        let mut events = owner.subscribe("pane.copied").await.unwrap();
+        let (token, _) = mint(
+            &owner,
+            "web",
+            Rights::default().call(&["pane.*", "clipboard.*"]),
+        )
+        .await;
+        let web = participant(&server, &token, "web").await;
+        // OSC 52 with "hello".
+        let info = create(
+            &web,
+            80,
+            24,
+            sh("printf '\\033]52;c;aGVsbG8=\\007'; exec sleep 1000"),
+        )
+        .await;
+        let event = next_of(&mut events, "pane.copied").await;
+        assert_eq!(event.from, "tilrd");
+        assert_eq!(event.scope, format!("pane:{}", info.pane_id));
+        assert_eq!(event.scope_owner, "token:web");
+        let copied: Copied = event.decode().unwrap();
+        assert_eq!(
+            (copied.pane_id.as_str(), copied.total_size),
+            (info.pane_id.as_str(), 5)
+        );
+        let get = GetRequest {
+            transfer_id: copied.transfer_id,
+        };
+        let Streamed { chunks, end } = stream_all(&web, "clipboard.get", &get, 0).await;
+        end.unwrap();
+        let content: Vec<u8> = chunks
+            .into_iter()
+            .flat_map(|chunk| ClipboardData::decode(chunk).unwrap().data.to_vec())
+            .collect();
+        assert_eq!(content, b"hello");
+        // Only the holder of `pane` offers.
+        let error = web
+            .call_typed::<_, tilr_bus::clipboard::OfferReply>(
+                "clipboard.offer",
+                &tilr_bus::clipboard::OfferRequest::default(),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, codes::DENIED, "{error}");
+    }
+}
+
+/// Who serves the panes is a matter of `bus.toml` (panes-out-of-core D4): the
+/// built-in pane provider turned off leaves `pane.*` without a provider, and
+/// another participant named the holder of `pane` serves them instead of tilrd.
+mod pane_holder {
+    use super::*;
+    use common::bus_instances::{listing, method_list};
+    use common::bus_rights::{Rights, connect, mint};
+    use tilr_bus::bus::MethodSpec;
+    use tilr_bus::pane::ListReply;
+    use tilr_bus::{Handler, Request};
+
+    /// `[instances.panes] autostart = false`: tilrd starts without the pane
+    /// provider, and `pane.create` is refused `unavailable`, naming the method.
+    #[tokio::test]
+    async fn without_a_pane_provider_pane_calls_are_refused() {
+        let server = BusServer::start(BusOptions {
+            bus_toml: Some(
+                "[namespaces]\npane = \"panes\"\n[instances.panes]\nautostart = false\n".into(),
+            ),
+            ..Default::default()
+        });
+        let owner = server.owner().await;
+        let error = call::<_, PaneInfo>(&owner, "pane.create", &CreateRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, codes::UNAVAILABLE, "{error}");
+        assert!(
+            error
+                .message
+                .contains("no provider of pane.create is connected"),
+            "{error}"
+        );
+        let panes = listing(&owner).await;
+        let panes = panes
+            .instances
+            .iter()
+            .find(|instance| instance.name == "panes")
+            .expect("the built-in instance is listed");
+        assert_eq!(panes.state, "stopped");
+        assert_eq!(panes.module, "tilr-panes");
+    }
+
+    /// `[namespaces] pane = "token:my-panes"`: that participant provides
+    /// `pane.list` and gets the calls; tilrd provides no `pane.*`, and there is no
+    /// built-in instance.
+    #[tokio::test]
+    async fn another_participant_provides_the_panes() {
+        let server = BusServer::start(BusOptions {
+            bus_toml: Some("[namespaces]\npane = \"token:my-panes\"\n".into()),
+            ..Default::default()
+        });
+        let owner = server.owner().await;
+        let (token, _) = mint(&owner, "my-panes", Rights::default().provide(&["pane.*"])).await;
+        let mine = PaneInfo {
+            pane_id: "mine".into(),
+            ..Default::default()
+        };
+        let reply = ListReply {
+            panes: vec![mine.clone()],
+        }
+        .encode_to_vec();
+        let provider = within(connect(
+            &server,
+            &token,
+            ConnectOptions::new("my-panes").provide(
+                MethodSpec::unary("pane.list"),
+                Handler::unary(move |_: Request| {
+                    let reply = reply.clone();
+                    async move { Ok(Bytes::from(reply)) }
+                }),
+            ),
+        ))
+        .await
+        .expect("the holder provides pane.list");
+        assert_eq!(list(&owner).await, [mine]);
+        let methods = method_list(&owner).await;
+        for method in methods
+            .methods
+            .iter()
+            .filter(|method| method.method.starts_with("pane."))
+        {
+            assert!(
+                !method.providers.iter().any(|p| p == "tilrd"),
+                "tilrd provides {}: {:?}",
+                method.method,
+                method.providers
+            );
+        }
+        let list_providers = &methods
+            .methods
+            .iter()
+            .find(|method| method.method == "pane.list")
+            .expect("pane.list is listed")
+            .providers;
+        assert_eq!(list_providers, &["token:my-panes"]);
+        let error = call::<_, PaneInfo>(&owner, "pane.create", &CreateRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, codes::UNAVAILABLE, "{error}");
+        assert!(
+            !listing(&owner)
+                .await
+                .instances
+                .iter()
+                .any(|instance| instance.name == "panes")
+        );
+        drop(provider);
+    }
 }

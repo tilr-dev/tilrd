@@ -208,6 +208,9 @@ struct Shared {
     exit: watch::Sender<bool>,
     /// The instances handed over to an exec, each waiting to be told it failed.
     parked: Mutex<Vec<oneshot::Sender<()>>>,
+    /// The file of the panes' environment, given to the holder of `pane` in
+    /// `TILR_PANES_ENV` (panes-out-of-core D7), once written.
+    pane_env: Mutex<Option<PathBuf>>,
 }
 
 #[derive(Default)]
@@ -316,7 +319,57 @@ impl Runner {
             queue: tokio::sync::Mutex::new(()),
             exit: watch::Sender::new(false),
             parked: Mutex::new(Vec::new()),
+            pane_env: Mutex::new(None),
         }))
+    }
+
+    /// Write the panes' environment (`NAME=VALUE` entries separated by NUL bytes,
+    /// private to the user) for the holder of `pane`.
+    pub fn set_pane_env(&self, env: &[(OsString, OsString)]) {
+        use std::os::unix::ffi::OsStrExt;
+        let mut bytes = Vec::new();
+        for (name, value) in env {
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.push(b'=');
+            bytes.extend_from_slice(value.as_bytes());
+            bytes.push(0);
+        }
+        let path = self
+            .0
+            .runtime_dir
+            .join(format!("panes-env-{}", std::process::id()));
+        match write_private(&path, &bytes) {
+            Ok(()) => {
+                *self
+                    .0
+                    .pane_env
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner()) = Some(path)
+            }
+            Err(err) => tracing::error!(
+                target: "tilrd::bus",
+                "the panes get none of the server's environment: {}: {err:#}",
+                path.display()
+            ),
+        }
+    }
+
+    /// The file of the panes' environment, for the instance `name` if it holds `pane`.
+    fn pane_env_for(&self, name: &str) -> Option<PathBuf> {
+        let holder = format!("instance:{name}");
+        match self
+            .0
+            .broker
+            .namespace_rule(tilr_bus::methods::PANE_CREATE.name)
+        {
+            super::broker::NamespaceRule::Held(held) if held == holder => {}
+            _ => return None,
+        }
+        self.0
+            .pane_env
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
     }
 
     fn table(&self) -> MutexGuard<'_, Table> {
@@ -327,7 +380,7 @@ impl Runner {
     fn load(&self) -> Result<BusConfig, config::ConfigError> {
         match &self.0.config_dir {
             Some(dir) => config::load(dir, &self.0.runtime_dir),
-            None => Ok(BusConfig::default()),
+            None => Ok(config::empty(&self.0.runtime_dir)),
         }
     }
 
@@ -969,6 +1022,7 @@ pub fn start(core: &Core) -> Runner {
         config_dir,
         crate::clipboard::runtime_dir(),
     );
+    runner.set_pane_env(&core.pane_env);
     let adopted = core
         .handed_over
         .iter()
@@ -1682,6 +1736,21 @@ fn bind_socket(path: &Path) -> Result<UnixListener, BusError> {
     Ok(listener)
 }
 
+/// Write `bytes` to `path` readable by the user alone, replacing it whole.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_extension("tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(bytes)?;
+    std::fs::rename(&tmp, path)
+}
+
 /// Start the process of `name` and attach its bus connection.
 fn launch(
     runner: &Runner,
@@ -1689,19 +1758,27 @@ fn launch(
     spec: &InstanceSpec,
     module: &Module,
 ) -> Result<Running, BusError> {
-    let Some(config_dir) = &runner.0.config_dir else {
-        return Err(spawn_failed(name, "no configuration directory"));
-    };
+    // Without a configuration directory only a built-in instance is configured; it
+    // runs in the runtime directory.
+    let config_dir = runner.0.config_dir.as_ref();
     let program = &module.command[0];
     let mut command = Command::new(program);
     command.args(&module.command[1..]);
-    command.current_dir(config::working_dir(module, config_dir));
+    command.current_dir(config::working_dir(
+        module,
+        config_dir.unwrap_or(&runner.0.runtime_dir),
+    ));
     command.env_clear();
     command.envs(base_env());
     command.envs(&module.env);
     command.envs(&spec.env);
     command.env("TILR_INSTANCE", name);
-    command.env("TILR_CONFIG_DIR", config_dir);
+    if let Some(config_dir) = config_dir {
+        command.env("TILR_CONFIG_DIR", config_dir);
+    }
+    if let Some(path) = runner.pane_env_for(name) {
+        command.env(tilr_panes::provider::PANES_ENV, path);
+    }
     command.stdin(Stdio::null());
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());

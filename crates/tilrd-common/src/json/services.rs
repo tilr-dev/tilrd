@@ -17,6 +17,19 @@ mod clipboard {
     crate::json_message!(GetRequest {
         transfer_id: u64 "transferId",
     });
+    crate::json_message!(OfferRequest {
+        offer_id: u64 "offerId",
+        pane_id: string "paneId",
+        creator: string "creator",
+        mime: string "mime",
+        total_size: u64 "totalSize",
+        data: bytes "data",
+        last: bool "last",
+    });
+    crate::json_message!(OfferReply {
+        offer_id: u64 "offerId",
+        transfer_id: u64 "transferId",
+    });
 }
 
 mod fs {

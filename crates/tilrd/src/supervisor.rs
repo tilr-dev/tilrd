@@ -703,6 +703,18 @@ pub fn run(options: Options) -> Result<()> {
                     exec: options.exec,
                 },
                 handed_over,
+                pane_env: {
+                    let mut env = pane_env.clone();
+                    if agent.is_some()
+                        && let Some(dir) = agent::socket_path(PaneId::nil()).parent()
+                    {
+                        env.push((
+                            OsString::from(tilr_panes::provider::AGENT_DIR),
+                            dir.as_os_str().to_owned(),
+                        ));
+                    }
+                    env
+                },
             };
             let (methods, observers) = bus::core::registry(&core).into_parts();
             broker.install(methods);
@@ -1784,7 +1796,7 @@ pub(crate) struct Supervisor {
     copies: HashMap<ClientId, tokio::task::AbortHandle>,
     /// `ClipboardWrite.transfer_id` of the last copy sent; handed on in a
     /// reload, so that transfer ids only grow.
-    last_copy: u64,
+    pub(crate) last_copy: u64,
     /// The bus core's observers and state (see [`bus::core::CoreState`]).
     bus: bus::core::CoreState,
 }
