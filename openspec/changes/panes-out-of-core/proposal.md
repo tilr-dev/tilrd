@@ -51,6 +51,7 @@ withdraws the non-goal "Moving panes into a separate `tilr-panes` component".
   the built-in instance `panes`; instances keep running across a reload of the server.
 - `bus-acl`: emitting in a held namespace; the pane provider's authorization through the core.
 - `reload`: the pane provider, not the core, carries the panes over a reload.
+- `metrics`: the pane families come from the pane provider's `metrics.text`.
 
 ## Non-goals
 
@@ -71,9 +72,12 @@ withdraws the non-goal "Moving panes into a separate `tilr-panes` component".
   acl gain the namespace holder, `bus.authorize`, `Event.scope_owner` and instance resume; the
   `tilr.v1` forwarding is new in the core; `crates/tilr-bus` gains `scope_owner`, the
   `reloading` code and resume in the Rust client.
-- Protocol: `tilr.bus.v1` version 1 (before the first public release): one envelope field
-  (`Event.scope_owner`), one connection-error code (`reloading`), one core method
-  (`bus.authorize`), one core method (`clipboard.offer`). `tilr.v1` unchanged on the wire.
+- Protocol: `tilr.bus.v1` version 1 (before the first public release): envelope fields
+  `Event.scope_owner` and `Call.caller` (`CallerInfo`, with the `tilr.v1` client's `address`),
+  one connection-error code (`reloading`), core methods `bus.authorize` and
+  `clipboard.offer`, the core event `bus.connection_ended {connection_id, superseded_by}`, and
+  `AppliedRequest.pane_ids` (empty: as before). All additive; no feature flag. `tilr.v1`
+  unchanged on the wire.
 - Reload: `supervisor-state 3` (instances, no panes), new `panes-state 1`; a reload from a
   build before this change into one with it is refused by `state-formats` and needs a restart,
   as the move to the bus build already does.

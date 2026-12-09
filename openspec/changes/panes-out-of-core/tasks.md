@@ -43,8 +43,10 @@ existing pane tests stay green at each step.
 
 ## 6. Documents
 
-- [ ] 6.1 README "Panes", "The bus" (`[namespaces]`, the built-in instance, instances across a reload, `bus.authorize`), "Reload"; the process model line of `openspec/config.yaml`
-- [ ] 6.2 `openspec/design/unified-bus.md`: the non-goal and T1's rejected variant removed; B5, B6, B10, B13, T1, T7 and "Reload and reconnect" in the new terms; `openspec/ROADMAP.md` row; the Purpose of `bus-terminal` and `component-bus`
+- [x] 6.1 README "Panes", "The bus" (`[namespaces]`, the built-in instance, instances across a reload, `bus.authorize`), "Reload"; the process model line of `openspec/config.yaml`
+  - Done: README also in its crate list and process model, "Services" (`clipboard.offer`), "Instances", "Rights", "Metrics", "Build" (feature `panes`), the `tilr.v1` Hello wait, the agent socket and the sandbox leftovers; AGENTS.md (crates, the feature `panes` and its clippy run); USE_CASES.md paths of the moved files; delta specs for `Call.caller`, `bus.connection_ended`, the start wait, `pane.applied {pane_ids}`, `clipboard.offer` and the metrics families
+- [x] 6.2 `openspec/design/unified-bus.md`: the non-goal and T1's rejected variant removed; B5, B6, B10, B13, T1, T7 and "Reload and reconnect" in the new terms; `openspec/ROADMAP.md` row; the Purpose of `bus-terminal` and `component-bus`
+  - Done: also B1, B2, B4 (`Call.caller`, `Event.scope_owner`), B14, T6, O3, O4 and the risks
 
 ## 7. Checks and archive
 

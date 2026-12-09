@@ -73,3 +73,37 @@ A reload of the server MUST NOT stop its instances: each instance's process and 
 #### Scenario: An instance that does not resume
 - **WHEN** an instance exits when it is told `reloading`
 - **THEN** after the reload it is started again with backoff and `restarts` counts it
+
+### Requirement: The holder of a namespace is told who calls
+**ID**: component-bus-the-holder-of-a-namespace-is-told-who-calls
+A `Call` the broker routes to the holder of the call's namespace SHALL carry `Call.caller` (`CallerInfo`): the caller's `connection_id`, `client_id`, `client_name`, `transport` (`unix`, `tcp` or `instance`) and `address`; `address` SHALL be the `tilr.v1` client's address for a connection the server makes in process for that client, and empty for any other. On every other call `caller` SHALL be unset, whatever the sender wrote.
+
+**Verified by**: `bus_terminal::watching_a_pane_is_a_stream_of_frames`, `reconnect::a_client_back_on_a_new_connection_supersedes_its_old_one_at_once`.
+
+#### Scenario: A bus watcher named by its caller
+- **WHEN** the owner's connection named `watcher-test` opens `pane.output` of a pane and lists the pane
+- **THEN** `PaneInfo.viewed_by` has a viewer with `client_name` `watcher-test` and identity `owner`
+
+#### Scenario: Viewers named by their callers
+- **WHEN** two `tilr.v1` clients with their own `client_id`s watch a pane over TCP and the owner lists it
+- **THEN** `PaneInfo.viewed_by` names each client's `client_id` with an address starting `127.0.0.1:`
+
+### Requirement: The holder of a namespace learns when a connection ends
+**ID**: component-bus-the-holder-of-a-namespace-learns-when-a-connection-ends
+When a connection ends the broker SHALL emit `bus.connection_ended {connection_id, superseded_by}`, `superseded_by` being the connection of the same participant and `client_id` that superseded it and 0 otherwise; the holder of a namespace SHALL then drop what it kept for that caller, or hand it on to the superseding connection.
+
+**Verified by**: `reconnect::a_client_back_on_a_new_connection_supersedes_its_old_one_at_once`.
+
+#### Scenario: A superseded client's viewer is handed on
+- **WHEN** a `tilr.v1` client watching a pane comes back on a new connection while the old one is still open
+- **THEN** the old connection is closed `superseded`, the pane counts one viewer fewer until the new connection subscribes, and then as many as before
+
+### Requirement: The server takes clients once the pane provider said Hello
+**ID**: component-bus-the-server-takes-clients-once-the-pane-provider-said-hello
+A server that starts the built-in instance `panes` SHALL take no client on its TCP port or Unix socket before that instance said `Hello`, waiting at most the 30 s an instance has for its `Hello` and then logging `taking clients without the pane provider: <reason>` and taking clients; a server without the built-in instance SHALL not wait.
+
+**Verified by**: `bus_terminal::the_pane_methods_are_provided_by_the_pane_provider`, `bus_terminal::without_a_pane_provider_pane_calls_are_refused`.
+
+#### Scenario: The first call after start
+- **WHEN** the server starts with default options and the owner connects and calls `bus.methods` at once
+- **THEN** every `pane.*` method is listed with the provider `instance:panes`

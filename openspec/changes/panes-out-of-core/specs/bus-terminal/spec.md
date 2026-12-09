@@ -44,6 +44,60 @@ While `tilr.v1` is served, the server SHALL answer its pane messages (create, cl
 - **WHEN** a `tilr.v1` client creates a pane, subscribes and types `echo hi`
 - **THEN** its frames show `hi`, and the owner's `pane.list` on the bus lists the pane with `created_by` `owner`
 
+## MODIFIED Requirements
+
+### Requirement: Numbered input is applied once across reconnects
+**ID**: bus-terminal-numbered-input-is-applied-once-across-reconnects
+Input with `input_seq` > 0 SHALL need a `client_id` in `Hello` (else `bad_request: numbered input requires a stable client_id`) and SHALL be applied at most once per `client_id` and pane; `pane.applied {}` SHALL answer within 5 s the caller's applied counters per running pane it sent numbered input to, and `pane.applied {pane_ids}` those of the running panes named (a pane that does not run is left out); input naming a missing pane SHALL get a terminal `not_found`, no counter changed. `pane.input_finalize {}` SHALL end the session; an unfinalized one is forgotten an hour after its last connection.
+
+**Verified by**: `input_delivery::applied_input_with_a_lost_ack_is_not_applied_twice`, `input_delivery::numbered_input_requires_a_stable_client_id`, `input_delivery::missing_pane_input_is_rejected_and_reclaimed_across_reconnect`, `input_delivery::finalized_sessions_do_not_accumulate_delivery_history`, `input_delivery::a_stuck_pane_does_not_block_other_panes_hello`, `bus_terminal::numbered_input_is_applied_once_across_reconnects`, `bus_terminal::failpoints::an_input_whose_reply_was_lost_is_applied_once`, `bus_terminal::a_replayed_input_still_pending_is_written_once`, `bus_terminal::failpoints::a_stuck_pane_is_closed_by_pane_applied`, `bus_terminal::internal_fields_cannot_be_forged`.
+
+#### Scenario: Lost acknowledgement
+- **WHEN** a connection ends after input was applied but before its reply arrived, and the client reconnects within an hour and calls `pane.applied`
+- **THEN** the answer reports that `input_seq`, and replaying it does not apply it again
+
+#### Scenario: Pending duplicate
+- **WHEN** an input is replayed while some of its bytes are still pending for the pty
+- **THEN** only the original pending bytes are written and the replayed call is answered after their final byte
+
+#### Scenario: Full outbox
+- **WHEN** another input would exceed the client library's 4 MiB or 4096 queued inputs
+- **THEN** admission fails visibly, the call is not sent and the queued input stays available for replay
+
+#### Scenario: Finalized and expired sessions
+- **WHEN** a client finalizes after all its input was answered, and another disconnects without finalizing for an hour
+- **THEN** `pane.applied` reports no counters for either afterwards, numbered input on the finalized connection is refused, and bytes still queued for a pty are written
+
+#### Scenario: A stuck pane does not block the others
+- **WHEN** a pane process the client sent numbered input to stops reading its input pipe and the client calls `pane.applied`
+- **THEN** within 5 s the stuck pane is closed and the answer carries the counters of the other panes
+
+#### Scenario: Every pane named
+- **WHEN** a pane runs that a `tilr.v1` client with a new `client_id` never typed into, and that client says `Hello`
+- **THEN** its `HelloAck.applied_input` lists that pane with `seq` 0: the server asked `pane.applied` naming every pane the pane provider lists
+
+#### Scenario: Internal fields cannot be forged
+- **WHEN** a participant sends `pane.input` with fields the pane provider uses internally towards pane processes
+- **THEN** no such field exists in `tilr.pane.v1`, and no other identity's delivery state changes
+
+### Requirement: Copies in a pane on the bus
+**ID**: bus-terminal-copies-in-a-pane-on-the-bus
+A copy made in a pane SHALL emit `pane.copied {pane_id, transfer_id, mime, total_size}` from `tilrd` (scope `pane:<id>`, `scope_owner` the pane's creator), and `clipboard.get {transfer_id}` SHALL stream its content on the bulk lane, `pane_id`, `mime` and `total_size` on the first chunk, until a newer copy replaces it (then `not_found`); a caller the authorizer does not let access the copy's pane SHALL get `not_found` as well. The pane provider SHALL hand an OSC 52 copy to the clipboard with `clipboard.offer {offer_id, pane_id, creator, mime, total_size, data, last}`, one call per chunk, answered with the `transfer_id` on the `last`; `clipboard.offer` from anyone but the holder of `pane` SHALL be `denied`. A copy of the clipboard shims SHALL be owned by the pane's creator as the server read it with `pane.list`.
+
+**Verified by**: `bus_terminal::services::a_copy_in_a_pane_is_an_event_and_its_content_a_stream`, `bus_terminal::services::failpoints::a_copy_of_a_pane_the_caller_may_not_access_is_not_found`, `clipboard::a_large_copy_comes_in_chunks_and_a_newer_one_replaces_it`, `bus_terminal::pane_provider::a_copy_in_a_pane_of_the_pane_provider_is_offered_to_the_core`, `bus_terminal::pane_provider::a_copy_of_the_clipboard_shims_is_owned_by_the_panes_creator`.
+
+#### Scenario: Copy reaches a subscriber
+- **WHEN** a subscriber of `pane.copied` watches while a program prints OSC 52 with `hello`
+- **THEN** it receives `pane.copied` with scope `pane:<id>` and `clipboard.get` with its `transfer_id` streams `hello`; after a newer copy the old `transfer_id` is `not_found`
+
+#### Scenario: Offered by the pane provider
+- **WHEN** a program prints OSC 52 with `hello` in a pane that `token:web` created
+- **THEN** `pane.copied` comes from `tilrd` with `scope_owner` `token:web`, `token:web` reads `hello` with `clipboard.get`, and a `clipboard.offer` by another participant is `denied`
+
+#### Scenario: A copy of the clipboard shims
+- **WHEN** a program runs `wl-copy shimmed` in a pane that `token:web` created
+- **THEN** `pane.copied` has `scope_owner` `token:web` and `token:web` reads `shimmed` with `clipboard.get`
+
 ## REMOVED Requirements
 
 ### Requirement: tilrd provides the terminal's methods on the bus
