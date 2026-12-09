@@ -145,8 +145,8 @@ pub const CONTROL_ACTIONS: &[&str] = &[
 /// `provide_prefix(p)`, `provide_any(true)`, `emit_subject(s)`, `emit_prefix(p)`,
 /// `emit_any(true)`, `subscribe_pattern(p)`, `subscribe_prefix(p)`,
 /// `subscribe_any(true)`, `control(a, i)`, `control_prefix(a, p)`, `control_any(a)`,
-/// `control_all(true)`; the pane facts (`pane_profile(n)`, ...) are minted for
-/// `bus-pane-rights` and not read here.
+/// `control_all(true)`. Pane decisions read the authority facts minted from
+/// the token’s pane rights.
 pub const POLICIES: &str = r#"
 allow if kind("bus");
 allow if kind("call"), method($m), call($m);
@@ -173,9 +173,6 @@ allow if kind("control_gate"), action($a), control($a, $i);
 allow if kind("control_gate"), action($a), control_prefix($a, $p);
 allow if kind("control_gate"), control("*", $i);
 allow if kind("control_gate"), control_prefix("*", $p);
-allow if kind("event");
-allow if kind("pane");
-deny if true;
 "#;
 
 /// Bound a decision by Datalog work (R7) so descheduling cannot exhaust its budget.
@@ -1325,6 +1322,7 @@ impl Acl {
         };
         let policies = AuthorizerBuilder::new()
             .code(POLICIES)
+            .and_then(|builder| builder.code(super::core::pane_rights::POLICIES))
             .expect("the policies parse")
             .set_limits(run_limits());
         Self {
@@ -3541,6 +3539,7 @@ mod tests {
             &rights(|r| {
                 r.call = strings(&["pane.*", "bus.*"]);
                 r.control = strings(&["*"]);
+                r.pane = strings(&["unrestricted", "access:any"]);
             }),
         );
         let only = |method: &str| {
@@ -3607,7 +3606,7 @@ mod tests {
                 target,
             },
         };
-        assert!(ok(&target, at("x")));
+        f.acl.authorize(&owner, Some(&target), &at("x")).unwrap();
         assert!(!ok(&target, at("y")));
         assert!(!ok(&target, at("")));
         // One fact of each per request: a follow-up check adds no second `method`.
@@ -4267,7 +4266,13 @@ mod tests {
         let f = fixture("s");
         // A wide connection, a narrow per-call credential: the method's per-instance
         // checks with the call's credential follow the credential alone.
-        let wide = holder(minted(&f, &rights(|r| r.control = strings(&["*"]))));
+        let wide = holder(minted(
+            &f,
+            &rights(|r| {
+                r.control = strings(&["*"]);
+                r.pane = strings(&["access:any"]);
+            }),
+        ));
         let narrow = minted(&f, &rights(|r| r.control = strings(&["reload:t-1"])));
         let control = |instance| AuthzRequest::Control {
             action: "reload",
@@ -4316,7 +4321,8 @@ mod tests {
                 target: "",
             },
         };
-        assert!(f.acl.authorize(&wide, Some(&narrow.bytes), &pane).is_ok());
+        assert!(f.acl.authorize(&wide, None, &pane).is_ok());
+        assert!(f.acl.authorize(&wide, Some(&narrow.bytes), &pane).is_err());
     }
 
     #[test]

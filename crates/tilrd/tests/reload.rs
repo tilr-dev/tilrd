@@ -2170,7 +2170,15 @@ async fn a_pane_keeps_its_creator_and_profile_across_a_reload() {
     let server = start("");
     let owner = server.owner().await;
     let provider = wait_up(&server, &owner, "panes").await;
-    let (token, _) = mint(&owner, "web", Rights::default().call(&["pane.*"])).await;
+    let (token, _) = mint(
+        &owner,
+        "web",
+        Rights {
+            pane: vec!["profile:demo".into()],
+            ..Rights::default().call(&["pane.*"])
+        },
+    )
+    .await;
     let web = participant(&server, &token, "web").await;
     let info: PaneInfo = call(
         &web,

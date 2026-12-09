@@ -174,6 +174,9 @@ mod bus {
                 Some(authorize_request::Request::PaneAccess(check)) => {
                     value["paneAccess"] = check.to_json();
                 }
+                Some(authorize_request::Request::PaneClose(check)) => {
+                    value["paneClose"] = check.to_json();
+                }
                 None => {}
             }
             value
@@ -183,11 +186,13 @@ mod bus {
             let fields = Fields::of(value)?;
             let create = fields.message::<PaneCreateCheck>("paneCreate", "pane_create")?;
             let access = fields.message::<PaneAccessCheck>("paneAccess", "pane_access")?;
-            let request = match (create, access) {
-                (Some(_), Some(_)) => return Err("paneCreate and paneAccess: one of them".into()),
-                (Some(check), None) => Some(authorize_request::Request::PaneCreate(check)),
-                (None, Some(check)) => Some(authorize_request::Request::PaneAccess(check)),
-                (None, None) => None,
+            let close = fields.message::<PaneAccessCheck>("paneClose", "pane_close")?;
+            let request = match (create, access, close) {
+                (Some(check), None, None) => Some(authorize_request::Request::PaneCreate(check)),
+                (None, Some(check), None) => Some(authorize_request::Request::PaneAccess(check)),
+                (None, None, Some(check)) => Some(authorize_request::Request::PaneClose(check)),
+                (None, None, None) => None,
+                _ => return Err("paneCreate, paneAccess and paneClose: one of them".into()),
             };
             Ok(Self {
                 call_id: fields.u64("callId", "call_id")?,
@@ -254,6 +259,13 @@ mod bus {
                 AuthorizeRequest {
                     call_id: u64::MAX,
                     request: Some(authorize_request::Request::PaneAccess(PaneAccessCheck {
+                        pane_id: "p".into(),
+                        creator: "token:web".into(),
+                    })),
+                },
+                AuthorizeRequest {
+                    call_id: 8,
+                    request: Some(authorize_request::Request::PaneClose(PaneAccessCheck {
                         pane_id: "p".into(),
                         creator: "token:web".into(),
                     })),

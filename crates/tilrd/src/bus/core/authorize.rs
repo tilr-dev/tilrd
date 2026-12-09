@@ -40,9 +40,13 @@ fn authorize(
             pane_id: check.pane_id,
             creator: check.creator,
         },
+        Some(authorize_request::Request::PaneClose(check)) => CallCheck::PaneClose {
+            pane_id: check.pane_id,
+            creator: check.creator,
+        },
         None => {
             return Err(BusError::bad_request(
-                "bus.authorize: say what to check (pane_create or pane_access)",
+                "bus.authorize: say what to check (pane_create, pane_access or pane_close)",
             ));
         }
     };

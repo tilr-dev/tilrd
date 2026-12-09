@@ -1348,7 +1348,10 @@ mod failpoints {
         let (token, _) = mint(
             &owner,
             "web",
-            Rights::default().call(&["pane.*", "clipboard.*"]),
+            Rights {
+                pane: vec!["unrestricted".into(), "override".into()],
+                ..Rights::default().call(&["pane.*", "clipboard.*"])
+            },
         )
         .await;
         let web = participant(&server, &token, "web").await;
@@ -1385,6 +1388,64 @@ mod failpoints {
         .await;
         assert_ne!(planted, "planted rc=0");
         held.release().await;
+    }
+
+    #[tokio::test]
+    async fn an_applied_probe_needs_close_authorization_to_kill_a_pane() {
+        use common::bus_rights::{Rights, connect, mint};
+
+        let server = start();
+        let pauses = PauseController::bind(&server.dir);
+        let owner = server.owner().await;
+        let (token, _) = mint(
+            &owner,
+            "web",
+            Rights {
+                pane: vec!["unrestricted".into(), "override".into()],
+                ..Rights::default().call(&["pane.*"])
+            },
+        )
+        .await;
+        let web = connect(
+            &server,
+            &token,
+            ConnectOptions::new("web").client_id("probe"),
+        )
+        .await
+        .unwrap();
+        let healthy = create_shell(&web).await;
+        numbered(&web, &healthy.pane_id, 1, "true\n").await.unwrap();
+        let stuck = create_shell(&web).await;
+        let point = format!("input-before-probe:{}", stuck.pane_id);
+        std::fs::write(server.dir.join("failpoints"), format!("{point}=pause")).unwrap();
+
+        let (limited, _) = mint(&owner, "limited", Rights::default().call(&["pane.applied"])).await;
+        let request = AppliedRequest {
+            pane_ids: vec![healthy.pane_id.clone(), stuck.pane_id.clone()],
+        };
+        let probe = web.call_typed::<_, AppliedReply>(
+            "pane.applied",
+            &request,
+            CallOptions::default().credential(limited),
+        );
+        let (reply, held) = tokio::join!(probe, pauses.wait(&point));
+        let assert_healthy = |reply: AppliedReply| {
+            assert_eq!(reply.applied.len(), 1);
+            assert_eq!(reply.applied[0].pane_id, healthy.pane_id);
+            assert_eq!(reply.applied[0].seq, 1);
+        };
+        assert_healthy(reply.unwrap());
+        assert!(
+            list(&web)
+                .await
+                .iter()
+                .any(|pane| pane.pane_id == stuck.pane_id)
+        );
+
+        let reply = call(&web, "pane.applied", &request).await.unwrap();
+        assert_healthy(reply);
+        assert_eq!(list(&web).await.len(), 1);
+        drop(held); // The authorized recovery closed the pane while it was paused.
     }
 
     /// What each pane call naming `pane_id` is answered: its error's code and
@@ -3144,7 +3205,15 @@ mod pane_provider {
         });
         let owner = server.owner().await;
         let mut events = owner.subscribe("pane.*").await.unwrap();
-        let (token, _) = mint(&owner, "web", Rights::default().call(&["pane.*"])).await;
+        let (token, _) = mint(
+            &owner,
+            "web",
+            Rights {
+                pane: vec!["unrestricted".into(), "override".into()],
+                ..Rights::default().call(&["pane.*"])
+            },
+        )
+        .await;
         let web = participant(&server, &token, "web").await;
         let info = create(&web, 80, 24, sh("echo hello; read a; exit 5")).await;
         assert_eq!(info.created_by, "token:web");
@@ -3197,7 +3266,10 @@ mod pane_provider {
         let (token, _) = mint(
             &owner,
             "web",
-            Rights::default().call(&["pane.*", "clipboard.*"]),
+            Rights {
+                pane: vec!["unrestricted".into(), "override".into()],
+                ..Rights::default().call(&["pane.*", "clipboard.*"])
+            },
         )
         .await;
         let web = participant(&server, &token, "web").await;
@@ -3228,6 +3300,27 @@ mod pane_provider {
             .flat_map(|chunk| ClipboardData::decode(chunk).unwrap().data.to_vec())
             .collect();
         assert_eq!(content, b"hello");
+        let (foreign, _) = mint(&owner, "other", Rights::default().call(&["clipboard.get"])).await;
+        let foreign = participant(&server, &foreign, "other").await;
+        let hidden = stream_all(&foreign, "clipboard.get", &get, 0).await;
+        assert!(hidden.chunks.is_empty());
+        assert_eq!(hidden.end.unwrap_err().code, codes::NOT_FOUND);
+
+        let (any, _) = mint(
+            &owner,
+            "any",
+            Rights {
+                pane: vec!["access:any".into()],
+                ..Rights::default().call(&["clipboard.get"])
+            },
+        )
+        .await;
+        let any = participant(&server, &any, "any").await;
+        stream_all(&any, "clipboard.get", &get, 0)
+            .await
+            .end
+            .unwrap();
+
         // Only the holder of `pane` offers.
         let error = web
             .call_typed::<_, tilr_bus::clipboard::OfferReply>(
@@ -3254,7 +3347,10 @@ mod pane_provider {
         let (token, _) = mint(
             &owner,
             "web",
-            Rights::default().call(&["pane.*", "clipboard.*"]),
+            Rights {
+                pane: vec!["unrestricted".into(), "override".into()],
+                ..Rights::default().call(&["pane.*", "clipboard.*"])
+            },
         )
         .await;
         let web = participant(&server, &token, "web").await;
