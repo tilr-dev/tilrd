@@ -1944,6 +1944,24 @@ async fn an_instance_from_bus_toml_is_started_and_answers() {
     assert_eq!(error.code, codes::NOT_FOUND, "{error}");
 }
 
+/// No `bus.toml`: the server runs the built-in pane provider alone, `panes` of the
+/// module `tilr-panes`, up and providing the pane methods.
+#[tokio::test]
+async fn the_built_in_pane_provider_runs_without_bus_toml() {
+    let server = BusServer::start(BusOptions::default());
+    assert!(!server.dir.join("config/bus.toml").exists());
+    let owner = server.owner().await;
+    let panes = wait_up(&server, &owner, "panes").await;
+    assert_eq!(panes.module, "tilr-panes");
+    assert!(panes.pid > 0 && alive(panes.pid), "{panes:?}");
+    assert!(
+        panes.provides.contains(&"pane.create".to_owned()),
+        "{panes:?}"
+    );
+    let listed = listing(&owner).await;
+    assert_eq!(names(&listed), ["panes"]);
+}
+
 #[tokio::test]
 async fn a_bad_bus_toml_leaves_panes_working() {
     // A misspelt key: logged with the file and the key, no instances but the built-in

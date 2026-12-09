@@ -1845,15 +1845,14 @@ async fn a_reload_asked_on_the_bus_keeps_the_panes() {
 
 mod pane_provider {
     use super::common::bus::{BusOptions, BusServer};
-    use super::common::bus_instances::{wait_instance, wait_up};
-    use super::common::bus_panes::{call, list, raw, wait_text};
+    use super::common::bus_instances::wait_up;
+    use super::common::bus_panes::call;
     use super::common::bus_profiles::{secure_dir, write_in};
-    use super::common::bus_rights::{Rights, mint, participant};
     use tilr_bus::pane::{CreateRequest, PaneInfo};
 
-    /// A server whose panes the pane provider serves, configured by hand, with the
-    /// profile `demo` in its configuration directory.
-    fn start(failpoints: &str) -> BusServer {
+    /// A server whose panes the built-in pane provider serves, with the profile
+    /// `demo` in its configuration directory.
+    pub(super) fn start(failpoints: &str) -> BusServer {
         let config = secure_dir();
         write_in(
             &config.join("profiles"),
@@ -1907,88 +1906,195 @@ mod pane_provider {
         assert!(!stale.exists(), "the stale directory is removed");
         drop(owner);
     }
+}
 
-    /// The server reloads; the pane provider, told so, reloads after it with its
-    /// panes: the same process, the pane's shell still running, and its creator,
-    /// profile and sandbox kept (the core lost them).
-    #[tokio::test]
-    async fn a_pane_keeps_its_creator_and_profile_across_a_reload_of_the_pane_provider() {
-        let server = start("");
-        let owner = server.owner().await;
-        let provider = wait_up(&server, &owner, "panes").await;
-        let (token, _) = mint(&owner, "web", Rights::default().call(&["pane.*"])).await;
-        let web = participant(&server, &token, "web").await;
-        let info: PaneInfo = call(
-            &web,
-            "pane.create",
-            &CreateRequest {
-                cols: 80,
-                rows: 24,
-                profile: "demo".into(),
-                ..Default::default()
-            },
-        )
+/// New code in the pane provider: the executable on disk is replaced and the
+/// server reloads; the pane provider reloads after it into the new executable with
+/// the same pid, and its pane keeps its shell.
+#[tokio::test]
+async fn the_pane_provider_reloads_after_the_server() {
+    use common::bus::BusServer;
+    use common::bus_instances::{wait_instance, wait_up};
+    use common::bus_panes::{create_shell, list, raw, wait_text};
+    use std::os::unix::fs::MetadataExt;
+    let dir = Server::scratch_dir();
+    let exe = dir.join("tilrd");
+    link_executable(&exe);
+    let old = std::fs::metadata(&exe).unwrap().ino();
+    let server = BusServer {
+        server: Server::start_in(dir, &exe, &[]),
+    };
+    let owner = server.owner().await;
+    let provider = wait_up(&server, &owner, "panes").await;
+    assert_eq!(running_executable(provider.pid), old);
+    let info = create_shell(&owner).await;
+    raw(&owner, &info.pane_id, "KEPT=yes\n").await.unwrap();
+
+    let staged = exe.with_extension("new");
+    link_replacement(&exe, &staged);
+    std::fs::rename(&staged, &exe).unwrap();
+    let new = std::fs::metadata(&exe).unwrap().ino();
+    assert_ne!(new, old);
+    server.reload().await;
+    server
+        .wait_logged("pane provider took over 1 pane(s) after a reload")
+        .await;
+    drop(owner);
+    let owner = server.owner().await;
+    let after = wait_instance(&server, &owner, "panes", "up again", |info| {
+        info.state == "up"
+    })
+    .await;
+    assert_eq!(after.pid, provider.pid, "the provider kept its pid");
+    assert_eq!(
+        running_executable(after.pid),
+        new,
+        "the provider runs the new executable"
+    );
+    let panes = list(&owner).await;
+    assert_eq!(panes.len(), 1);
+    assert_eq!(
+        (panes[0].pane_id.as_str(), panes[0].pid),
+        (info.pane_id.as_str(), info.pid)
+    );
+    raw(&owner, &info.pane_id, "echo \"kept=$KEPT\"\n")
         .await
-        .expect("pane.create");
-        assert_eq!(
-            (
-                info.created_by.as_str(),
-                info.profile.as_str(),
-                info.sandboxed
-            ),
-            ("token:web", "demo", false)
-        );
-        raw(&web, &info.pane_id, "echo before-reload\n")
-            .await
-            .unwrap();
-        wait_text(&web, &info.pane_id, |lines| {
-            lines.iter().any(|line| line == "before-reload")
-        })
-        .await;
+        .unwrap();
+    wait_text(&owner, &info.pane_id, |lines| {
+        lines.iter().any(|line| line == "kept=yes")
+    })
+    .await;
+}
 
-        server.reload().await;
-        server
-            .wait_logged("pane provider took over 1 pane(s) after a reload")
-            .await;
-        drop((owner, web));
-        let owner = server.owner().await;
-        let after = wait_instance(&server, &owner, "panes", "up again", |info| {
-            info.state == "up"
-        })
-        .await;
-        assert_eq!(after.pid, provider.pid, "the provider kept its process");
-        let panes = list(&owner).await;
-        assert_eq!(panes.len(), 1);
-        let pane = &panes[0];
-        assert_eq!(pane.pane_id, info.pane_id);
-        assert_eq!(pane.pid, info.pid);
-        assert_eq!(
-            (
-                pane.created_by.as_str(),
-                pane.profile.as_str(),
-                pane.sandboxed
-            ),
-            ("token:web", "demo", false)
-        );
-        // The shell runs on, its screen kept, and takes input.
-        wait_text(&owner, &info.pane_id, |lines| {
-            lines.iter().any(|line| line == "before-reload")
-        })
-        .await;
-        raw(&owner, &info.pane_id, "echo after-reload\n")
-            .await
-            .unwrap();
-        wait_text(&owner, &info.pane_id, |lines| {
-            lines.iter().any(|line| line == "after-reload")
-        })
-        .await;
+/// The inode of the executable process `pid` runs.
+fn running_executable(pid: u32) -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(format!("/proc/{pid}/exe")).unwrap().ino()
     }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // The first text file `lsof` names is the program.
+        let output = Command::new("/usr/sbin/lsof")
+            .args(["-a", "-p", &pid.to_string(), "-d", "txt", "-F", "i"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix('i'))
+            .expect("lsof names the program")
+            .parse()
+            .unwrap()
+    }
+}
+
+/// The server reloads; the pane provider, told so, reloads after it with its
+/// panes: the same process, the pane's shell still running, and its creator,
+/// profile and sandbox kept, so that the creator may still access it.
+#[tokio::test]
+async fn a_pane_keeps_its_creator_and_profile_across_a_reload() {
+    use common::bus_instances::{wait_instance, wait_up};
+    use common::bus_panes::{call, list, raw, wait_text};
+    use common::bus_rights::{Rights, mint, participant};
+    use pane_provider::start;
+    use tilr_bus::pane::{CreateRequest, PaneInfo};
+    let server = start("");
+    let owner = server.owner().await;
+    let provider = wait_up(&server, &owner, "panes").await;
+    let (token, _) = mint(&owner, "web", Rights::default().call(&["pane.*"])).await;
+    let web = participant(&server, &token, "web").await;
+    let info: PaneInfo = call(
+        &web,
+        "pane.create",
+        &CreateRequest {
+            cols: 80,
+            rows: 24,
+            profile: "demo".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("pane.create");
+    assert_eq!(
+        (
+            info.created_by.as_str(),
+            info.profile.as_str(),
+            info.sandboxed
+        ),
+        ("token:web", "demo", false)
+    );
+    raw(&web, &info.pane_id, "echo before-reload\n")
+        .await
+        .unwrap();
+    wait_text(&web, &info.pane_id, |lines| {
+        lines.iter().any(|line| line == "before-reload")
+    })
+    .await;
+
+    server.reload().await;
+    server
+        .wait_logged("pane provider took over 1 pane(s) after a reload")
+        .await;
+    drop((owner, web));
+    let owner = server.owner().await;
+    let after = wait_instance(&server, &owner, "panes", "up again", |info| {
+        info.state == "up"
+    })
+    .await;
+    assert_eq!(after.pid, provider.pid, "the provider kept its process");
+    let panes = list(&owner).await;
+    assert_eq!(panes.len(), 1);
+    let pane = &panes[0];
+    assert_eq!(pane.pane_id, info.pane_id);
+    assert_eq!(pane.pid, info.pid);
+    assert_eq!(
+        (
+            pane.created_by.as_str(),
+            pane.profile.as_str(),
+            pane.sandboxed
+        ),
+        ("token:web", "demo", false)
+    );
+    // The shell runs on, its screen kept, and takes input.
+    wait_text(&owner, &info.pane_id, |lines| {
+        lines.iter().any(|line| line == "before-reload")
+    })
+    .await;
+    raw(&owner, &info.pane_id, "echo after-reload\n")
+        .await
+        .unwrap();
+    wait_text(&owner, &info.pane_id, |lines| {
+        lines.iter().any(|line| line == "after-reload")
+    })
+    .await;
+    // Its creator, connected again with its token, still has it as its own.
+    let web = participant(&server, &token, "web").await;
+    assert_eq!(list(&web).await.len(), 1);
+    raw(&web, &info.pane_id, "echo by-its-creator\n")
+        .await
+        .unwrap();
+    wait_text(&web, &info.pane_id, |lines| {
+        lines.iter().any(|line| line == "by-its-creator")
+    })
+    .await;
+}
+
+/// A reload that goes wrong in the pane provider, see `tilrd-common/src/fail.rs`.
+#[cfg(feature = "failpoints")]
+mod failpoints {
+    use super::*;
 
     /// A pane provider whose successor cannot resume (its check fails) does not exec:
     /// it says `Hello` again with the old code and keeps its panes.
-    #[cfg(feature = "failpoints")]
     #[tokio::test]
     async fn a_pane_provider_whose_successor_fails_its_check_keeps_its_panes() {
+        use common::bus_instances::{wait_instance, wait_up};
+        use common::bus_panes::{call, list, raw, wait_text};
+        use pane_provider::start;
+        use tilr_bus::pane::{CreateRequest, PaneInfo};
         let server = start("panes-resume=error");
         let owner = server.owner().await;
         let provider = wait_up(&server, &owner, "panes").await;
