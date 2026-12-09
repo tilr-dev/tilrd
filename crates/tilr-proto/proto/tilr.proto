@@ -1119,7 +1119,8 @@ message SupervisorState {
   repeated PaneState panes = 3;
   // Version of this message's layout and meaning. A supervisor only hands
   // over to an executable that reads the version it writes. 0 = written
-  // before versions were recorded, same as 1; 1 named panes by number.
+  // before versions were recorded, same as 1; 1 named panes by number; 3
+  // carries the instances of bus.toml (`instances`).
   uint32 format = 4;
   // The id the next connection gets, so ids (and HelloAck.seq_base) are not
   // given out twice across a reload. 0 = not recorded: start from 1.
@@ -1133,6 +1134,22 @@ message SupervisorState {
   // The last ClipboardWrite.transfer_id given out, so ids only grow across
   // a reload. 0 = not recorded.
   uint64 last_copy_id = 9;
+  // The instances of bus.toml that were up, carried across the exec with
+  // their processes (format 3). Each was told `reloading` on its connection
+  // and says Hello on it again to the successor.
+  repeated InstanceState instances = 10;
+}
+
+message InstanceState {
+  string name = 1;
+  uint32 pid = 2;
+  // Descriptor of the instance's bus connection (descriptor 3 or the
+  // accepted instance socket), left open across the exec.
+  int32 connection = 3;
+  // Descriptors of the pipes from the instance's stdout and stderr; -1: none.
+  int32 stdout = 4;
+  int32 stderr = 5;
+  uint32 restarts = 6;
 }
 
 message PaneState {

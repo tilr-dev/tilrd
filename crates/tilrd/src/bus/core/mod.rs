@@ -70,6 +70,8 @@ pub struct Core {
     pub supervisor: SupervisorHandle,
     pub broker: BrokerHandle,
     pub features: Features,
+    /// The instances the previous image left (a reload), for the runner to adopt.
+    pub handed_over: Vec<tilr_proto::InstanceState>,
 }
 
 /// The features a server can be run without (B14), as `server.info.features` names

@@ -29,7 +29,8 @@
 //! Environment: `TEST_CLIENT_NAME` (else `TILR_INSTANCE`, else `test-runtime`) is the
 //! client name; `TEST_SUBSCRIBE` names patterns (comma-separated) to subscribe to at
 //! start; `TEST_NO_HELLO` set: connect (or keep descriptor 3) and never say `Hello`;
-//! `TEST_STDERR` is written to stderr at start. It exits 0 when its connection ends,
+//! `TEST_STDERR` is written to stderr at start; `TEST_RESUME=0`: told `reloading`, end
+//! the connection instead of saying `Hello` again. It exits 0 when its connection ends,
 //! unless `test.close_bus` closed it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -266,6 +267,8 @@ async fn subscribe(bus: &Bus, pattern: &str) -> Result<(), BusError> {
 fn options(client_name: &str) -> ConnectOptions {
     let unary = MethodSpec::unary;
     ConnectOptions::new(client_name)
+        // Across a reload of the server, unless `TEST_RESUME=0` (it then exits).
+        .resume_on_reload(std::env::var("TEST_RESUME").as_deref() != Ok("0"))
         .provide(
             unary("test.echo"),
             Handler::unary(|request: Request| async move {

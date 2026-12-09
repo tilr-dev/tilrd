@@ -113,6 +113,20 @@ pub struct Out {
     bulk_queued: Arc<AtomicUsize>,
     /// Their bytes.
     bulk_bytes: Arc<AtomicUsize>,
+    /// A stream connection held across a reload of the server.
+    hold: Arc<StreamHold>,
+}
+
+/// How a reload of the server holds an instance's stream connection (D2): the reader
+/// stops between two envelopes, then the writer writes out what is queued (the
+/// `ConnectionError{reloading}`) and stops; neither closes the socket, whose
+/// descriptor crosses the exec.
+#[derive(Default)]
+pub struct StreamHold {
+    reader: Notify,
+    reader_held: Notify,
+    writer: Notify,
+    writer_held: Notify,
 }
 
 impl Out {
@@ -285,6 +299,35 @@ impl Out {
         false
     }
 
+    /// Hold a stream connection for a reload of the server: stop reading, send
+    /// `ConnectionError{reloading}`, write out what is queued and stop writing, the
+    /// socket left open. False if either side did not stop in time (a stuck writer,
+    /// or a WebSocket, which is never held).
+    pub async fn hold_for_reload(&self) -> bool {
+        if self.framing != Framing::Stream {
+            return false;
+        }
+        let hold = &self.hold;
+        hold.reader.notify_one();
+        if tokio::time::timeout(CLOSE_TIMEOUT, hold.reader_held.notified())
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        self.send(
+            Msg::ConnectionError(connection_error(
+                codes::RELOADING,
+                "the server is reloading: say Hello again on this connection",
+            )),
+            Lane::Interactive,
+        );
+        hold.writer.notify_one();
+        tokio::time::timeout(CLOSE_TIMEOUT, hold.writer_held.notified())
+            .await
+            .is_ok()
+    }
+
     /// Close at once with a WebSocket close code.
     pub fn close(&self, code: u16, reason: &'static str) {
         self.closing.store(true, Ordering::Relaxed);
@@ -418,6 +461,7 @@ pub(super) fn out(
             queued_bytes: Arc::new(AtomicUsize::new(0)),
             bulk_queued: Arc::new(AtomicUsize::new(0)),
             bulk_bytes: Arc::new(AtomicUsize::new(0)),
+            hold: Arc::default(),
         },
         outbox,
         closing,
@@ -842,10 +886,24 @@ pub(super) fn spawn_stream(
         let mut outbox = WriterQueue::new(outbox, &out);
         let drained = Arc::clone(&out.drained);
         let written = Written::new(&out, &broker);
+        let hold = Arc::clone(&out.hold);
+        let writer_hold = Arc::clone(&hold);
         let mut write = tokio::spawn(async move {
             loop {
                 let outgoing = tokio::select! {
                     biased;
+                    () = writer_hold.writer.notified() => {
+                        while let Some(Outgoing { packet, .. }) = outbox.try_recv() {
+                            if writer.write_all(&packet).await.is_err() {
+                                break;
+                            }
+                        }
+                        let _ = writer.flush().await;
+                        // Held for the exec: the socket stays open, unread and unwritten.
+                        writer_hold.writer_held.notify_one();
+                        std::future::pending::<()>().await;
+                        unreachable!()
+                    }
                     how = closing.recv() => {
                         if matches!(how, Some(Closing::Flush)) {
                             while let Some(Outgoing { packet, .. }) = outbox.try_recv() {
@@ -873,6 +931,7 @@ pub(super) fn spawn_stream(
         });
         let peer = seat.peer;
         let transport = seat.transport;
+        let resumed = seat.resumed;
         let mut seat = Some(seat);
         let mut greeted = false;
         let mut buf = BytesMut::with_capacity(64 << 10);
@@ -883,6 +942,12 @@ pub(super) fn spawn_stream(
                     let read = tokio::select! {
                         biased;
                         _ = &mut write => break "closed by the broker".to_owned(),
+                        () = hold.reader.notified() => {
+                            // Held for the exec: nothing more is read here.
+                            hold.reader_held.notify_one();
+                            std::future::pending::<()>().await;
+                            unreachable!()
+                        }
                         read = reader.read_buf(&mut buf) => read,
                     };
                     match read {
@@ -896,6 +961,10 @@ pub(super) fn spawn_stream(
             };
             if greeted {
                 broker.on_envelope(id, envelope);
+            } else if resumed && !matches!(envelope.msg, Some(Msg::Hello(_))) {
+                // A connection handed over by a reload: what the instance wrote before
+                // its new Hello answers what the previous image was told (D2).
+                continue;
             } else {
                 broker.ready().await;
                 greeted = greet(

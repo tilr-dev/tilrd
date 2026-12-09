@@ -30,11 +30,20 @@
 //! killed, then the leader reaped, so a reused pid is never hit. A planned stop first
 //! drains the connection (`BrokerHandle::drain_connection`): no new calls by method, the
 //! ones in flight answered; the drain ends at once when the server exits.
+//!
+//! # Across a reload of the server (D2)
+//!
+//! An instance that is up is not stopped: its connection is held (told `reloading`, left
+//! open and unread), and its pid, connection and output pipes go to the successor in the
+//! state file ([`Runner::hand_over`]). The successor adopts the process (it is still its
+//! child: an exec keeps the pid) and attaches the connection again; the instance says
+//! `Hello` on it again. When the exec fails, this image attaches it again itself.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::future::Future;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,6 +52,7 @@ use std::time::{Duration, Instant};
 
 use tilr_bus::bus::{ConnectionError, Hello};
 use tilr_bus::{BusError, codes, env as bus_env};
+use tilr_proto::InstanceState;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::UnixListener;
 use tokio::process::{Child, Command};
@@ -196,6 +206,8 @@ struct Shared {
     queue: tokio::sync::Mutex<()>,
     /// True while the server exits or execs: a drain in progress ends at once.
     exit: watch::Sender<bool>,
+    /// The instances handed over to an exec, each waiting to be told it failed.
+    parked: Mutex<Vec<oneshot::Sender<()>>>,
 }
 
 #[derive(Default)]
@@ -240,6 +252,47 @@ enum Cmd {
         drain: Duration,
         done: oneshot::Sender<Result<(u32, u32), BusError>>,
     },
+    /// The server execs: hold the connection and answer what the successor adopts,
+    /// then wait to be told the exec failed. `None`: not up, so stopped instead.
+    HandOver(oneshot::Sender<Option<(InstanceState, oneshot::Sender<()>)>>),
+}
+
+/// An instance's process left by the previous image (`SupervisorState.instances`).
+pub struct Adopted {
+    pid: u32,
+    connection: OwnedFd,
+    output: [Option<OwnedFd>; 2],
+    restarts: u32,
+}
+
+impl Adopted {
+    /// Take the descriptors `state` names.
+    ///
+    /// # Safety
+    ///
+    /// The previous image left them open for this one, and nothing else here owns them.
+    pub unsafe fn from_state(state: &InstanceState) -> Option<(String, Self)> {
+        let own = |fd: i32| {
+            // SAFETY: as the caller promises.
+            (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+        };
+        let connection = own(state.connection);
+        let output = [own(state.stdout), own(state.stderr)];
+        let connection = connection?;
+        Some((
+            state.name.clone(),
+            Self {
+                pid: state.pid,
+                connection,
+                output,
+                restarts: state.restarts,
+            },
+        ))
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|err| err.into_inner())
 }
 
 fn not_found(name: &str) -> BusError {
@@ -262,6 +315,7 @@ impl Runner {
             table: Mutex::new(Table::default()),
             queue: tokio::sync::Mutex::new(()),
             exit: watch::Sender::new(false),
+            parked: Mutex::new(Vec::new()),
         }))
     }
 
@@ -277,18 +331,28 @@ impl Runner {
         }
     }
 
-    /// `bus.toml` now: read at start. A bad file is logged and leaves no instances.
-    pub fn start_from_file(&self) {
+    /// `bus.toml` now: read at start, adopting what a reload left. A bad file is logged
+    /// and leaves no instances (an adopted one is killed).
+    pub fn start_from_file(&self, adopted: Vec<(String, Adopted)>) {
         match self.load() {
-            Ok(config) => self.install(config),
+            Ok(config) => self.install_adopting(config, adopted),
             Err(err) => {
                 tracing::error!(target: "tilrd::bus", "no instances are started: {err}");
+                adopted
+                    .into_iter()
+                    .for_each(|(_, adopted)| release(adopted));
             }
         }
     }
 
     /// Take `config` as the first and start its `autostart` instances.
     pub fn install(&self, config: BusConfig) {
+        self.install_adopting(config, Vec::new());
+    }
+
+    /// [`install`](Self::install), adopting first the instances the previous image left
+    /// (a reload); one `config` no longer names is killed.
+    pub fn install_adopting(&self, config: BusConfig, adopted: Vec<(String, Adopted)>) {
         self.declare(&config);
         let names: Vec<String> = {
             let mut table = self.table();
@@ -307,7 +371,24 @@ impl Runner {
                 .map(|(name, _)| name.clone())
                 .collect()
         };
+        let mut adopting = Vec::new();
+        for (name, adopted) in adopted {
+            let known = self.with_entry(&name, |entry| {
+                entry.wanted = true;
+                entry.snap.restarts = adopted.restarts;
+            });
+            if known.is_some() {
+                adopting.push(name.clone());
+                self.begin_adopted(&name, adopted);
+            } else {
+                tracing::info!(target: "tilrd::bus", "instance {name} is no longer in bus.toml: stopped");
+                release(adopted);
+            }
+        }
         for name in names {
+            if adopting.contains(&name) {
+                continue;
+            }
             // A start that fails is retried by its lifecycle; nobody waits here.
             let _ = self.begin_start(&name, false);
         }
@@ -484,7 +565,7 @@ impl Runner {
         })
     }
 
-    /// Before the server execs or exits: stop every instance (SIGTERM to its group,
+    /// Before the server exits: stop every instance (SIGTERM to its group,
     /// SIGKILL after [`KILL_AFTER`]) and start nothing until [`resume_all`](Self::resume_all).
     /// A drain in progress (`bus.stop`, `bus.reload`) ends at once.
     pub async fn stop_all(&self) {
@@ -519,6 +600,7 @@ impl Runner {
     /// A reload that did not happen: start again what [`stop_all`](Self::stop_all) stopped.
     pub fn resume_all(&self) {
         self.0.exit.send_replace(false);
+        let parked = std::mem::take(&mut *lock(&self.0.parked));
         let names: Vec<String> = {
             let mut table = self.table();
             table.exiting = false;
@@ -529,9 +611,46 @@ impl Runner {
                 .map(|(name, _)| name.clone())
                 .collect()
         };
+        // The instances held for the exec attach their connections again.
+        for resume in parked {
+            let _ = resume.send(());
+        }
         for name in names {
             let _ = self.begin_start(&name, false);
         }
+    }
+
+    /// Before the server execs its successor: hold the connection of every instance
+    /// that is up and answer what the successor adopts; stop the others (they are
+    /// started again by the successor, or by [`resume_all`](Self::resume_all) when the
+    /// exec fails). Nothing starts until then.
+    pub async fn hand_over(&self) -> Vec<InstanceState> {
+        self.0.exit.send_replace(true);
+        let lives: Vec<_> = {
+            let mut table = self.table();
+            table.exiting = true;
+            table
+                .instances
+                .values()
+                .filter_map(|entry| entry.life.clone())
+                .collect()
+        };
+        let mut answers = Vec::new();
+        for life in lives {
+            let (tx, rx) = oneshot::channel();
+            if life.send(Cmd::HandOver(tx)).is_ok() {
+                answers.push(rx);
+            }
+        }
+        let mut handed = Vec::new();
+        for rx in answers {
+            // An instance being stopped ends its task without an answer.
+            if let Ok(Some((state, resume))) = rx.await {
+                handed.push(state);
+                lock(&self.0.parked).push(resume);
+            }
+        }
+        handed
     }
 
     /// Start `name`'s lifecycle task, or ask the running one to report; the receiver
@@ -570,9 +689,33 @@ impl Runner {
             cmds: life_rx,
             waiters: vec![tx],
             reload: None,
+            adopted: None,
         };
         tokio::spawn(life.run());
         Ok(rx)
+    }
+
+    /// Start `name`'s lifecycle task on a process the previous image left.
+    fn begin_adopted(&self, name: &str, adopted: Adopted) {
+        let (life_tx, life_rx) = mpsc::unbounded_channel();
+        let started = self.with_entry(name, |entry| {
+            entry.life = Some(life_tx);
+            entry.snap.state = State::Starting;
+            entry.snap.pid = adopted.pid;
+        });
+        if started.is_none() {
+            release(adopted);
+            return;
+        }
+        let life = Life {
+            runner: self.clone(),
+            name: name.to_owned(),
+            cmds: life_rx,
+            waiters: Vec::new(),
+            reload: None,
+            adopted: Some(adopted),
+        };
+        tokio::spawn(life.run());
     }
 
     async fn stop_now(&self, name: &str, drain: Duration) -> Result<(), BusError> {
@@ -826,7 +969,20 @@ pub fn start(core: &Core) -> Runner {
         config_dir,
         crate::clipboard::runtime_dir(),
     );
-    runner.start_from_file();
+    let adopted = core
+        .handed_over
+        .iter()
+        .filter_map(|state| {
+            // SAFETY: the previous image left these descriptors open for this one;
+            // `handed_over` is read here only, once.
+            let adopted = unsafe { Adopted::from_state(state) };
+            if adopted.is_none() {
+                tracing::error!(target: "tilrd::bus", "instance {} lost in the reload: no connection", state.name);
+            }
+            adopted
+        })
+        .collect();
+    runner.start_from_file(adopted);
     let held = runner.clone();
     let _ = core
         .supervisor
@@ -841,16 +997,24 @@ fn runner_of(supervisor: &Supervisor) -> Option<Runner> {
         .and_then(|slot| slot.0.clone())
 }
 
-/// Hook (`supervisor.rs`): the server exits or is about to exec its successor, which
-/// starts the instances again from `bus.toml`: stop them all now.
+/// Hook (`supervisor.rs`): the server exits: stop every instance now.
 pub async fn stop_for_exit(supervisor: &Supervisor) {
     if let Some(runner) = runner_of(supervisor) {
         runner.stop_all().await;
     }
 }
 
-/// Hook (`supervisor.rs`): the exec did not happen and the server carries on: start
-/// the instances `stop_for_exit` stopped.
+/// Hook (`supervisor.rs`): the server is about to exec its successor: hold every
+/// instance that is up for it to adopt, stop the rest.
+pub async fn hand_over_for_exec(supervisor: &Supervisor) -> Vec<InstanceState> {
+    match runner_of(supervisor) {
+        Some(runner) => runner.hand_over().await,
+        None => Vec::new(),
+    }
+}
+
+/// Hook (`supervisor.rs`): the exec did not happen and the server carries on: attach
+/// again the instances held for it and start those stopped.
 pub fn resume_after_failed_exit(supervisor: &Supervisor) {
     if let Some(runner) = runner_of(supervisor) {
         runner.resume_all();
@@ -872,6 +1036,8 @@ struct Life {
     cmds: mpsc::UnboundedReceiver<Cmd>,
     waiters: Vec<oneshot::Sender<StartResult>>,
     reload: Option<ReloadWait>,
+    /// The process to adopt instead of starting one (a reload of the server).
+    adopted: Option<Adopted>,
 }
 
 enum Outcome {
@@ -993,29 +1159,43 @@ impl Life {
                         self.reload = Some(ReloadWait { old_pid: 0, done });
                         return Paused::Reload;
                     }
+                    Some(Cmd::HandOver(answer)) => {
+                        self.finish(None);
+                        let _ = answer.send(None);
+                        return Paused::Stopped;
+                    }
                 },
             }
         }
     }
 
-    /// One process, from its start to its end.
+    /// One process, from its start (or adoption) to its end.
     async fn attempt(&mut self) -> Outcome {
         let Some((spec, module)) = self.runner.specs(&self.name) else {
+            if let Some(adopted) = self.adopted.take() {
+                release(adopted);
+            }
             self.finish(None);
             return Outcome::Stopped;
         };
+        let adopted = self.adopted.take();
         // The server is exiting (a reload drained into it, or a pause ended): no new
         // process; `resume_all` starts it again if the exec fails.
-        if self.runner.table().exiting {
+        if adopted.is_none() && self.runner.table().exiting {
             self.finish(None);
             return Outcome::Stopped;
         }
+        let pid = adopted.as_ref().map_or(0, |adopted| adopted.pid);
         self.set(|snap| {
             snap.state = State::Starting;
-            snap.pid = 0;
+            snap.pid = pid;
             snap.conn = None;
         });
-        let mut running = match launch(&self.runner, &self.name, &spec, &module) {
+        let running = match adopted {
+            Some(adopted) => adopt(&self.runner, &self.name, &spec, adopted),
+            None => launch(&self.runner, &self.name, &spec, &module),
+        };
+        let mut running = match running {
             Ok(running) => running,
             Err(error) => {
                 tracing::error!(target: "tilrd::bus", "instance {}: {}", self.name, error.message);
@@ -1029,9 +1209,29 @@ impl Life {
         // Each change of the listing is logged after it is made, so a reader of the log
         // finds it in `bus.instances` (the tests wait on these lines).
         self.set(|snap| snap.pid = pid);
-        tracing::info!(target: "tilrd::bus", "instance {} started (pid {pid})", self.name);
+        if running.child.is_some() {
+            tracing::info!(target: "tilrd::bus", "instance {} started (pid {pid})", self.name);
+        } else {
+            tracing::info!(target: "tilrd::bus", "instance {} adopted after the reload (pid {pid})", self.name);
+        }
         let started = Instant::now();
+        loop {
+            match self.serve(&spec, &mut running, started).await {
+                Served::Ended(outcome) => return outcome,
+                Served::Resume => {}
+            }
+        }
+    }
 
+    /// The process `running` from its `Hello` on its connection to its end, or until a
+    /// held connection is to be attached again (an exec that failed).
+    async fn serve(
+        &mut self,
+        spec: &InstanceSpec,
+        running: &mut Running,
+        started: Instant,
+    ) -> Served {
+        let pid = running.pid;
         // Until its Hello.
         let limit = tokio::time::sleep(process_hello_limit());
         tokio::pin!(limit);
@@ -1045,50 +1245,57 @@ impl Life {
                             None => format!("its connection ended before it said Hello: {}", ended.reason),
                         };
                         tracing::error!(target: "tilrd::bus", "instance {}: {why}", self.name);
-                        terminate(&mut running).await;
+                        terminate(running).await;
                         self.resolve(Err(BusError::new(
                             codes::START_FAILED,
                             format!("{} did not come up: {why}", self.name),
                         )));
-                        return Outcome::Failed { ran: started.elapsed() };
+                        return Served::Ended(Outcome::Failed { ran: started.elapsed() });
                     }
                     None => std::future::pending::<()>().await,
                 },
                 () = exec::exited(pid, &mut running.sigchld) => {
-                    let status = reap(&mut running).await;
+                    let status = reap(running).await;
                     let how = describe(&status);
                     tracing::error!(target: "tilrd::bus", "instance {} {how} before its Hello", self.name);
                     self.resolve(Err(BusError::new(
                         codes::START_FAILED,
                         format!("{} {how} before it said Hello", self.name),
                     )));
-                    return Outcome::Failed { ran: started.elapsed() };
+                    return Served::Ended(Outcome::Failed { ran: started.elapsed() });
                 }
                 () = &mut limit => {
                     tracing::error!(target: "tilrd::bus", "instance {} said no Hello in time", self.name);
-                    terminate(&mut running).await;
+                    terminate(running).await;
                     self.resolve(Err(BusError::new(
                         codes::START_TIMEOUT,
                         format!("{} said no Hello in time", self.name),
                     )));
-                    return Outcome::Failed { ran: started.elapsed() };
+                    return Served::Ended(Outcome::Failed { ran: started.elapsed() });
                 }
                 cmd = self.cmds.recv() => match cmd {
                     None => {
-                        terminate(&mut running).await;
+                        terminate(running).await;
                         self.finish(None);
-                        return Outcome::Stopped;
+                        return Served::Ended(Outcome::Stopped);
                     }
                     Some(Cmd::Wait(tx)) => self.waiters.push(tx),
                     Some(Cmd::Stop { done, .. }) => {
-                        terminate(&mut running).await;
+                        terminate(running).await;
                         self.finish(Some(done));
-                        return Outcome::Stopped;
+                        return Served::Ended(Outcome::Stopped);
                     }
                     Some(Cmd::Reload { done, .. }) => {
-                        terminate(&mut running).await;
+                        terminate(running).await;
                         self.reload = Some(ReloadWait { old_pid: pid, done });
-                        return Outcome::Reload;
+                        return Served::Ended(Outcome::Reload);
+                    }
+                    // Not up: stopped, and started again by the successor.
+                    Some(Cmd::HandOver(answer)) => {
+                        terminate(running).await;
+                        self.finish(None);
+                        let _ = answer.send(None);
+                        return Served::Ended(Outcome::Stopped);
                     }
                 },
             }
@@ -1120,10 +1327,10 @@ impl Life {
         loop {
             tokio::select! {
                 () = exec::exited(pid, &mut running.sigchld) => {
-                    let status = reap(&mut running).await;
+                    let status = reap(running).await;
                     tracing::error!(target: "tilrd::bus", "instance {} {}", self.name, describe(&status));
                     conn.close(&self.runner.0.broker);
-                    return Outcome::Failed { ran: up.elapsed() };
+                    return Served::Ended(Outcome::Failed { ran: up.elapsed() });
                 }
                 changed = state.changed() => {
                     let ended = match (&changed, &*state.borrow()) {
@@ -1133,36 +1340,97 @@ impl Life {
                     };
                     if let Some(reason) = ended {
                         tracing::error!(target: "tilrd::bus", "instance {}: its connection ended: {reason}", self.name);
-                        terminate(&mut running).await;
+                        terminate(running).await;
                         conn.close(&self.runner.0.broker);
-                        return Outcome::Failed { ran: up.elapsed() };
+                        return Served::Ended(Outcome::Failed { ran: up.elapsed() });
                     }
                 }
                 cmd = self.cmds.recv() => match cmd {
                     None => {
-                        wind_down(&self.runner, &mut running, &mut conn, Duration::ZERO).await;
+                        wind_down(&self.runner, running, &mut conn, Duration::ZERO).await;
                         self.finish(None);
-                        return Outcome::Stopped;
+                        return Served::Ended(Outcome::Stopped);
                     }
                     Some(Cmd::Wait(tx)) => {
                         let _ = tx.send(Ok(pid));
                     }
                     Some(Cmd::Stop { drain, done }) => {
                         self.draining(conn.id).await;
-                        wind_down(&self.runner, &mut running, &mut conn, drain).await;
+                        wind_down(&self.runner, running, &mut conn, drain).await;
                         self.finish(Some(done));
-                        return Outcome::Stopped;
+                        return Served::Ended(Outcome::Stopped);
                     }
                     Some(Cmd::Reload { drain, done }) => {
                         self.draining(conn.id).await;
-                        wind_down(&self.runner, &mut running, &mut conn, drain).await;
+                        wind_down(&self.runner, running, &mut conn, drain).await;
                         self.reload = Some(ReloadWait { old_pid: pid, done });
-                        return Outcome::Reload;
+                        return Served::Ended(Outcome::Reload);
+                    }
+                    Some(Cmd::HandOver(answer)) => {
+                        return self.hand_over(spec, running, conn, answer).await;
                     }
                 },
             }
         }
     }
+
+    /// Hold the connection for the exec and answer what the successor adopts; back
+    /// only if the exec failed, with the connection attached again here.
+    async fn hand_over(
+        &mut self,
+        spec: &InstanceSpec,
+        running: &mut Running,
+        mut conn: Conn,
+        answer: oneshot::Sender<Option<(InstanceState, oneshot::Sender<()>)>>,
+    ) -> Served {
+        let broker = &self.runner.0.broker;
+        let fd = conn.shutter.0.as_ref().map(AsRawFd::as_raw_fd);
+        let held = match fd {
+            Some(_) => broker.hold_for_reload(conn.id).await,
+            None => false,
+        };
+        let Some(fd) = fd.filter(|_| held) else {
+            tracing::error!(target: "tilrd::bus", "instance {}: its connection could not be held for the reload: stopped", self.name);
+            wind_down(&self.runner, running, &mut conn, Duration::ZERO).await;
+            self.finish(None);
+            let _ = answer.send(None);
+            return Served::Ended(Outcome::Stopped);
+        };
+        self.set(|snap| {
+            snap.state = State::Starting;
+            snap.conn = None;
+        });
+        let restarts = self
+            .runner
+            .with_entry(&self.name, |entry| entry.snap.restarts)
+            .unwrap_or_default();
+        let raw = |fd: &Option<OwnedFd>| fd.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+        let state = InstanceState {
+            name: self.name.clone(),
+            pid: running.pid,
+            connection: fd,
+            stdout: raw(&running.output[0]),
+            stderr: raw(&running.output[1]),
+            restarts,
+        };
+        let (resume, resumed) = oneshot::channel();
+        tracing::info!(target: "tilrd::bus", "instance {} is held for the reload (pid {})", self.name, running.pid);
+        if answer.send(Some((state, resume))).is_ok() {
+            // Until the exec; past it only when it failed.
+            let _ = resumed.await;
+        }
+        tracing::info!(target: "tilrd::bus", "instance {} says Hello again after a failed reload", self.name);
+        let fd = conn.shutter.0.take().expect("the held descriptor");
+        attach_resumed(&self.runner, &self.name, spec, running, fd);
+        Served::Resume
+    }
+}
+
+/// How [`Life::serve`] ended.
+enum Served {
+    Ended(Outcome),
+    /// The connection was held for an exec that failed and is attached again.
+    Resume,
 }
 
 fn describe(status: &std::io::Result<std::process::ExitStatus>) -> String {
@@ -1197,21 +1465,88 @@ async fn exiting(runner: &Runner) {
 /// gone, then reap the leader. The group is signalled only while the leader is not
 /// reaped (a zombie keeps its pid, and so the group's id, from being reused).
 async fn terminate(running: &mut Running) {
-    if running.child.id().is_none() {
+    if running.reaped {
         return;
     }
     let pid = running.pid;
     kill_group(pid, libc::SIGTERM);
     let _ = tokio::time::timeout(KILL_AFTER, exec::exited(pid, &mut running.sigchld)).await;
     kill_group(pid, libc::SIGKILL);
-    let _ = running.child.wait().await;
+    let _ = wait_leader(running).await;
 }
 
 /// The leader has exited and is not reaped yet: kill what its group still holds (the
 /// zombie keeps the group's id from being reused), then reap it.
 async fn reap(running: &mut Running) -> std::io::Result<std::process::ExitStatus> {
-    kill_group(running.pid, libc::SIGKILL);
-    running.child.wait().await
+    if !running.reaped {
+        kill_group(running.pid, libc::SIGKILL);
+    }
+    wait_leader(running).await
+}
+
+/// Reap the leader once it has exited: by its `Child`, or, adopted from the previous
+/// image, by its pid.
+async fn wait_leader(running: &mut Running) -> std::io::Result<std::process::ExitStatus> {
+    let status = match &mut running.child {
+        Some(child) => child.wait().await,
+        None if running.reaped => Err(std::io::Error::other("reaped already")),
+        None => {
+            exec::exited(running.pid, &mut running.sigchld).await;
+            waitpid(running.pid)
+        }
+    };
+    running.reaped = true;
+    status
+}
+
+/// Reap the child `pid`, which has exited.
+fn waitpid(pid: u32) -> std::io::Result<std::process::ExitStatus> {
+    let mut status = 0;
+    loop {
+        // SAFETY: waitpid writes the status to a valid int.
+        let found = unsafe { libc::waitpid(pid as libc::pid_t, &raw mut status, 0) };
+        if found != -1 {
+            return Ok(std::process::ExitStatus::from_raw(status));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINTR) {
+            return Err(err);
+        }
+    }
+}
+
+/// Whether `pid` is a child of this process not reaped yet (an exec keeps them).
+fn is_child(pid: u32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    // SAFETY: an all-zero siginfo_t is a valid value of it.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a valid siginfo_t to write to.
+    unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &raw mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        ) != -1
+    }
+}
+
+/// An adopted process nobody wants any more (gone from `bus.toml`): kill its group and
+/// reap it.
+fn release(adopted: Adopted) {
+    let pid = adopted.pid;
+    drop(adopted);
+    if !is_child(pid) {
+        return;
+    }
+    kill_group(pid, libc::SIGKILL);
+    tokio::spawn(async move {
+        let mut sigchld = signal(SignalKind::child()).ok();
+        exec::exited(pid, &mut sigchld).await;
+        let _ = waitpid(pid);
+    });
 }
 
 fn kill_group(pid: u32, signal: libc::c_int) {
@@ -1272,15 +1607,21 @@ impl Shutter {
 
 /// A started process and what belongs to it while it runs.
 struct Running {
-    child: Child,
+    /// `None`: adopted from the previous image (a reload), reaped by its pid.
+    child: Option<Child>,
     pid: u32,
+    /// The leader is reaped: its group is signalled no more.
+    reaped: bool,
     /// Wakes the wait for the leader's exit ([`exec::exited`]).
     sigchld: Option<Signal>,
     bound: mpsc::UnboundedReceiver<Bound>,
-    /// Keeps `bound` open while nothing else sends on it.
-    _bound_tx: mpsc::UnboundedSender<Bound>,
+    /// Keeps `bound` open while nothing else sends on it; a connection attached again
+    /// reports on it.
+    bound_tx: mpsc::UnboundedSender<Bound>,
     accept: Option<JoinHandle<()>>,
     socket_file: Option<PathBuf>,
+    /// Second descriptors of the pipes from stdout and stderr, for a successor to read.
+    output: [Option<OwnedFd>; 2],
 }
 
 impl Drop for Running {
@@ -1434,10 +1775,13 @@ fn launch(
     let Some(pid) = child.id() else {
         return Err(spawn_failed(name, "the process is gone already"));
     };
+    let mut output = [None, None];
     if let Some(stdout) = child.stdout.take() {
+        output[0] = stdout.as_fd().try_clone_to_owned().ok();
         tokio::spawn(pump(name.to_owned(), stdout));
     }
     if let Some(stderr) = child.stderr.take() {
+        output[1] = stderr.as_fd().try_clone_to_owned().ok();
         tokio::spawn(pump(name.to_owned(), stderr));
     }
 
@@ -1455,6 +1799,7 @@ fn launch(
                 transport: Transport::InstanceFd,
                 peer,
                 check: None,
+                resumed: false,
             },
         );
         tokio::spawn(watch_conn(attached, shutter, bound_tx.clone(), None, None));
@@ -1470,14 +1815,110 @@ fn launch(
         )));
     }
     Ok(Running {
-        child,
+        child: Some(child),
         pid,
+        reaped: false,
         sigchld,
         bound,
-        _bound_tx: bound_tx,
+        bound_tx,
         accept,
         socket_file,
+        output,
     })
+}
+
+/// Take over a process the previous image left (a reload of the server): read its
+/// output and attach its connection, on which it says `Hello` again.
+fn adopt(
+    runner: &Runner,
+    name: &str,
+    spec: &InstanceSpec,
+    adopted: Adopted,
+) -> Result<Running, BusError> {
+    let Adopted {
+        pid,
+        connection,
+        output,
+        ..
+    } = adopted;
+    if !is_child(pid) {
+        return Err(spawn_failed(
+            name,
+            format!("process {pid} left by the reload is gone"),
+        ));
+    }
+    // Before anything else, so a SIGCHLD of it is not missed.
+    let sigchld = signal(SignalKind::child()).ok();
+    let mut kept = [None, None];
+    for (fd, keep) in output.into_iter().zip(&mut kept) {
+        let Some(fd) = fd else {
+            continue;
+        };
+        let _ = crate::pty::set_cloexec(fd.as_raw_fd(), true);
+        *keep = fd.try_clone().ok();
+        match tokio::net::unix::pipe::Receiver::from_owned_fd(fd) {
+            Ok(pipe) => {
+                tokio::spawn(pump(name.to_owned(), pipe));
+            }
+            Err(err) => {
+                tracing::warn!(target: "tilrd::bus", "instance {name}: its output: {err}");
+            }
+        }
+    }
+    let _ = crate::pty::set_cloexec(connection.as_raw_fd(), true);
+    // Its socket served the first Hello only: nobody accepts on it any more.
+    if spec.connect == Connect::Socket {
+        let _ = std::fs::remove_file(config::socket_path(&runner.0.runtime_dir, name));
+    }
+    let (bound_tx, bound) = mpsc::unbounded_channel();
+    let running = Running {
+        child: None,
+        pid,
+        reaped: false,
+        sigchld,
+        bound,
+        bound_tx,
+        accept: None,
+        socket_file: None,
+        output: kept,
+    };
+    attach_resumed(runner, name, spec, &running, connection);
+    Ok(running)
+}
+
+/// Attach an instance's connection handed over by a reload: it must say `Hello` again,
+/// and what it sent before is skipped.
+fn attach_resumed(
+    runner: &Runner,
+    name: &str,
+    spec: &InstanceSpec,
+    running: &Running,
+    fd: OwnedFd,
+) {
+    let shutter = Shutter(fd.try_clone().ok());
+    let attached = runner.0.broker.attach_stream(
+        fd,
+        Seat {
+            identity: Identity::Instance(name.to_owned()),
+            rights: Some(Arc::new(spec.rights.clone())),
+            transport: match spec.connect {
+                Connect::Fd => Transport::InstanceFd,
+                Connect::Socket => Transport::InstanceSocket,
+            },
+            peer: Peer::Child {
+                pid: Some(running.pid),
+            },
+            check: None,
+            resumed: true,
+        },
+    );
+    tokio::spawn(watch_conn(
+        attached,
+        shutter,
+        running.bound_tx.clone(),
+        None,
+        None,
+    ));
 }
 
 /// Serve an instance socket: every connection is attached with a check of the one-time
@@ -1538,6 +1979,7 @@ async fn accept_loop(
                 transport: Transport::InstanceSocket,
                 peer,
                 check: Some(check),
+                resumed: false,
             },
         );
         tokio::spawn(watch_conn(

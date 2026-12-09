@@ -60,7 +60,7 @@ const STALE_AFTER: Duration = Duration::from_secs(60 * 60);
 
 /// Version of what a supervisor leaves its successor ([`SupervisorState`]).
 /// Raise it with any change an older or newer supervisor would misread.
-pub const STATE_FORMAT: u32 = 2;
+pub const STATE_FORMAT: u32 = 3;
 /// Version of what a reloading pane process leaves its successor
 /// (`PaneHandover`). Raise it with any change an older or newer pane
 /// process would misread. Kept here, with the supervisor's, because

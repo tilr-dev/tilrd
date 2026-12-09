@@ -407,7 +407,7 @@ async fn an_executable_that_reads_another_state_format_is_not_reloaded_into() {
         .unwrap();
     assert_eq!(
         String::from_utf8(formats.stdout).unwrap(),
-        "supervisor-state 2\npane-state 3\nunix-socket 1\nreload-check 1\n"
+        "supervisor-state 3\npane-state 3\nunix-socket 1\nreload-check 1\n"
     );
 
     // A version that runs fine but keeps the panes' state differently.
@@ -417,7 +417,7 @@ async fn an_executable_that_reads_another_state_format_is_not_reloaded_into() {
     let staged = dir.join("tilrd.new");
     std::fs::write(
         &staged,
-        format!("#!/bin/sh\n{STATE_FORMATS_STARTUP}echo 'supervisor-state 2\npane-state 2'\n"),
+        format!("#!/bin/sh\n{STATE_FORMATS_STARTUP}echo 'supervisor-state 3\npane-state 2'\n"),
     )
     .unwrap();
     let mut mode = std::fs::metadata(&staged).unwrap().permissions();

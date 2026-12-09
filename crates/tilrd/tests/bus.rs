@@ -3200,34 +3200,94 @@ async fn a_reserved_method_from_an_instance() {
     let _ = std::fs::remove_file(&tokens);
 }
 
+/// A reload of the server keeps the instances that are up (D2): the same process, its
+/// connection (descriptor 3 or the instance socket) held across the exec and greeted
+/// again, its subscriptions made again. One stopped by hand is started by the
+/// successor from `bus.toml`.
 #[tokio::test]
-async fn a_reload_stops_instances_and_the_successor_starts_them() {
+async fn an_instance_keeps_its_process_across_a_reload_of_the_server() {
+    let rights: &[(&str, &[&str])] = &[("provide", &["test.*"]), ("subscribe", &["test.*"])];
+    let subscribe = [("TEST_SUBSCRIBE", "test.ping")];
     let server = instances_server(
         format!(
-            "{}{}{}",
+            "{}{}{}{}",
             test_module("t", &[]),
-            instance("t-1", "t"),
-            instance("t-2", "t")
+            instance_with("t-1", "t", "", rights, &subscribe),
+            instance_with("t-2", "t", "connect = \"socket\"\n", rights, &subscribe),
+            instance("t-3", "t")
         ),
         &[],
     );
     let owner = server.owner().await;
     let t1 = wait_up(&server, &owner, "t-1").await;
     let t2 = wait_up(&server, &owner, "t-2").await;
-    // Stopped by hand: until the handover of `bus-reload` the successor reads `bus.toml`
-    // and starts what it says.
-    stop_instance(&owner, "t-2", None).await.unwrap();
+    let t3 = wait_up(&server, &owner, "t-3").await;
+    stop_instance(&owner, "t-3", None).await.unwrap();
     server.reload().await;
-    assert!(!alive(t1.pid), "the instance did not survive the exec");
     drop(owner);
     let owner = server.owner().await;
+    let echo = |name: &'static str| {
+        let owner = owner.clone();
+        async move {
+            let reply = bounded("test.echo", owner.call("test.echo", name, to(name)))
+                .await
+                .unwrap();
+            String::from_utf8(reply.payload.to_vec()).unwrap()
+        }
+    };
     for (name, before) in [("t-1", t1.pid), ("t-2", t2.pid)] {
-        let after = wait_instance(&server, &owner, name, "a new process", |info| {
-            info.state == "up" && info.pid != before
-        })
-        .await;
+        let after =
+            wait_instance(&server, &owner, name, "up again", |info| info.state == "up").await;
+        assert_eq!(after.pid, before, "{name} kept its process");
         assert_eq!(after.restarts, 0, "{name}");
+        // Its Subscribe went out before this reply: the subscription is back.
+        assert_eq!(echo(name).await, name);
     }
+    bounded("emit", owner.emit("test.ping", "after"))
+        .await
+        .unwrap();
+    for name in ["t-1", "t-2"] {
+        let records = bounded("test.records", owner.call("test.records", "1", to(name)))
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(records.payload.to_vec()).unwrap(),
+            "event test.ping owner after",
+            "{name}"
+        );
+    }
+    let t3_after = wait_instance(&server, &owner, "t-3", "a new process", |info| {
+        info.state == "up" && info.pid != t3.pid
+    })
+    .await;
+    assert_eq!(t3_after.restarts, 0);
+    assert!(!alive(t3.pid));
+}
+
+/// An instance that does not say `Hello` again when told `reloading` (it ends its
+/// connection and exits) is started again by the successor with backoff, and
+/// `restarts` counts it.
+#[tokio::test]
+async fn an_instance_that_exits_on_reloading_is_restarted() {
+    let server = instances_server(
+        format!(
+            "{}{}",
+            test_module("t", &[("TEST_RESUME", "0")]),
+            instance("t-1", "t")
+        ),
+        &[],
+    );
+    let owner = server.owner().await;
+    let before = wait_up(&server, &owner, "t-1").await;
+    server.reload().await;
+    drop(owner);
+    let owner = server.owner().await;
+    let after = wait_instance(&server, &owner, "t-1", "a new process", |info| {
+        info.state == "up" && info.pid != before.pid
+    })
+    .await;
+    assert!(after.restarts >= 1, "{after:?}");
+    assert!(!alive(before.pid));
     assert_eq!(calls(&owner, "test.echo", "x").await.unwrap(), "x");
 }
 
@@ -3281,8 +3341,11 @@ async fn a_reload_of_the_server_does_not_wait_for_a_long_drain() {
     assert_ne!(after.pid, before.pid);
 }
 
+/// A reload whose exec fails leaves the server running with its instances: each
+/// connection held for the exec is attached again here, and the instance says `Hello`
+/// on it again, its process the same.
 #[tokio::test]
-async fn a_failed_reload_starts_the_instances_again() {
+async fn a_failed_reload_keeps_the_instances() {
     let server = BusServer::start(BusOptions {
         bus_toml: Some(format!("{}{}", test_module("t", &[]), instance("t-1", "t"))),
         failpoints: "reload-before-exec=error".into(),
@@ -3292,14 +3355,13 @@ async fn a_failed_reload_starts_the_instances_again() {
     let before = wait_up(&server, &owner, "t-1").await;
     server.signal("-USR1");
     server.wait_logged("reload failed").await;
-    // Stopped before the exec, which did not happen: started again by this server.
-    let after = wait_instance(&server, &owner, "t-1", "a new process", |info| {
-        info.state == "up" && info.pid != before.pid
+    let after = wait_instance(&server, &owner, "t-1", "up again", |info| {
+        info.state == "up"
     })
     .await;
-    assert!(!alive(before.pid));
-    assert_eq!(calls(&owner, "test.echo", "x").await.unwrap(), "x");
+    assert_eq!(after.pid, before.pid);
     assert_eq!(after.restarts, 0);
+    assert_eq!(calls(&owner, "test.echo", "x").await.unwrap(), "x");
 }
 
 #[tokio::test]

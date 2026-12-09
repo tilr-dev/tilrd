@@ -187,6 +187,9 @@ pub struct Seat {
     pub transport: Transport,
     pub peer: Peer,
     pub check: Option<HelloCheck>,
+    /// A connection handed over by a reload of the server: what comes before its
+    /// `Hello` is skipped.
+    pub resumed: bool,
 }
 
 /// Cancellation of one call, shared by the broker and the handler

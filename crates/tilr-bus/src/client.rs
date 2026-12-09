@@ -1157,6 +1157,9 @@ pub struct ConnectOptions {
     /// Names this participant for as long as it runs (a UUID); empty = none.
     pub client_id: String,
     pub handshake_timeout: Duration,
+    /// Told `reloading`, say `Hello` again on the same connection and subscribe again
+    /// (an instance of `bus.toml` across a reload of the server).
+    pub resume_on_reload: bool,
     provides: Vec<(MethodSpec, Handler)>,
 }
 
@@ -1172,8 +1175,19 @@ impl ConnectOptions {
             client_name: client_name.into(),
             client_id: String::new(),
             handshake_timeout: HANDSHAKE_TIMEOUT,
+            resume_on_reload: false,
             provides: Vec::new(),
         }
+    }
+
+    /// Carry on across a reload of the server: told `ConnectionError{reloading}`, the
+    /// calls in flight fail with it, the handlers running are stopped, and the
+    /// connection says `Hello` again and, once greeted, subscribes again to what it
+    /// was subscribed to. For an instance of `bus.toml`, whose connection the server
+    /// keeps across its exec; anything else is closed by a reload all the same.
+    pub fn resume_on_reload(mut self, resume: bool) -> Self {
+        self.resume_on_reload = resume;
+        self
     }
 
     pub fn client_id(mut self, client_id: impl Into<String>) -> Self {
@@ -1254,6 +1268,8 @@ struct State {
     subscriptions: HashMap<u64, SubscriptionQueue>,
     served: HashMap<u64, Served>,
     closed: bool,
+    /// `Hello` said again after `reloading`; its `HelloAck` not come yet.
+    resuming: bool,
 }
 
 struct Inner {
@@ -1267,6 +1283,8 @@ struct Inner {
     state: Mutex<State>,
     credential: Mutex<Option<Credential>>,
     closed: watch::Sender<Option<CloseInfo>>,
+    /// The `Hello` said again after `reloading` (`ConnectOptions::resume_on_reload`).
+    resume: Option<wire::Hello>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1331,6 +1349,61 @@ impl Inner {
         state.next_id
     }
 
+    /// Told `reloading`: fail the calls in flight with `error`, stop the handlers
+    /// running, and say `Hello` again; [`resumed`](Self::resumed) finishes it.
+    fn resume_after_reload(&self, error: BusError) {
+        let Some(hello) = self.resume.clone() else {
+            return;
+        };
+        let mut state = lock(&self.state);
+        if state.closed {
+            return;
+        }
+        state.resuming = true;
+        let calls = std::mem::take(&mut state.calls);
+        let streams = std::mem::take(&mut state.streams);
+        let served = std::mem::take(&mut state.served);
+        drop(state);
+        for (_, reply) in calls {
+            let _ = reply.send(Err(error.clone()));
+        }
+        for (_, stream) in streams {
+            let _ = stream.tx.send(Err(error.clone()));
+        }
+        for (_, served) in served {
+            if let Some(abort) = served.abort {
+                abort.abort();
+            }
+            if let Some(gate) = served.gate {
+                gate.close();
+            }
+        }
+        // Queued behind what was sent before, which the server skips: everything
+        // after it reaches the server greeted again.
+        self.send_now(Msg::Hello(hello));
+    }
+
+    /// The `HelloAck` of a `Hello` said again: subscribe again (the replies, to ids
+    /// nobody waits on, are dropped).
+    fn resumed(&self, ack: wire::HelloAck) {
+        let mut state = lock(&self.state);
+        if !std::mem::take(&mut state.resuming) {
+            return;
+        }
+        let subscriptions: Vec<(u64, String)> = state
+            .subscriptions
+            .iter()
+            .map(|(&id, queue)| (id, queue.pattern.clone()))
+            .collect();
+        drop(state);
+        if !ack.credential.is_empty() {
+            *lock(&self.credential) = Some(Credential::from_bytes(ack.credential));
+        }
+        for (id, pattern) in subscriptions {
+            self.send_now(Msg::Subscribe(wire::Subscribe { id, pattern }));
+        }
+    }
+
     fn shutdown(&self, info: CloseInfo) {
         let mut state = lock(&self.state);
         if state.closed {
@@ -1379,7 +1452,7 @@ impl Bus {
             }
         }
         let handshake = handshake(transport, &options);
-        let (reader, writer, framing, auth, ack) =
+        let (reader, writer, framing, auth, ack, hello) =
             match tokio::time::timeout(options.handshake_timeout, handshake).await {
                 Ok(result) => result?,
                 Err(_) => {
@@ -1421,6 +1494,7 @@ impl Bus {
             state: Mutex::new(State::default()),
             credential: Mutex::new(credential),
             closed: watch::channel(None).0,
+            resume: options.resume_on_reload.then_some(hello),
         });
         tokio::spawn(write_loop(writer, out_rx, Arc::downgrade(&inner)));
         // The reader starts once the handle exists: a Call that came in the same
@@ -1449,7 +1523,17 @@ impl Bus {
 async fn handshake(
     transport: Transport,
     options: &ConnectOptions,
-) -> Result<(FrameReader, FrameWriter, Framing, HelloAuth, wire::HelloAck), BusError> {
+) -> Result<
+    (
+        FrameReader,
+        FrameWriter,
+        Framing,
+        HelloAuth,
+        wire::HelloAck,
+        wire::Hello,
+    ),
+    BusError,
+> {
     let (mut reader, mut writer, framing, auth) = open(transport).await?;
     let hello = wire::Hello {
         protocol_version: PROTOCOL_VERSION,
@@ -1469,7 +1553,7 @@ async fn handshake(
             .collect(),
     };
     let frame = framing
-        .encode(&envelope(Msg::Hello(hello)))
+        .encode(&envelope(Msg::Hello(hello.clone())))
         .map_err(|err| BusError::new(codes::TOO_LARGE, err.to_string()))?;
     writer
         .write(frame)
@@ -1506,7 +1590,7 @@ async fn handshake(
             ),
         ));
     }
-    Ok((reader, writer, framing, auth, ack))
+    Ok((reader, writer, framing, auth, ack, hello))
 }
 
 impl Bus {
@@ -2122,6 +2206,10 @@ fn dispatch(inner: &Arc<Inner>, handle: &Weak<Handle>, envelope: Envelope) {
         Msg::CredentialUpdate(update) => {
             *lock(&inner.credential) = Some(Credential::from_bytes(update.credential));
         }
+        Msg::ConnectionError(error) if error.code == codes::RELOADING && inner.resume.is_some() => {
+            inner.resume_after_reload(BusError::new(error.code, error.message));
+        }
+        Msg::HelloAck(ack) => inner.resumed(ack),
         Msg::ConnectionError(error) => {
             // bad_frame leaves the connection open; anything else is followed by
             // the close, and pending calls fail with this error.
@@ -2132,11 +2220,7 @@ fn dispatch(inner: &Arc<Inner>, handle: &Weak<Handle>, envelope: Envelope) {
                 });
             }
         }
-        Msg::Hello(_)
-        | Msg::HelloAck(_)
-        | Msg::Subscribe(_)
-        | Msg::Unsubscribe(_)
-        | Msg::Activate(_) => {}
+        Msg::Hello(_) | Msg::Subscribe(_) | Msg::Unsubscribe(_) | Msg::Activate(_) => {}
     }
 }
 

@@ -2057,9 +2057,12 @@ impl Acl {
             }
             instances
                 .iter()
+                // A seat younger than UNREGISTERED_GRACE may be of a connection being
+                // greeted: its Hello checks mark it seen before the broker registers it.
                 .filter(|(_, seat)| {
                     !open.contains(&seat.conn)
-                        && (seat.seen || seat.made.elapsed() > UNSEEN_INSTANCE)
+                        && ((seat.seen && seat.made.elapsed() >= UNREGISTERED_GRACE)
+                            || seat.made.elapsed() > UNSEEN_INSTANCE)
                 })
                 .map(|(rid, _)| rid.clone())
                 .collect()
@@ -3948,6 +3951,7 @@ mod tests {
             transport: Transport::InstanceFd,
             peer: Peer::Child { pid: None },
             check: None,
+            resumed: false,
         };
         let hello = Hello {
             protocol_version: 1,

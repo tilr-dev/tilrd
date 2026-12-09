@@ -17,9 +17,9 @@ existing pane tests stay green at each step.
 
 ## 3. Instances across a reload of the server
 
-- [ ] 3.1 Runner: no stop before the exec; `supervisor-state 3` carries each instance (name, pid, connection and listener descriptors, state, restarts); the successor adopts the processes; `state-formats` prints `supervisor-state 3`
-- [ ] 3.2 Broker and transport: `ConnectionError{reloading}` before the exec, the inherited descriptor attached as a connection that must say `Hello` again, envelopes before it skipped, the same identity, a new token
-- [ ] 3.3 Rust client: `ConnectOptions::resume_on_reload` (new `Hello`, subscriptions again); the Rust test instance uses it; verify `bus::an_instance_keeps_its_process_across_a_reload_of_the_server`, `bus::an_instance_that_exits_on_reloading_is_restarted`, every `bus::*` reload test
+- [x] 3.1 Runner: no stop before the exec; `supervisor-state 3` carries each instance (name, pid, connection and listener descriptors, state, restarts); the successor adopts the processes; `state-formats` prints `supervisor-state 3`
+- [x] 3.2 Broker and transport: `ConnectionError{reloading}` before the exec, the inherited descriptor attached as a connection that must say `Hello` again, envelopes before it skipped, the same identity, a new token
+- [x] 3.3 Rust client: `ConnectOptions::resume_on_reload` (new `Hello`, subscriptions again); the Rust test instance uses it; verify `bus::an_instance_keeps_its_process_across_a_reload_of_the_server`, `bus::an_instance_that_exits_on_reloading_is_restarted`, every `bus::*` reload test
 
 ## 4. The pane provider
 

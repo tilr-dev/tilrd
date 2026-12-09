@@ -949,8 +949,9 @@ and the test runtime (`crates/tilr-bus/examples/test_runtime.rs`) as the module;
 | The same call works over descriptor 3, an instance socket and a WebSocket | `bus::every_transport_speaks_the_same_envelopes` |
 | A length prefix over 16 MiB closes an instance's connection and the instance is restarted | `bus::a_frame_over_the_limit_closes_the_connection` |
 | An instance that provides a method of a reserved namespace is refused `reserved` and started again | `bus::reserved_namespaces_cannot_be_provided` |
-| A reload stops the instances before the exec and the successor starts them again from `bus.toml` | `bus::a_reload_stops_instances_and_the_successor_starts_them` |
-| A reload whose exec fails leaves the server running, and it starts the instances it stopped | `bus::a_failed_reload_starts_the_instances_again` |
+| A reload keeps the instances that are up: same process, connection held across the exec and greeted again, subscriptions made again; one stopped by hand is started by the successor from `bus.toml` | `bus::an_instance_keeps_its_process_across_a_reload_of_the_server` |
+| An instance that exits when told `reloading` is started again with backoff, and `restarts` counts it | `bus::an_instance_that_exits_on_reloading_is_restarted` |
+| A reload whose exec fails leaves the server running with its instances, each greeted again on its connection | `bus::a_failed_reload_keeps_the_instances` |
 | A reload of the server does not wait for an instance's drain: a `bus.stop` draining a long call ends at once; `drain_ms` over 30000 is `bad_request` | `bus::a_reload_of_the_server_does_not_wait_for_a_long_drain` |
 | The control methods take and answer proto3 JSON | `bus::the_control_methods_answer_json` |
 | `call_timeout_ms` of `bus.toml` bounds every call, read at start and applied on `bus.reload_config`: a call without a deadline gets it, a longer one is held to it, 0 is none and a call keeps a shorter one it names | `bus::call_timeout_ms_of_bus_toml_bounds_every_call` |

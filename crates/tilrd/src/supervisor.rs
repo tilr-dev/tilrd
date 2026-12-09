@@ -24,8 +24,8 @@ use bytes::{Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use tilr_proto::{
     ClientMessage, ClipboardAck, ClipboardPut, ClipboardWrite, CreatePane, Error as ProtoError,
-    Frame, HelloAck, HostEvent, PROTOCOL_VERSION, PaneCreated, PaneExited, PaneInfo, PaneList,
-    PaneState, PaneStatus, Pong, ServerMessage, Subscribe, SupervisorState, Viewer,
+    Frame, HelloAck, HostEvent, InstanceState, PROTOCOL_VERSION, PaneCreated, PaneExited, PaneInfo,
+    PaneList, PaneState, PaneStatus, Pong, ServerMessage, Subscribe, SupervisorState, Viewer,
     client_message::Msg, close, server_message,
 };
 use tokio::io::AsyncReadExt;
@@ -461,7 +461,11 @@ pub fn run(options: Options) -> Result<()> {
         .enable_all()
         .build()?
         .block_on(async move {
-            let state = reload::take_state()?;
+            let mut state = reload::take_state()?;
+            let handed_over = state
+                .as_mut()
+                .map(|state| std::mem::take(&mut state.instances))
+                .unwrap_or_default();
             reload::sweep_stale();
             files::sweep();
             if state.is_some() {
@@ -698,6 +702,7 @@ pub fn run(options: Options) -> Result<()> {
                     agent: agent.is_some(),
                     exec: options.exec,
                 },
+                handed_over,
             };
             let (methods, observers) = bus::core::registry(&core).into_parts();
             broker.install(methods);
@@ -2128,7 +2133,8 @@ impl Supervisor {
             .iter()
             .map(|(&pane_id, pane)| (pane_id, pane.link.fds, Vec::new()))
             .collect::<Vec<_>>();
-        let state = prost::Message::encode_to_vec(&self.handover_state(panes, hand_over_socket).0);
+        let state =
+            prost::Message::encode_to_vec(&self.handover_state(panes, hand_over_socket, &[]).0);
         let check = reload::check_successor(
             exe,
             std::env::args_os().skip(1).collect(),
@@ -2219,11 +2225,12 @@ impl Supervisor {
             }
         }
 
-        // It is not carried over: the successor starts its own. Nor are the bus instances
-        // (until `bus-reload`): the successor starts them again. Both stop at once.
-        tokio::join!(self.tunnel.hold(), bus::runner::stop_for_exit(self));
+        // It is not carried over: the successor starts its own. The bus instances that
+        // are up are held for the successor to adopt (D2); the others are stopped.
+        let ((), instances) =
+            tokio::join!(self.tunnel.hold(), bus::runner::hand_over_for_exec(self));
         let err = match crate::fail::point("reload-before-exec") {
-            Ok(()) => self.exec_successor(&handed_over, hand_over_socket),
+            Ok(()) => self.exec_successor(&handed_over, hand_over_socket, &instances),
             Err(err) => err,
         };
         tracing::error!("reload failed: {err:#}");
@@ -2279,6 +2286,7 @@ impl Supervisor {
         &self,
         panes: Vec<(PaneId, (RawFd, RawFd), Vec<u8>)>,
         hand_over_socket: bool,
+        instances: &[InstanceState],
     ) -> (SupervisorState, Vec<RawFd>) {
         let listener = self
             .listener
@@ -2293,6 +2301,13 @@ impl Supervisor {
         let local = self.local.as_ref().filter(|_| hand_over_socket);
         let (local_listener, local_lock) = local.map(local::Local::fds).unzip();
         inherited.extend(local_listener.into_iter().chain(local_lock));
+        for instance in instances {
+            inherited.extend(
+                [instance.connection, instance.stdout, instance.stderr]
+                    .into_iter()
+                    .filter(|&fd| fd >= 0),
+            );
+        }
         let state = SupervisorState {
             listener,
             local_listener,
@@ -2303,6 +2318,7 @@ impl Supervisor {
             format: reload::STATE_FORMAT,
             next_client_id: self.next_client_id.load(Ordering::Relaxed),
             last_copy_id: self.last_copy,
+            instances: instances.to_vec(),
             panes: panes
                 .into_iter()
                 .filter_map(|(pane_id, (to_pane, from_pane), unparsed)| {
@@ -2328,6 +2344,7 @@ impl Supervisor {
         &self,
         panes: &[(PaneId, pipe::Sender, Detached)],
         hand_over_socket: bool,
+        instances: &[InstanceState],
     ) -> anyhow::Error {
         let panes = panes
             .iter()
@@ -2339,7 +2356,7 @@ impl Supervisor {
                 )
             })
             .collect();
-        let (state, inherited) = self.handover_state(panes, hand_over_socket);
+        let (state, inherited) = self.handover_state(panes, hand_over_socket, instances);
         let file = match reload::write_state(&state) {
             Ok(file) => file,
             Err(err) => return err.context("write state file"),
