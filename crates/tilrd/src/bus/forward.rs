@@ -133,6 +133,9 @@ pub(crate) struct Table {
     pub(crate) known: HashMap<PaneId, String>,
     /// The `tilr.v1` clients watching each pane (`Subscribe`).
     pub(crate) watching: HashMap<PaneId, HashSet<ClientId>>,
+    /// How many `Subscribe`s of each pane a client sent: the forwarding names
+    /// one that failed by its number ([`Table::subscribe_failed`]).
+    subscribes: HashMap<(PaneId, ClientId), u64>,
     /// [`start_watcher`] ran.
     watcher: bool,
     /// Copies waiting for [`ask_creator`].
@@ -147,6 +150,7 @@ impl Default for Table {
         Self {
             known: HashMap::new(),
             watching: HashMap::new(),
+            subscribes: HashMap::new(),
             watcher: false,
             asking: 0,
             listed: tokio::sync::watch::Sender::new(Sizes::new()),
@@ -155,6 +159,32 @@ impl Default for Table {
 }
 
 impl Table {
+    /// `client` sent its next `Subscribe` of `pane_id`: it watches the pane.
+    fn subscribe(&mut self, pane_id: PaneId, client: ClientId) {
+        self.watching.entry(pane_id).or_default().insert(client);
+        *self.subscribes.entry((pane_id, client)).or_default() += 1;
+    }
+
+    /// `Subscribe` number `number` of `pane_id` by `client` failed (no such pane,
+    /// no holder): it no longer watches the pane, unless it subscribed again
+    /// since. Whether it was let go.
+    fn subscribe_failed(&mut self, pane_id: PaneId, client: ClientId, number: u64) -> bool {
+        if self.subscribes.get(&(pane_id, client)) != Some(&number) {
+            return false;
+        }
+        self.unwatch(pane_id, client);
+        true
+    }
+
+    fn unwatch(&mut self, pane_id: PaneId, client: ClientId) {
+        if let Some(clients) = self.watching.get_mut(&pane_id) {
+            clients.remove(&client);
+            if clients.is_empty() {
+                self.watching.remove(&pane_id);
+            }
+        }
+    }
+
     /// The clients watching `pane_id` through the forwarding.
     pub(crate) fn watchers(&self, pane_id: PaneId) -> Vec<ClientId> {
         self.watching
@@ -204,6 +234,7 @@ pub(crate) fn start(
     let holder = Holder::new(broker.clone(), super::runner::runner_of(s));
     let task = tokio::spawn(async move {
         let mut rx = rx;
+        let mut subscribes = Subscribes::new(events.clone(), client);
         let made_now = || async {
             connect(&broker, &client_id, &name, &address)
                 .await
@@ -232,7 +263,7 @@ pub(crate) fn start(
                 }));
                 // Refused until a holder comes; then served on a connection made
                 // then (its seq base is not the client's: no latency marks).
-                if !refuse_until_up(&mut rx, &to_client, &broker, &err).await {
+                if !refuse_until_up(&mut rx, &to_client, &broker, &err, &mut subscribes).await {
                     return;
                 }
                 match made_now().await {
@@ -243,7 +274,7 @@ pub(crate) fn start(
                         );
                         (bus, true)
                     }
-                    Err(err) => return refuse_all(rx, to_client, err).await,
+                    Err(err) => return refuse_all(rx, to_client, err, subscribes).await,
                 }
             }
         };
@@ -260,7 +291,7 @@ pub(crate) fn start(
                 applied,
             }));
         }
-        serve(bus, holder, rx, to_client, events, client, panes, listed).await;
+        serve(bus, holder, rx, to_client, subscribes, panes, listed).await;
     });
     Forward {
         tx,
@@ -311,11 +342,7 @@ pub(crate) fn route(s: &mut Supervisor, client: ClientId, message: ClientMessage
     match &message.msg {
         Some(Msg::Subscribe(subscribe)) => {
             if let Ok(pane_id) = subscribe.pane_id.parse::<PaneId>() {
-                s.forwarding
-                    .watching
-                    .entry(pane_id)
-                    .or_default()
-                    .insert(client);
+                s.forwarding.subscribe(pane_id, client);
                 if let Some(agent) = &mut s.agent {
                     agent.subscribed(pane_id, client);
                 }
@@ -337,12 +364,7 @@ pub(crate) fn route(s: &mut Supervisor, client: ClientId, message: ClientMessage
 }
 
 fn unwatch(s: &mut Supervisor, pane_id: PaneId, client: ClientId) {
-    if let Some(clients) = s.forwarding.watching.get_mut(&pane_id) {
-        clients.remove(&client);
-        if clients.is_empty() {
-            s.forwarding.watching.remove(&pane_id);
-        }
-    }
+    s.forwarding.unwatch(pane_id, client);
 }
 
 /// A client is gone: out of the forwarding table.
@@ -351,6 +373,52 @@ pub(crate) fn drop_client(s: &mut Supervisor, client: ClientId) {
         clients.remove(&client);
         !clients.is_empty()
     });
+    s.forwarding.subscribes.retain(|(_, of), _| *of != client);
+}
+
+/// The `Subscribe`s of a client as its forwarding counts them, as [`route`]
+/// did: one that fails is told to the supervisor by its number, so that a
+/// pane with that id made later does not count the client as its viewer.
+#[derive(Clone)]
+struct Subscribes {
+    events: mpsc::UnboundedSender<Event>,
+    client: ClientId,
+    sent: HashMap<PaneId, u64>,
+}
+
+impl Subscribes {
+    fn new(events: mpsc::UnboundedSender<Event>, client: ClientId) -> Self {
+        Self {
+            events,
+            client,
+            sent: HashMap::new(),
+        }
+    }
+
+    /// `msg` is on its way: its number if it is a `Subscribe` the table counts.
+    fn sent(&mut self, msg: &Msg) -> Option<(PaneId, u64)> {
+        let Msg::Subscribe(subscribe) = msg else {
+            return None;
+        };
+        let pane_id = subscribe.pane_id.parse::<PaneId>().ok()?;
+        let number = self.sent.entry(pane_id).or_default();
+        *number += 1;
+        Some((pane_id, *number))
+    }
+
+    /// `Subscribe` number `number` of `pane_id` failed.
+    fn failed(&self, (pane_id, number): (PaneId, u64)) {
+        let client = self.client;
+        let _ = self
+            .events
+            .send(Event::Core(super::CoreCmd::With(Box::new(move |s| {
+                if s.forwarding.subscribe_failed(pane_id, client, number)
+                    && let Some(agent) = &mut s.agent
+                {
+                    agent.unsubscribed(pane_id, client);
+                }
+            }))));
+    }
 }
 
 /// The `client_id` of a client's bus connection: its own, marked with the start
@@ -518,6 +586,7 @@ async fn refuse_until_up(
     to_client: &ToClient,
     broker: &BrokerHandle,
     err: &BusError,
+    subscribes: &mut Subscribes,
 ) -> bool {
     let forever = tokio::time::Instant::now() + Duration::from_secs(365 * 24 * 3600);
     let up = broker.wait_for_provider(methods::PANE_CREATE.name, forever);
@@ -529,7 +598,7 @@ async fn refuse_until_up(
             up = &mut up => return up,
             message = rx.recv() => {
                 let Some(message) = message else { return false };
-                if let Some(reply) = refusal(message, err)
+                if let Some(reply) = refusal(message, err, subscribes)
                     && send(to_client, reply).await.is_err()
                 {
                     return false;
@@ -540,8 +609,16 @@ async fn refuse_until_up(
 }
 
 /// The answer to a pane message without a holder: `None` for `Unsubscribe`.
-fn refusal(message: ClientMessage, err: &BusError) -> Option<server_message::Msg> {
-    Some(match message.msg? {
+fn refusal(
+    message: ClientMessage,
+    err: &BusError,
+    subscribes: &mut Subscribes,
+) -> Option<server_message::Msg> {
+    let msg = message.msg?;
+    if let Some(subscribe) = subscribes.sent(&msg) {
+        subscribes.failed(subscribe);
+    }
+    Some(match msg {
         Msg::Unsubscribe(_) => return None,
         Msg::Ping(ping) => pong(ping.nonce),
         _ => error(format!("{}: {}", err.code, err.message)),
@@ -553,9 +630,10 @@ async fn refuse_all(
     mut rx: mpsc::UnboundedReceiver<ClientMessage>,
     to_client: ToClient,
     err: BusError,
+    mut subscribes: Subscribes,
 ) {
     while let Some(message) = rx.recv().await {
-        let Some(reply) = refusal(message, &err) else {
+        let Some(reply) = refusal(message, &err, &mut subscribes) else {
             continue;
         };
         if send(&to_client, reply).await.is_err() {
@@ -754,17 +832,16 @@ impl Answers {
 /// connection before the next message is looked at (the futures are polled
 /// first in the order pushed, the connection's slots and send budget are
 /// fair), while their answers come back as they come.
-#[allow(clippy::too_many_arguments)] // one task's state, handed over once
 async fn serve(
     bus: Bus,
     holder: Holder,
     mut rx: mpsc::UnboundedReceiver<ClientMessage>,
     to_client: ToClient,
-    events: mpsc::UnboundedSender<Event>,
-    client: ClientId,
+    mut subscribes: Subscribes,
     running: Vec<String>,
     listed: Listed,
 ) {
+    let (events, client) = (subscribes.events.clone(), subscribes.client);
     let mut pending: FuturesUnordered<Pending> = FuturesUnordered::new();
     let mut answers = Answers::default();
     answers.running(running);
@@ -806,6 +883,7 @@ async fn serve(
                 if !matches!(msg, Msg::Unsubscribe(_) | Msg::Ping(_)) {
                     answers.open(number, waits(&msg));
                 }
+                let counted = subscribes.sent(&msg);
                 match msg {
                     Msg::Subscribe(subscribe) => {
                         generation += 1;
@@ -814,14 +892,23 @@ async fn serve(
                         {
                             old.now().await;
                         }
-                        pending.push(numbered(number, watch(
+                        let watched = watch(
                             bus.clone(),
                             holder.clone(),
                             subscribe.pane_id,
                             generation,
                             to_client.clone(),
                             listed.clone(),
-                        )));
+                        );
+                        let told = subscribes.clone();
+                        pending.push(numbered(number, async move {
+                            let done = watched.await;
+                            // Refused (no such pane): the client watches nothing.
+                            if let (Done::Send(_), Some(counted)) = (&done, counted) {
+                                told.failed(counted);
+                            }
+                            done
+                        }));
                     }
                     Msg::Unsubscribe(unsubscribe) => {
                         // Its stream is cancelled before the next message's call
@@ -1645,6 +1732,27 @@ mod tests {
             said(&answers.listed(2, Some(HashSet::from(["a".to_owned()])))),
             ["pong 7"]
         );
+    }
+
+    /// A `Subscribe` that failed (no such pane) leaves no intent behind: a pane
+    /// made later with that id does not count the client as its watcher. One
+    /// that failed after the client subscribed again keeps the later one.
+    #[test]
+    fn a_failed_subscribe_leaves_no_watcher_behind() {
+        let mut table = Table::default();
+        let (pane, other) = (PaneId::new_v4(), PaneId::new_v4());
+        table.subscribe(pane, 7);
+        table.subscribe(other, 7);
+        assert!(table.subscribe_failed(pane, 7, 1));
+        assert!(table.watchers(pane).is_empty());
+        assert_eq!(table.watchers(other), [7]);
+        // Subscribed again before the first one's failure came: kept.
+        table.subscribe(pane, 7);
+        table.subscribe(pane, 7);
+        assert!(!table.subscribe_failed(pane, 7, 2));
+        assert_eq!(table.watchers(pane), [7]);
+        assert!(table.subscribe_failed(pane, 7, 3));
+        assert!(table.watchers(pane).is_empty());
     }
 
     fn frame(rows: usize) -> tilr_proto::Frame {

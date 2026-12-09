@@ -403,7 +403,7 @@ A participant named for `pane` in `[namespaces]` SHALL be the provider of the `p
 **ID**: bus-terminal-tilr-v1-pane-messages-are-forwarded-to-the-pane-provider
 While `tilr.v1` is served, the server SHALL answer its pane messages (create, close, list, subscribe, input, resize, finalize, the pushed pane list, frames, exits, input acknowledgements and the applied counters of `HelloAck`) by calls and streams to the pane provider made on a bus connection of its own for each `tilr.v1` client, with identity `owner` and that client's `client_id`; a pane made by either protocol SHALL be seen, typed into and closed by both.
 
-**Verified by**: `panes::a_pane_runs_commands_and_reports_how_its_shell_exited`, `bus_terminal::a_pane_of_tilr_v1_is_served_by_the_pane_provider`.
+**Verified by**: `panes::a_pane_runs_commands_and_reports_how_its_shell_exited`, `bus_terminal::a_pane_of_tilr_v1_is_served_by_the_pane_provider`, unit test `bus::forward::tests::a_failed_subscribe_leaves_no_watcher_behind` (crates/tilrd/src/bus/forward.rs).
 
 #### Scenario: Created over tilr.v1
 - **WHEN** a `tilr.v1` client creates a pane, subscribes and types `echo hi`

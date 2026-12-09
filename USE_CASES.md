@@ -125,6 +125,7 @@ real Linux containers with the same FIFO barrier.
 | A numbered Resize publishes its applied dimensions while earlier PTY input is blocked; cumulative delivery stays pending until the program reads | `input_delivery::a_numbered_resize_updates_the_pane_list_while_pty_input_waits` |
 | A resized pane's frame of the new size comes after the pushed PaneList with that size, also when the list is late | `input_delivery::a_resized_panes_frame_comes_after_the_pane_list_with_its_size` |
 | Numbered input before Hello receives the handshake error and closes the connection even when a liveness Ping precedes Close | `input_delivery::numbered_input_before_hello_is_refused_and_closed` |
+| Unit: a tilr.v1 `Subscribe` that failed (no such pane, no holder) leaves no watcher behind for a pane made later with that id; one that failed after the client subscribed again keeps the later one (`src/bus/forward.rs`) | `bus::forward::tests::a_failed_subscribe_leaves_no_watcher_behind` |
 | A tilr.v1 Hello is answered at once when no pane provider runs or is on its way; pane messages are refused unavailable | `bus_terminal::a_v1_hello_is_answered_at_once_when_no_pane_provider_is_on_its_way` |
 | A tilr.v1 client greeted before the holder of pane connects is served by it once it does, without reconnecting | `bus_terminal::a_v1_client_greeted_before_the_holder_of_pane_connects_is_served_once_it_does` |
 | A tilr.v1 Hello during the pane provider's own reload waits for it and gets its applied counters | `reload::a_v1_hello_waits_for_the_pane_provider_on_its_way_back` |
