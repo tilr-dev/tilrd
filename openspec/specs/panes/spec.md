@@ -420,7 +420,7 @@ Moving the environment to make room for the title SHALL preserve every environme
 
 ### Requirement: A bell in a pane is reported
 **ID**: panes-a-bell-in-a-pane-is-reported
-When a pane's program rings the bell (BEL in its output, outside an escape sequence), the server SHALL send `PaneActivity { pane_id, kind: BELL, at_ms }` to every greeted client, whether or not it watches the pane, and at most one per pane per second.
+When a pane's program rings the bell (BEL in its output, outside an escape sequence), the server SHALL send `PaneActivity { pane_id, kind: BELL, at_ms }` to every greeted client, whether or not it watches the pane, and at most one per pane per second. A pane's bells come in the order it rang them; no order with its frames is kept.
 
 **Verified by**: `panes::a_bell_in_an_unwatched_pane_is_reported`, `panes::bells_are_reported_once_a_second` and `panes::a_bel_ending_an_osc_is_not_reported`.
 

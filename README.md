@@ -755,7 +755,9 @@ it is the same after a restart.
 
 Every greeted client receives `PaneActivity { pane_id, kind, at_ms }`, whether
 or not it watches the pane. `kind` is `BELL` or `COMMAND_FINISHED`; `at_ms` is
-Unix time in milliseconds. The client decides whether to notify.
+Unix time in milliseconds. The client decides whether to notify. A pane's activity
+comes in the order it happened, but in no set order with the pane's frames: a frame
+showing the output that rang the bell can come before the bell's `PaneActivity`.
 
 Bells come from the terminal parser: a BEL ending an OSC sequence is not a bell.
 A pane reports at most one bell per second; extra bells are dropped, not deferred.

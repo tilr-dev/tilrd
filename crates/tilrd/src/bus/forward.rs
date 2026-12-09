@@ -1564,6 +1564,12 @@ async fn follow(
                 let _ = supervisor.with(move |s| s.forwarded_panes(&list, exited, true));
             }
             methods::events::PANE_BELL | methods::events::PANE_COMMAND_FINISHED => {
+                // forward-pane-activity: the core's `PaneActivity` is late. It
+                // comes by this watch, the frames by each client's stream, and
+                // the pane provider sends its events and its frames apart: no
+                // order between them is kept (README "Pane activity").
+                #[cfg(feature = "failpoints")]
+                crate::fail::point_async("forward-pane-activity".into()).await;
                 if let Ok(activity) = tilr_proto::PaneActivity::decode(event.payload.as_ref()) {
                     let _ = supervisor.with(move |s| s.forwarded_activity(activity));
                 }
