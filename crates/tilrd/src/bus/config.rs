@@ -64,7 +64,7 @@ pub const BUILTIN_PANES: &str = "panes";
 /// The module of [`BUILTIN_PANES`]: `tilrd panes`.
 pub const BUILTIN_PANES_MODULE: &str = "tilr-panes";
 /// Whether `pane` is held by [`BUILTIN_PANES`] when `[namespaces]` does not name it.
-const PANES_HOLD_PANE_BY_DEFAULT: bool = false;
+const PANES_HOLD_PANE_BY_DEFAULT: bool = true;
 
 /// The rights of the built-in pane provider: provide and emit `pane.*`, provide
 /// `metrics.text`, ask `bus.authorize` and offer copies with `clipboard.offer`,
@@ -508,7 +508,9 @@ mod tests {
         assert!(instance.autostart);
         assert_eq!(instance.rights.provide, ["test.*"]);
         assert_eq!(instance.env["A"], "1");
-        assert!(parse("", &runtime()).unwrap().instances.is_empty());
+        // Without a word of `[namespaces]`, the built-in pane provider alone.
+        let empty = parse("", &runtime()).unwrap();
+        assert_eq!(empty.instances.keys().collect::<Vec<_>>(), [BUILTIN_PANES]);
     }
 
     #[test]
@@ -707,8 +709,8 @@ mod tests {
         assert_eq!(diff.added, ["e"]);
         assert_eq!(diff.removed, ["c"]);
         assert_eq!(diff.changed, ["a"]);
-        // `autostart` matters at start only.
-        assert_eq!(diff.kept, ["b", "d"]);
+        // `autostart` matters at start only; the built-in pane provider is in both.
+        assert_eq!(diff.kept, ["b", "d", BUILTIN_PANES]);
         // A changed module changes its instances.
         let moved = parse(
             "[modules.t]\ncommand = [\"/bin/false\"]\n[instances.a]\nmodule = \"t\"\n",

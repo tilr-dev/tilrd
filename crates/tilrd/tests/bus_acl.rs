@@ -369,7 +369,7 @@ async fn providing_emitting_and_subscribing_need_rights() {
     )
     .await;
 
-    // A forged core event, even with emit = ["*"]: nobody gets it. Events of one
+    // A forged pane event, even with emit = ["*"]: nobody gets it. Events of one
     // sender arrive in order, so once `test.c` (sent after it) is in, a delivered
     // forgery would have come first.
     let mut all = owner.subscribe("*.>").await.unwrap();
@@ -390,10 +390,16 @@ async fn providing_emitting_and_subscribing_need_rights() {
             break;
         }
     }
-    // The broker drops it before the authorizer (its own audit line).
+    // The broker drops it before the authorizer (its own audit line): `pane` is
+    // the built-in pane provider's.
     wait_logged(
         &server,
-        &["tilrd::bus::audit", "namespace of tilrd", "pane.exited"],
+        &[
+            "tilrd::bus::audit",
+            "a namespace another participant holds",
+            "pane.exited",
+            "holder=\"instance:panes\"",
+        ],
     )
     .await;
 }
@@ -443,7 +449,7 @@ async fn control_methods_need_control_rights() {
     let t2 = wait_up(&server, &owner, "t-2").await;
     // The owner: every control method; server.reload and server.update pass
     // authorization (a malformed request: nothing reloads or updates).
-    assert_eq!(names(&owner).await, ["t-1", "t-2"]);
+    assert_eq!(names(&owner).await, ["panes", "t-1", "t-2"]);
     method_list(&owner).await;
     for method in ["server.reload", "server.update"] {
         allowed_but_malformed(calls(&owner, method, MALFORMED, CallOptions::default()).await);
@@ -471,7 +477,7 @@ async fn control_methods_need_control_rights() {
     // list: bus.instances and bus.methods answer, the rest not.
     let (list, _) = mint(&owner, "list", Rights::default().control(&["list"])).await;
     let bus = participant(&server, &list, "list").await;
-    assert_eq!(names(&bus).await, ["t-1", "t-2"]);
+    assert_eq!(names(&bus).await, ["panes", "t-1", "t-2"]);
     method_list(&bus).await;
     denied(calls(&bus, "bus.rotate_key", "", CallOptions::default()).await);
     assert_eq!(code(stop(&bus, "t-1", None).await), codes::DENIED);
@@ -593,9 +599,13 @@ async fn control_methods_need_control_rights() {
 
 #[tokio::test]
 async fn control_methods_need_their_right_with_no_instances() {
-    // No bus.toml: nothing is configured, so no instance is checked in the methods;
-    // the call needs the action over every instance itself.
-    let server = start();
+    // Nothing is configured (`pane` held by a token: no built-in pane provider),
+    // so no instance is checked in the methods; the call needs the action over
+    // every instance itself.
+    let server = BusServer::start(BusOptions {
+        bus_toml: Some("[namespaces]\npane = \"token:elsewhere\"\n".into()),
+        ..Default::default()
+    });
     let owner = server.owner().await;
     assert!(names(&owner).await.is_empty());
     reload_config(&owner).await.unwrap();

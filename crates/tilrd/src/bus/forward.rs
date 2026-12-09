@@ -1198,6 +1198,12 @@ async fn follow(
             methods::events::PANE_CREATED
             | methods::events::PANE_CHANGED
             | methods::events::PANE_EXITED => {
+                // forward-pane-created: the core has not heard of a new pane yet
+                // (no agent socket), whatever its clients do meanwhile.
+                #[cfg(feature = "failpoints")]
+                if event.subject == methods::events::PANE_CREATED {
+                    crate::fail::point_async("forward-pane-created".into()).await;
+                }
                 let exited = (event.subject == methods::events::PANE_EXITED)
                     .then(|| pane::PaneExited::decode(event.payload.as_ref()).ok())
                     .flatten();
@@ -1301,6 +1307,66 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn said(msgs: &[server_message::Msg]) -> Vec<String> {
+        msgs.iter()
+            .map(|msg| match msg {
+                server_message::Msg::Error(error) => error.message.clone(),
+                server_message::Msg::Pong(pong) => format!("pong {}", pong.nonce),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn answers_about_one_pane_go_in_order_and_do_not_wait_for_another_running_pane() {
+        let mut answers = Answers::default();
+        answers.running(["a".to_owned(), "b".to_owned()]);
+        answers.open(1, Waits::Pane("a".into()));
+        answers.open(2, Waits::Pane("b".into()));
+        answers.open(3, Waits::Pane("b".into()));
+        // b's second answer waits for its first, not for a's.
+        assert!(answers.answered(3, vec![error("b2")]).is_empty());
+        assert_eq!(said(&answers.answered(2, vec![error("b1")])), ["b1", "b2"]);
+        assert_eq!(said(&answers.answered(1, vec![error("a1")])), ["a1"]);
+    }
+
+    #[test]
+    fn a_pane_the_holder_does_not_have_holds_back_what_comes_after_it() {
+        let mut answers = Answers::default();
+        answers.open(1, Waits::Pane("gone".into()));
+        answers.open(2, Waits::No);
+        assert!(answers.answered(2, vec![error("list")]).is_empty());
+        assert_eq!(
+            said(&answers.answered(1, vec![error("no such pane")])),
+            ["no such pane", "list"]
+        );
+    }
+
+    #[test]
+    fn a_pong_goes_in_order_once_the_messages_before_it_are_taken_in() {
+        let mut answers = Answers::default();
+        answers.open(1, Waits::No);
+        answers.ping(2, 42);
+        answers.ping(3, 43);
+        answers.open(4, Waits::Long);
+        assert!(answers.listed(3, None).is_empty());
+        assert!(answers.listed(2, None).is_empty());
+        // Message 4 (a pane's start) does not hold back the pongs before it.
+        assert_eq!(
+            said(&answers.answered(1, vec![error("first")])),
+            ["first", "pong 42", "pong 43"]
+        );
+        // A running pane's input does not hold back a later pong.
+        let mut answers = Answers::default();
+        answers.running(["a".to_owned()]);
+        answers.open(1, Waits::Pane("a".into()));
+        answers.ping(2, 7);
+        assert_eq!(
+            said(&answers.listed(2, Some(HashSet::from(["a".to_owned()])))),
+            ["pong 7"]
+        );
+    }
 
     fn frame(rows: usize) -> tilr_proto::Frame {
         tilr_proto::Frame {

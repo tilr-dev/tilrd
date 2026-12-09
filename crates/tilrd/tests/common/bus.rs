@@ -36,24 +36,27 @@ pub struct BusOptions {
     pub failpoints: String,
     /// More environment of the server.
     pub env: Vec<(String, String)>,
-    /// Serve the panes by the pane provider (`tilrd panes`) configured by hand in
-    /// `bus.toml` ([`pane_provider_toml`]), and wait until it is up. Also with
-    /// `TILR_TEST_PANE_PROVIDER=1` in the tests' environment, for every server
-    /// whose `bus.toml` names no `[namespaces]` (the existing pane tests run
-    /// against the provider so).
-    pub pane_provider: bool,
 }
 
-/// `bus.toml` that gives the panes to the built-in pane provider: `[namespaces]
-/// pane = "panes"`, which brings the instance `panes` of the module `tilr-panes`
-/// (`tilrd panes`) with the rights it needs.
-pub fn pane_provider_toml() -> String {
-    "[namespaces]\npane = \"panes\"\n".to_owned()
-}
-
-/// Whether the tests' environment asks every server for the pane provider.
-fn pane_provider_by_env() -> bool {
-    std::env::var_os("TILR_TEST_PANE_PROVIDER").is_some_and(|value| value == "1")
+/// Whether a server whose `bus.toml` is `text` starts the built-in pane provider
+/// (the instance `panes`, `tilrd panes`): unless `[namespaces]` gives `pane` to
+/// another holder or `[instances.panes]` says `autostart = false`, it does by
+/// default. A file the server refuses for what TOML cannot tell (a misspelt key)
+/// starts no instances: [`BusServer::start`] stops waiting when the server says so.
+fn builtin_pane_provider(text: Option<&str>) -> bool {
+    let Some(text) = text else { return true };
+    let Ok(table) = text.parse::<toml::Table>() else {
+        return false;
+    };
+    let holder = table
+        .get("namespaces")
+        .and_then(|namespaces| namespaces.get("pane"));
+    let autostart = table
+        .get("instances")
+        .and_then(|instances| instances.get("panes"))
+        .and_then(|panes| panes.get("autostart"))
+        .and_then(toml::Value::as_bool);
+    holder.is_none_or(|holder| holder.as_str() == Some("panes")) && autostart != Some(false)
 }
 
 /// A running server, for bus tests; derefs to the `tilr.v1` harness's [`Server`].
@@ -106,33 +109,19 @@ impl BusServer {
         let dir = Server::scratch_dir();
         let config = dir.join("config");
         std::fs::create_dir_all(&config).unwrap();
-        let own_namespaces = options
-            .bus_toml
-            .as_deref()
-            .is_some_and(|text| text.contains("[namespaces]"));
-        let provider = options.pane_provider || pane_provider_by_env() && !own_namespaces;
-        let bus_toml = match (&options.bus_toml, provider) {
-            (text, true) => Some(format!(
-                "{}\n{}",
-                text.as_deref().unwrap_or_default(),
-                pane_provider_toml()
-            )),
-            (text, false) => text.clone(),
-        };
-        if let Some(text) = &bus_toml {
+        if let Some(text) = &options.bus_toml {
             std::fs::write(config.join("bus.toml"), text).unwrap();
         }
         // A server given a configuration directory of its own reads `bus.toml` there.
-        if provider
-            && let Some((_, own)) = options
-                .env
-                .iter()
-                .find(|(name, _)| name == "TILR_CONFIG_DIR")
-        {
-            let own = Path::new(own).join("bus.toml");
-            let text = std::fs::read_to_string(&own).unwrap_or_default();
-            std::fs::write(own, format!("{text}\n{}", pane_provider_toml())).unwrap();
-        }
+        let own_dir = options
+            .env
+            .iter()
+            .find(|(name, _)| name == "TILR_CONFIG_DIR")
+            .map(|(_, dir)| Path::new(dir).join("bus.toml"));
+        let provider = match &own_dir {
+            Some(own) => builtin_pane_provider(std::fs::read_to_string(own).ok().as_deref()),
+            None => builtin_pane_provider(options.bus_toml.as_deref()),
+        };
         if let Some(text) = &options.server_toml {
             std::fs::write(config.join("server.toml"), text).unwrap();
         }
@@ -158,7 +147,16 @@ impl BusServer {
             bus.socket().display()
         );
         if provider {
-            bus.wait_logged_blocking("instance panes is up");
+            // Up, or not started at all: the server refused its `bus.toml`.
+            let deadline = std::time::Instant::now() + TIMEOUT;
+            while !bus.logged("instance panes is up") && !bus.logged("no instances are started") {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "instance panes is not up within {TIMEOUT:?}\n{}",
+                    bus.log_lines().join("\n")
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
         bus
     }

@@ -276,6 +276,23 @@ async fn panes_survive_a_reload_asked_for_with_a_signal() {
     assert_pane_survived(&mut server, client, pane_id).await;
 }
 
+/// The panes are the built-in pane provider's by default: a reload of the server
+/// keeps them, the provider reloading after it and taking them over.
+#[tokio::test]
+async fn panes_of_the_built_in_pane_provider_survive_a_reload_of_the_server() {
+    let mut server = Server::start(&[]);
+    let mut client = Client::connect(&server).await;
+    let pane_id = pane_with_marks(&server, &mut client).await;
+    assert!(server.logged("instance panes is up"));
+
+    server.signal("-USR1");
+    let client = reconnect(&server, client).await;
+    server
+        .wait_logged("pane provider took over 1 pane(s) after a reload")
+        .await;
+    assert_pane_survived(&mut server, client, pane_id).await;
+}
+
 #[tokio::test]
 async fn replacement_waits_for_an_explicit_request_and_keeps_the_shells() {
     let dir = Server::scratch_dir();
@@ -836,6 +853,42 @@ async fn a_reload_that_fails_before_the_handover_leaves_everything_as_it_was() {
     // And a new pane opens as before.
     let other = client.open_pane().await;
     assert_eq!(client.run(other, "true").await, 0);
+}
+
+/// The pane provider reloads on its own when the server's reload fails before
+/// the exec (it was told `reloading`): a `tilr.v1` client that kept its
+/// connection keeps its frames, the forwarding opening `pane.output` again once
+/// the provider is back, starting with a full frame.
+#[cfg(feature = "failpoints")]
+#[tokio::test]
+async fn a_client_keeps_its_frames_when_the_pane_provider_reloads_on_its_own() {
+    let (server, _) = failing_server("reload-before-exec=error");
+    let mut client = Client::connect(&server).await;
+    let pane_id = client.open_pane().await;
+    client.subscribe(pane_id).await;
+    client.type_line(pane_id, "echo before-$((40+2))").await;
+    client.wait_screen("before-42").await;
+
+    server.signal("-USR1");
+    server.wait_logged("reload failed").await;
+    server
+        .wait_logged("pane provider took over 1 pane(s) after a reload")
+        .await;
+    let pane = pane_id.to_string();
+    client
+        .wait_for(|msg| match msg {
+            tilr_proto::server_message::Msg::Frame(frame)
+                if frame.pane_id == pane && frame.full =>
+            {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+    assert!(client.screen.text().contains("before-42"));
+    client.type_line(pane_id, "echo after-$((40+3))").await;
+    client.wait_screen("after-43").await;
+    assert!(server.logged("tilr.v1 forwarding: pane.output opened again"));
 }
 
 #[cfg(feature = "failpoints")]
@@ -1814,7 +1867,6 @@ mod pane_provider {
                 config.to_str().unwrap().to_owned(),
             )],
             failpoints: failpoints.into(),
-            pane_provider: true,
             ..Default::default()
         })
     }

@@ -64,7 +64,7 @@ async fn a_pane_starts_with_the_profile_from_the_config_directory() {
         .iter()
         .find(|m| m.method == "pane.profiles")
         .expect("pane.profiles is listed");
-    assert_eq!(info.providers, ["tilrd"]);
+    assert_eq!(info.providers, ["instance:panes"]);
 }
 
 #[tokio::test]

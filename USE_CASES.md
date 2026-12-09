@@ -415,6 +415,8 @@ state format; platforms other than `linux-aarch64`.
 | The pane provider reloads after the server: same process, the pane's shell and screen kept, its creator and profile too | `reload::pane_provider::a_pane_keeps_its_creator_and_profile_across_a_reload_of_the_pane_provider` |
 | † The pane provider's successor fails its check (failpoint `panes-resume`): no exec, `Hello` again with the old code, the pane kept | `reload::pane_provider::a_pane_provider_whose_successor_fails_its_check_keeps_its_panes` |
 | The sandbox directories of the pane provider's panes are its own: a reload of the server keeps the one of a running pane; the provider, reloading after it, removes the stale one | `reload::pane_provider::the_sandbox_directory_of_a_pane_of_the_pane_provider_outlives_a_reload_of_the_server` |
+| The panes are the built-in pane provider's by default: a reload of the server keeps them (same shell, screen and size), the provider taking them over after it | `panes_of_the_built_in_pane_provider_survive_a_reload_of_the_server` |
+| † The server's reload fails before the exec (failpoint `reload-before-exec`); the pane provider, told `reloading`, reloads on its own: a `tilr.v1` client that kept its connection gets a full frame, then the shell's output (the forwarding opens `pane.output` again) | `a_client_keeps_its_frames_when_the_pane_provider_reloads_on_its_own` |
 
 ## Clipboard — `tests/clipboard.rs`
 
@@ -497,6 +499,7 @@ client's side in a `StreamOpen` / `StreamData` / `StreamClose` stream.
 | Two clients with `agent`: the stream goes to the one that subscribed last (a client without `agent` does not count); it unsubscribed: the first gets it | `the_client_that_subscribed_last_serves_the_agent` |
 | Reload: an open stream ends, the socket at the same path accepts again and leads to the reconnected client | `the_panes_socket_works_after_a_reload` |
 | Agent sockets left by a server killed with SIGKILL are removed when the next one starts; the live sockets of another server stay | `the_sockets_a_killed_server_left_are_removed_when_the_next_starts` |
+| A client subscribed to a pane before the core heard of it from the pane provider (failpoint `forward-pane-created`: no socket yet); once the core takes the pane in, the socket is made and that client serves the agent | `a_client_that_subscribed_before_the_agent_socket_was_made_serves_it` (failpoints) |
 | The owner closes during server startup while the old SIGTERM handler is in flight, and the server exits normally | `the_owner_can_stop_a_server_while_signal_handlers_are_installed` (failpoints) |
 | A second server of the user starts next to a live one: it does not connect to the live one's agent sockets (no stream for its client, no refused connection logged) nor remove them | `a_server_starting_leaves_the_agent_sockets_of_a_live_one_alone` |
 
@@ -871,6 +874,8 @@ Helpers: `tests/common/bus_panes.rs`.
 | Another participant named the holder of `pane` (`[namespaces] pane = "token:<name>"`) provides `pane.list` and gets its calls; tilrd provides no `pane.*`; no built-in instance | `bus_terminal::pane_holder::another_participant_provides_the_panes` |
 | Unit: `[namespaces] pane = "panes"` brings the built-in instance `panes` of the module `tilr-panes` with its rights; `[instances.panes]` may name no module; another holder leaves it out | `bus::config::tests::the_holder_panes_of_pane_is_the_built_in_pane_provider` |
 | A copy made in a pane of the pane provider reaches the core by `clipboard.offer` (the holder of `pane` alone): `pane.copied` from `tilrd`, scoped to the pane and owned by its creator, the content read by the creator with `clipboard.get` | `bus_terminal::pane_provider::a_copy_in_a_pane_of_the_pane_provider_is_offered_to_the_core` |
+| A `tilr.v1` client's pane is the pane provider's, through the forwarding: created (the bus lists it, made by the owner), takes input, shows its output in frames, is resized and closed, with the provider's events pushed as `PaneList` and `PaneExited` | `bus_terminal::pane_provider::a_pane_of_tilr_v1_is_served_by_the_pane_provider` |
+| A pane of the pane provider outlives the `tilr.v1` client that made it: after it disconnected, the next client lists the pane and sees its screen | `bus_terminal::pane_provider::a_pane_of_the_pane_provider_outlives_the_client_that_created_it` |
 
 ## The bus's bounds — `tests/bus.rs`
 

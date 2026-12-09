@@ -1986,7 +1986,8 @@ async fn a_bad_bus_toml_leaves_panes_working() {
         &format!("{}{}", test_module("t", &[]), instance("t-1", "t")),
     );
     let done = reload_config(&owner).await.unwrap();
-    assert_eq!(done.started, ["t-1"]);
+    // The built-in pane provider starts with the first good file.
+    assert_eq!(done.started, ["panes", "t-1"]);
     wait_up(&server, &owner, "t-1").await;
 }
 
@@ -2012,7 +2013,8 @@ async fn reloading_a_bad_bus_toml_changes_nothing() {
         assert!(error.message.contains("bus.toml"), "{error}");
         let after = info(&owner, "t-1").await;
         assert_eq!((after.pid, after.state.as_str()), (before.pid, "up"));
-        assert_eq!(listing(&owner).await.instances.len(), 1);
+        // t-1 and the built-in pane provider.
+        assert_eq!(listing(&owner).await.instances.len(), 2);
     }
     let error = {
         write_bus_toml(&server, &format!("{good}[instances.t-2]\ncalls = 1\n"));
@@ -2024,7 +2026,7 @@ async fn reloading_a_bad_bus_toml_changes_nothing() {
     // The same file again changes nothing either.
     write_bus_toml(&server, &good);
     let done = reload_config(&owner).await.unwrap();
-    assert_eq!(done.kept, ["t-1"]);
+    assert_eq!(done.kept, ["panes", "t-1"]);
     assert!(done.started.is_empty() && done.stopped.is_empty() && done.reloaded.is_empty());
     assert_eq!(info(&owner, "t-1").await.pid, before.pid);
 }
@@ -2661,8 +2663,9 @@ async fn control_rights_are_checked_for_each_instance() {
     // bus.reload_config checks each instance the file adds, changes or removes.
     write_bus_toml(&server, &format!("{base}{}", instance("s-2", "t")));
     let done = reload_config().await.unwrap();
-    // Its own token, not narrowed, may list them all.
-    assert_eq!(listing(&me).await.instances.len(), 3);
+    // Its own token, not narrowed, may list them all (the built-in pane provider
+    // too).
+    assert_eq!(listing(&me).await.instances.len(), 4);
     assert_eq!(done.started, ["s-2"]);
     write_bus_toml(
         &server,
@@ -2681,7 +2684,7 @@ async fn control_rights_are_checked_for_each_instance() {
         .into_iter()
         .map(|info| info.name)
         .collect();
-    assert_eq!(names, ["s-1", "s-2", "t-1"]);
+    assert_eq!(names, ["panes", "s-1", "s-2", "t-1"]);
     assert_eq!(info(&owner, "t-1").await.pid, t1.pid);
     let _ = std::fs::remove_file(&tokens);
 }
@@ -2862,7 +2865,7 @@ async fn reloading_bus_toml_applies_the_difference() {
     assert_eq!(done.started, ["t-2"]);
     assert_eq!(done.stopped, ["t-3"]);
     assert_eq!(done.reloaded, ["t-1"]);
-    assert_eq!(done.kept, ["t-4", "t-5"]);
+    assert_eq!(done.kept, ["panes", "t-4", "t-5"]);
 
     let t2 = info(&owner, "t-2").await;
     assert_eq!(t2.state, "up");
@@ -2959,11 +2962,12 @@ async fn participants_and_methods_are_listed() {
     assert_eq!(count.lane, Lane::Interactive as i32);
     assert_eq!(provider_of("bus.ping").providers, ["tilrd"]);
     assert_eq!(provider_of("bus.instances").providers, ["tilrd"]);
-    assert_eq!(provider_of("pane.list").providers, ["tilrd"]);
+    // `pane` is the built-in pane provider's.
+    assert_eq!(provider_of("pane.list").providers, ["instance:panes"]);
     let output = provider_of("pane.output");
     assert_eq!(output.kind, tilr_bus::bus::Kind::Stream as i32);
     assert_eq!(output.lane, Lane::Interactive as i32);
-    assert_eq!(output.providers, ["tilrd"]);
+    assert_eq!(output.providers, ["instance:panes"]);
 
     // Draining is not offered: while t-1 waits for a call it is not a provider. The call
     // takes longer than the drain, so t-1 drains until the call is dropped below.
@@ -3392,7 +3396,8 @@ async fn the_control_methods_answer_json() {
     };
 
     let listed = json("bus.instances", "{}").await.unwrap();
-    let t1 = &listed["instances"][0];
+    // After the built-in pane provider (`panes`).
+    let t1 = &listed["instances"][1];
     assert_eq!(
         (t1["name"].as_str(), t1["state"].as_str()),
         (Some("t-1"), Some("up"))
@@ -3446,7 +3451,7 @@ async fn the_control_methods_answer_json() {
     let error = json("bus.start", "[1]").await.unwrap_err();
     assert_eq!(error.code, codes::BAD_REQUEST, "{error}");
     let config = json("bus.reload_config", "{}").await.unwrap();
-    assert_eq!(config["kept"], serde_json::json!(["t-1"]));
+    assert_eq!(config["kept"], serde_json::json!(["panes", "t-1"]));
 }
 
 #[tokio::test]
@@ -3482,7 +3487,7 @@ async fn call_timeout_ms_of_bus_toml_bounds_every_call() {
     // keeps the deadline it names.
     write_bus_toml(&server, &file(0));
     let done = reload_config(&owner).await.unwrap();
-    assert_eq!(done.kept, ["t-1"]);
+    assert_eq!(done.kept, ["panes", "t-1"]);
     let slept = sleep("400", CallOptions::default()).await.unwrap();
     assert_eq!(text(&slept.payload), "slept");
     let error = sleep(
@@ -3948,7 +3953,7 @@ async fn raw_connect_unix_times_out_waiting_for_websocket_handshake() {
 /// before it connects is `unavailable` (known from the configuration, never
 /// `not_found`); the owner and another token with the right to provide `demo.*` are
 /// refused `reserved`, naming the holder; the holder's methods answer once it is up.
-/// `pane`, held by nobody here, stays tilrd's.
+/// `pane` is the built-in pane provider's.
 #[tokio::test]
 async fn a_held_namespace_is_provided_by_its_holder_only() {
     use common::bus_rights::{Rights, connect, mint};
@@ -3988,12 +3993,12 @@ async fn a_held_namespace_is_provided_by_its_holder_only() {
         .expect("the holder provides demo.echo");
     assert_eq!(owner_calls(&owner, "demo.echo", "hi").await.unwrap(), "hi");
 
-    // `pane` has no holder here: still the namespace of tilrd.
+    // `pane` is held by the built-in pane provider here.
     let error = within(server.try_owner_with(
         ConnectOptions::new("pane-pretender").provide(MethodSpec::unary("pane.create"), echo()),
     ))
     .await
     .unwrap_err();
     assert_eq!(error.code, codes::RESERVED, "{error}");
-    assert!(error.message.contains("of tilrd"), "{error}");
+    assert!(error.message.contains("instance:panes"), "{error}");
 }

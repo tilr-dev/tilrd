@@ -177,7 +177,7 @@ async fn pane_changes_are_events() {
             .unwrap_or_else(|_| panic!("no {until} in time; saw {seen:?}"))
             .expect("the subscription ended");
         assert_eq!(event.scope, scope, "{}", event.subject);
-        assert_eq!(event.from, "tilrd");
+        assert_eq!(event.from, "instance:panes");
         seen.push(event.subject.clone());
         if event.subject == until {
             return event;
@@ -1209,7 +1209,7 @@ async fn a_finished_command_is_a_pane_event() {
     let event = within(events.next()).await.expect("the subscription ended");
     assert_eq!(event.subject, "pane.command_finished");
     assert_eq!(event.scope, format!("pane:{}", info.pane_id));
-    assert_eq!(event.from, "tilrd");
+    assert_eq!(event.from, "instance:panes");
     let finished = PaneActivity::decode(event.payload).unwrap();
     assert_eq!(finished.pane_id, info.pane_id);
     assert_eq!(finished.kind, PaneActivityKind::CommandFinished as i32);
@@ -1618,12 +1618,17 @@ mod services {
             "pane.input_finalize",
             "pane.output",
         ];
-        for method in panes.into_iter().chain(SERVICES) {
+        // The pane methods are the built-in pane provider's, the services tilrd's.
+        let provided = panes
+            .into_iter()
+            .map(|method| (method, "instance:panes"))
+            .chain(SERVICES.iter().map(|method| (*method, "tilrd")));
+        for (method, provider) in provided {
             let info = listed
                 .iter()
                 .find(|info| info.method == method)
                 .unwrap_or_else(|| panic!("{method} is not listed"));
-            assert_eq!(info.providers, ["tilrd"], "{method}");
+            assert_eq!(info.providers, [provider], "{method}");
         }
         let streams = [
             ("fs.read", Lane::Bulk),
@@ -3017,6 +3022,30 @@ mod pane_provider {
         }
     }
 
+    /// A pane of the pane provider outlives the `tilr.v1` client that made it: the
+    /// next client lists it and sees its screen.
+    #[tokio::test]
+    async fn a_pane_of_the_pane_provider_outlives_the_client_that_created_it() {
+        let server = BusServer::start(BusOptions::default());
+        let owner = server.owner().await;
+        let mut client = Client::connect(&server).await;
+        let pane_id = client.open_pane().await;
+        client.subscribe(pane_id).await;
+        client.type_line(pane_id, "echo made-$((40+2))").await;
+        client.wait_screen("made-42").await;
+        drop(client);
+        server.wait_logged("client disconnected").await;
+
+        let mut next = Client::connect(&server).await;
+        let panes = next.list_panes().await;
+        assert_eq!(panes.len(), 1);
+        assert_eq!(panes[0].pane_id, pane_id.to_string());
+        assert_eq!(list(&owner).await[0].pane_id, pane_id.to_string());
+        next.subscribe(pane_id).await;
+        next.wait_screen("made-42").await;
+        assert_eq!(next.run(pane_id, "true").await, 0);
+    }
+
     /// A `tilr.v1` client's pane is the pane provider's, through the forwarding
     /// (D6): it is created (the bus lists it, made by the owner), takes input,
     /// shows its output in frames, is resized and closed, with the events of the
@@ -3025,7 +3054,6 @@ mod pane_provider {
     async fn a_pane_of_tilr_v1_is_served_by_the_pane_provider() {
         use tilr_proto::{ClosePane, Resize, client_message::Msg as V1, server_message};
         let server = BusServer::start(BusOptions {
-            pane_provider: true,
             ..Default::default()
         });
         let owner = server.owner().await;
@@ -3081,7 +3109,6 @@ mod pane_provider {
     #[tokio::test]
     async fn the_pane_provider_serves_the_panes_and_their_events() {
         let server = BusServer::start(BusOptions {
-            pane_provider: true,
             ..Default::default()
         });
         let owner = server.owner().await;
@@ -3132,7 +3159,6 @@ mod pane_provider {
         use tilr_bus::clipboard::{ClipboardData, GetRequest};
         use tilr_bus::pane::Copied;
         let server = BusServer::start(BusOptions {
-            pane_provider: true,
             ..Default::default()
         });
         let owner = server.owner().await;
