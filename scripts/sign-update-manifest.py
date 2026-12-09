@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Prepare signed channel metadata before any CDN uploads."""
+import base64
 import hashlib
 import json
 import os
@@ -8,13 +9,6 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-
-
-# Public test fixture: PKCS#8 Ed25519 private key with an all-zero seed.
-ED25519_PROBE_KEY = """-----BEGIN PRIVATE KEY-----
-MC4CAQAwBQYDK2VwBCIEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
------END PRIVATE KEY-----
-"""
 
 
 def openssl_error(openssl, error):
@@ -40,7 +34,10 @@ def sign(openssl, key_path, message):
 
 def supports_ed25519(openssl, directory):
     key_path = directory / "probe.pem"
-    key_path.write_text(ED25519_PROBE_KEY)
+    # DER PKCS#8 Ed25519 test key with a public, all-zero seed.
+    seed = bytes.fromhex("302e020100300506032b657004220420") + bytes(32)
+    encoded = base64.b64encode(seed).decode()
+    key_path.write_text(f"-----BEGIN PRIVATE KEY-----\n{encoded}\n-----END PRIVATE KEY-----\n")
     message = directory / "probe-message"
     message.write_bytes(b"Ed25519 capability probe")
     try:
