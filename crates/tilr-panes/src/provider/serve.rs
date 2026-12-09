@@ -2446,6 +2446,9 @@ fn fits(reply: Reply) -> Result<Reply, BusError> {
     Ok(reply)
 }
 
+/// How long a text request may wait for the pane process: what the call has
+/// left before its deadline, less [`DEADLINE_MARGIN`], or [`TEXT_WAIT`] without
+/// a deadline; never past the end of a `since_seq` wait (`wait_left`).
 fn text_wait(deadline_left: Option<Duration>, wait_left: Option<Duration>) -> Duration {
     let wait = deadline_left.map_or(TEXT_WAIT, |left| left.saturating_sub(DEADLINE_MARGIN));
     wait_left.map_or(wait, |left| wait.min(left))
@@ -2559,11 +2562,17 @@ mod tests {
 
     #[test]
     fn the_text_after_a_change_is_waited_for_within_the_reads_wait() {
+        let s = Duration::from_secs;
+        // No deadline: TEXT_WAIT, but not past the end of a `since_seq` wait.
         assert_eq!(text_wait(None, None), TEXT_WAIT);
-        assert_eq!(
-            text_wait(Some(Duration::from_secs(2)), None),
-            Duration::from_secs(2) - DEADLINE_MARGIN
-        );
+        assert_eq!(text_wait(None, Some(s(1))), s(1));
+        assert_eq!(text_wait(None, Some(Duration::ZERO)), Duration::ZERO);
+        assert_eq!(text_wait(None, Some(s(30))), TEXT_WAIT);
+        // A deadline: what is left of it less the margin, the wait's end still a cap.
+        assert_eq!(text_wait(Some(s(10)), None), s(10) - DEADLINE_MARGIN);
+        assert_eq!(text_wait(Some(s(10)), Some(s(2))), s(2));
+        assert_eq!(text_wait(Some(s(2)), Some(s(10))), s(2) - DEADLINE_MARGIN);
+        assert_eq!(text_wait(Some(DEADLINE_MARGIN), None), Duration::ZERO);
         assert_eq!(
             text_wait(None, Some(Duration::from_millis(300))),
             Duration::from_millis(300)
@@ -2665,7 +2674,9 @@ mod tests {
             let original = frame(rows, 5);
             let packet = frame_packet(original.clone());
             assert_eq!(packet[0], u8::from(rows > 1), "flag of {rows} rows");
-            // A chunk is plain bytes: no content encoding to carry.
+            // A chunk is plain bytes, decompressed if the pane compressed it, and
+            // goes with no content encoding: on the bus,
+            // `bus_terminal::the_pane_methods_are_provided_by_the_pane_provider`.
             let chunks = output_chunks(&packet, None, MAX_CHUNK).unwrap();
             assert_eq!(chunks.len(), 1);
             // The bytes of the frame are the pane's: only the outer tag differs.
