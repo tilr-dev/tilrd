@@ -229,7 +229,9 @@ pub struct Caller {
     conn: u64,
     client_id: String,
     client_name: String,
-    transport: String,
+    /// Where it comes from, as a viewer shows it: a `tilr.v1` client's address,
+    /// else how it is connected ("unix", "tcp", "instance").
+    address: String,
     /// The owner or `tilrd` without a per-call credential: not asked about.
     trusted: bool,
     bus: Bus,
@@ -244,7 +246,11 @@ impl Caller {
             conn: info.connection_id,
             client_id: info.client_id,
             client_name: info.client_name,
-            transport: info.transport,
+            address: if info.address.is_empty() {
+                info.transport
+            } else {
+                info.address
+            },
             trusted: (request.from == "owner" || request.from == "tilrd")
                 && request.credential.is_empty(),
             bus: request.bus().clone(),
@@ -255,7 +261,7 @@ impl Caller {
         pane::Viewer {
             client_id: self.client_id.clone(),
             client_name: self.client_name.clone(),
-            address: self.transport.clone(),
+            address: self.address.clone(),
             identity: self.from.clone(),
         }
     }
@@ -344,6 +350,63 @@ impl Order {
 pub struct Serve {
     pub host: HostHandle,
     pub order: Arc<Order>,
+    pub ended: EndedConnections,
+}
+
+/// The subscription to `bus.connection_ended`: an ended connection is forgotten
+/// before the work of any call that came after the event is queued (the broker
+/// sends the event before it routes a later call), by the handler that starts
+/// next or, without calls, by [`EndedConnections::follow`].
+#[derive(Clone, Default)]
+pub struct EndedConnections(Arc<Mutex<Option<tilr_bus::Subscription>>>);
+
+impl EndedConnections {
+    pub fn set(&self, subscription: tilr_bus::Subscription) {
+        *self.lock() = Some(subscription);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<tilr_bus::Subscription>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Forget the connections whose end came already.
+    fn drain(&self, serve: &Serve) {
+        let mut subscription = self.lock();
+        while let Some(event) = subscription.as_mut().and_then(|s| s.try_next()) {
+            forget_ended(serve, &event);
+        }
+    }
+
+    /// Forget each connection as its end comes, until the subscription ends.
+    pub async fn follow(self, serve: Serve) {
+        std::future::poll_fn(|cx| {
+            let mut subscription = self.lock();
+            let Some(events) = subscription.as_mut() else {
+                return std::task::Poll::Ready(());
+            };
+            // Taken and forgotten under the lock, so that a handler draining
+            // meanwhile cannot get ahead of it.
+            loop {
+                match events.poll_next_event(cx) {
+                    std::task::Poll::Ready(Some(event)) => forget_ended(&serve, &event),
+                    std::task::Poll::Ready(None) => return std::task::Poll::Ready(()),
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                }
+            }
+        })
+        .await;
+    }
+}
+
+fn forget_ended(serve: &Serve, event: &tilr_bus::Event) {
+    let Ok(ended) = event.decode::<tilr_bus::bus::ConnectionEnded>() else {
+        return;
+    };
+    let (conn, by) = (ended.connection_id, ended.superseded_by);
+    serve.order.forget(conn);
+    let _ = serve.host.with(move |h| connection_ended(h, conn, by));
 }
 
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
@@ -368,6 +431,7 @@ where
         unwatch_cancelled(h, caller.conn);
         work(h, caller, access)
     };
+    serve.ended.drain(serve);
     let (prev, mine) = serve.order.ticket(caller.conn);
     let prev = pending(prev);
     if caller.trusted && prev.is_none() {
@@ -918,12 +982,23 @@ pub fn text_reply(h: &mut Host, pane_id: PaneId, packet: Bytes) {
 
 /// The connection `conn` ended (`bus.connection_ended`): its own input identity at
 /// once, its `client_id`'s an hour after its last connection.
-pub fn connection_ended(h: &mut Host, conn: u64) {
+pub fn connection_ended(h: &mut Host, conn: u64, superseded_by: u64) {
     if let Some(session) = h.st.sessions.remove(&conn) {
         h.forget_input(&session.plain);
         drop_acks(&mut h.st, "the connection ended", |_, wait| {
             wait.conn == conn
         });
+        // Superseded (B12): its successor carries on with its numbered identity,
+        // which is not disconnected meanwhile, as `tilr.v1` superseded a client.
+        if superseded_by != 0 && !session.numbered.is_empty() {
+            h.st.sessions
+                .entry(superseded_by)
+                .or_insert_with(|| Session {
+                    numbered: session.numbered.clone(),
+                    plain: format!("bus:{superseded_by}"),
+                    next_plain: 0,
+                });
+        }
         let shared =
             h.st.sessions
                 .values()
@@ -984,6 +1059,7 @@ fn create_handler(serve: &Serve) -> Handler {
         let wants_json = wants_json(&request);
         let caller = Caller::of(&request);
         let decoded = json::decode::<CreateRequest>(wants_json, &request.method, &request.payload);
+        serve.ended.drain(&serve);
         let (prev, mine) = serve.order.ticket(caller.conn);
         let prev = pending(prev);
         let host = serve.host.clone();
@@ -1349,10 +1425,11 @@ fn numbered_identity(identity: &str, client_id: &str) -> String {
 fn session<'a>(h: &'a mut Host, caller: &Caller) -> &'a mut Session {
     let conn = caller.conn;
     if !h.st.sessions.contains_key(&conn) {
-        // Its own identity is back before the others' are expired.
+        // As `tilr.v1`'s `Hello`: what expired goes first, its own identity
+        // included; a superseded connection's session is its successor's already.
         let numbered = numbered_identity(&caller.from, &caller.client_id);
-        h.input_retention.reconnect(&numbered);
         h.expire_input(std::time::Instant::now());
+        h.input_retention.reconnect(&numbered);
         h.st.sessions.insert(
             conn,
             Session {
@@ -1542,9 +1619,16 @@ fn resize(
     answer
 }
 
-/// The panes `pane.applied` asks about: those the caller's numbered identity sent
-/// input to.
-fn applied_targets(h: &mut Host, caller: &Caller, _: &pane::AppliedRequest) -> Vec<PaneId> {
+/// The panes `pane.applied` asks about: those it names, else those the caller's
+/// numbered identity sent input to.
+fn applied_targets(h: &mut Host, caller: &Caller, request: &pane::AppliedRequest) -> Vec<PaneId> {
+    if !request.pane_ids.is_empty() {
+        return request
+            .pane_ids
+            .iter()
+            .filter_map(|named| find_pane(h, named).ok())
+            .collect();
+    }
     let identity = session(h, caller).numbered.clone();
     h.st.delivered
         .get(&identity)
@@ -1557,19 +1641,15 @@ fn applied_targets(h: &mut Host, caller: &Caller, _: &pane::AppliedRequest) -> V
 fn applied(
     h: &mut Host,
     caller: &Caller,
-    _: pane::AppliedRequest,
+    request: pane::AppliedRequest,
     access: &Access,
 ) -> Answer<pane::AppliedReply> {
     let identity = session(h, caller).numbered.clone();
-    // Only the panes it sent numbered input to.
-    let waiting: HashSet<PaneId> =
-        h.st.delivered
-            .get(&identity)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|id| h.panes.contains_key(id) && access.may(*id).is_ok())
-            .collect();
+    // The panes named, else only those it sent numbered input to.
+    let waiting: HashSet<PaneId> = applied_targets(h, caller, &request)
+        .into_iter()
+        .filter(|id| h.panes.contains_key(id) && access.may(*id).is_ok())
+        .collect();
     if waiting.is_empty() {
         return Answer::Now(Ok(pane::AppliedReply::default()));
     }

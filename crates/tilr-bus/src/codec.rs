@@ -229,6 +229,7 @@ mod tests {
                     client_id: "c".into(),
                     client_name: "n".into(),
                     transport: "unix".into(),
+                    address: "127.0.0.1:5".into(),
                 }),
             })),
             env(Msg::Reply(Reply {

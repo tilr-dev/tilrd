@@ -26,7 +26,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use tilr_bus::bus::ConnectionEnded;
 use tilr_bus::{Bus, ConnectOptions, ReloadingHook, Transport};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, oneshot};
@@ -42,6 +41,8 @@ pub const AGENT_DIR: &str = "TILR_PANES_AGENT_DIR";
 /// Run the pane provider until its connection ends or it is told to stop; its
 /// panes end with it.
 pub fn run() -> Result<()> {
+    // Its reload runs alongside the server's: its checks have names of their own.
+    tilrd_common::fail::set_scope("panes");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -103,6 +104,7 @@ async fn serve() -> Result<()> {
     let serving = serve::Serve {
         host: handle.clone(),
         order: Arc::clone(&order),
+        ended: serve::EndedConnections::default(),
     };
     let reloading = handle.clone();
     let options = ConnectOptions::new("tilr-panes")
@@ -117,6 +119,7 @@ async fn serve() -> Result<()> {
             }
         }));
     let options = serve::provide(options, &serving);
+    let ended = serving.clone();
     let mut terminate = signal(SignalKind::terminate()).context("SIGTERM handler")?;
     let mut interrupt = signal(SignalKind::interrupt()).context("SIGINT handler")?;
     let actor = tokio::spawn(host.run(rx));
@@ -143,23 +146,9 @@ async fn serve() -> Result<()> {
         .subscribe(tilr_bus::methods::events::BUS_CONNECTION_ENDED)
         .await
     {
-        Ok(mut ended) => {
-            let host = handle.clone();
-            tokio::spawn(async move {
-                while let Some(event) = ended.next().await {
-                    let Ok(ended) = event.decode::<ConnectionEnded>() else {
-                        continue;
-                    };
-                    let conn = ended.connection_id;
-                    order.forget(conn);
-                    if host
-                        .with(move |h| serve::connection_ended(h, conn))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            });
+        Ok(subscription) => {
+            ended.ended.set(subscription);
+            tokio::spawn(ended.ended.clone().follow(ended));
         }
         Err(err) => tracing::warn!(
             "no bus.connection_ended: the input of callers is forgotten only when it expires: {err}"

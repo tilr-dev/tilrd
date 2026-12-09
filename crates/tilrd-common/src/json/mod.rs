@@ -759,12 +759,14 @@ impl Json for pane::InputAck {
 
 impl Json for pane::AppliedRequest {
     fn to_json(&self) -> Value {
-        json!({})
+        json!({ "paneIds": self.pane_ids })
     }
 
     fn from_json(value: &Value) -> Result<Self, String> {
-        Fields::of(value)?;
-        Ok(Self {})
+        let f = Fields::of(value)?;
+        Ok(Self {
+            pane_ids: f.strings("paneIds", "pane_ids")?,
+        })
     }
 }
 

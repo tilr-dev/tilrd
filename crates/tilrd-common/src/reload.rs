@@ -143,7 +143,9 @@ pub async fn check_executable(exe: &Path) -> Result<bool> {
         .stderr(Stdio::null())
         .kill_on_drop(true);
     #[cfg(feature = "failpoints")]
-    if await_state_formats_startup() {
+    if let Some(scope) = crate::fail::scope() {
+        command.env(crate::fail::SCOPE_ENV, scope);
+    } else if await_state_formats_startup() {
         return check_started_executable(command, exe).await;
     }
     let output = async {
@@ -904,7 +906,9 @@ async fn check_timeout<F: std::future::Future>(
     let _ = name;
     tokio::time::timeout(CHECK_TIMEOUT, async {
         #[cfg(feature = "failpoints")]
-        if let Some(deadline) = crate::time::TestDeadline::new(name, CHECK_TIMEOUT).await {
+        if let Some(deadline) =
+            crate::time::TestDeadline::new(&crate::fail::scoped(name), CHECK_TIMEOUT).await
+        {
             return tokio::select! {
                 result = operation => Ok(result),
                 signal = deadline.expired() => {

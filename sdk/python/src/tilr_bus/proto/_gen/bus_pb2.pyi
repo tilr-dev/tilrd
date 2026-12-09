@@ -138,16 +138,18 @@ class Call(_message.Message):
     def __init__(self, id: _Optional[int] = ..., target: _Optional[str] = ..., method: _Optional[str] = ..., payload: _Optional[bytes] = ..., trace_id: _Optional[str] = ..., timeout_ms: _Optional[int] = ..., content_type: _Optional[str] = ..., credential: _Optional[bytes] = ..., window: _Optional[int] = ..., caller: _Optional[_Union[CallerInfo, _Mapping]] = ..., **kwargs) -> None: ...
 
 class CallerInfo(_message.Message):
-    __slots__ = ("connection_id", "client_id", "client_name", "transport")
+    __slots__ = ("connection_id", "client_id", "client_name", "transport", "address")
     CONNECTION_ID_FIELD_NUMBER: _ClassVar[int]
     CLIENT_ID_FIELD_NUMBER: _ClassVar[int]
     CLIENT_NAME_FIELD_NUMBER: _ClassVar[int]
     TRANSPORT_FIELD_NUMBER: _ClassVar[int]
+    ADDRESS_FIELD_NUMBER: _ClassVar[int]
     connection_id: int
     client_id: str
     client_name: str
     transport: str
-    def __init__(self, connection_id: _Optional[int] = ..., client_id: _Optional[str] = ..., client_name: _Optional[str] = ..., transport: _Optional[str] = ...) -> None: ...
+    address: str
+    def __init__(self, connection_id: _Optional[int] = ..., client_id: _Optional[str] = ..., client_name: _Optional[str] = ..., transport: _Optional[str] = ..., address: _Optional[str] = ...) -> None: ...
 
 class Reply(_message.Message):
     __slots__ = ("id", "payload", "error", "content_type")

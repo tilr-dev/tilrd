@@ -128,6 +128,14 @@ pub struct BrokerOptions {
     pub client_timeout: Option<Duration>,
 }
 
+/// How the refusal of a call no provider took begins: nobody saw the call.
+const NO_PROVIDER: &str = "no provider of ";
+
+/// Whether a refusal's message says that no provider took the call.
+pub(crate) fn is_no_provider(message: &str) -> bool {
+    message.starts_with(NO_PROVIDER)
+}
+
 /// The broker, as everything else holds it. Clones share it.
 #[derive(Clone)]
 pub struct BrokerHandle(Arc<Shared>);
@@ -269,6 +277,9 @@ struct State {
     configured: HashSet<String>,
     /// `[namespaces]` of bus.toml: the identity that holds each namespace named.
     holders: HashMap<String, String>,
+    /// The address of the `tilr.v1` client each connection made in process serves
+    /// ([`BrokerHandle::attach_in_process`]).
+    addresses: HashMap<ConnId, String>,
 }
 
 impl State {
@@ -817,7 +828,7 @@ fn wire_to_result(reply: WireReply) -> Result<Reply, BusError> {
 }
 
 /// What the holder of a namespace is told of a call's caller (`Call.caller`).
-fn caller_info(principal: &Principal) -> tilr_bus::bus::CallerInfo {
+fn caller_info(principal: &Principal, address: Option<&String>) -> tilr_bus::bus::CallerInfo {
     tilr_bus::bus::CallerInfo {
         connection_id: principal.connection_id,
         client_id: principal.client_id.clone(),
@@ -828,6 +839,7 @@ fn caller_info(principal: &Principal) -> tilr_bus::bus::CallerInfo {
             Transport::InstanceFd | Transport::InstanceSocket => "instance",
         }
         .into(),
+        address: address.cloned().unwrap_or_default(),
     }
 }
 
@@ -1188,7 +1200,7 @@ impl BrokerHandle {
         };
         for old in superseded {
             tracing::info!(target: "tilrd::bus", connection = old, by = id, "superseded");
-            if let Some(out) = self.disconnect(old) {
+            if let Some(out) = self.disconnect_superseded(old, id) {
                 out.close(
                     tilr_bus::close::SUPERSEDED,
                     tilr_bus::close::SUPERSEDED_REASON,
@@ -1236,11 +1248,18 @@ impl BrokerHandle {
     /// stream's behind its chunks), the calls it made are cancelled. Returns its
     /// writer, for the caller to close.
     pub(super) fn disconnect(&self, id: ConnId) -> Option<Out> {
+        self.disconnect_superseded(id, 0)
+    }
+
+    /// [`disconnect`](Self::disconnect) of a connection that `by` superseded (0:
+    /// none), as `bus.connection_ended` says.
+    fn disconnect_superseded(&self, id: ConnId, by: ConnId) -> Option<Out> {
         let mut sends: Vec<(Out, Msg)> = Vec::new();
         let mut natives: Vec<oneshot::Sender<Result<Reply, BusError>>> = Vec::new();
         let mut stopped: Vec<Route> = Vec::new();
         let conn = {
             let mut st = self.lock();
+            st.addresses.remove(&id);
             let mut conn = st.conns.remove(&id)?;
             for method in conn.provides.keys() {
                 if let Some(list) = st.providers.get_mut(method) {
@@ -1317,8 +1336,11 @@ impl BrokerHandle {
         self.emit(
             Identity::Tilrd,
             tilr_bus::methods::events::BUS_CONNECTION_ENDED,
-            prost::Message::encode_to_vec(&tilr_bus::bus::ConnectionEnded { connection_id: id })
-                .into(),
+            prost::Message::encode_to_vec(&tilr_bus::bus::ConnectionEnded {
+                connection_id: id,
+                superseded_by: by,
+            })
+            .into(),
             None,
         );
         Some(out)
@@ -1338,6 +1360,13 @@ impl BrokerHandle {
         let route = conn.calls.remove(&id)?;
         self.disarm(&route);
         Some(route)
+    }
+
+    /// End a connection made in process ([`attach_in_process`](Self::attach_in_process))
+    /// now: gone from the broker, `bus.connection_ended` emitted, before anything
+    /// that comes after (its socket's end is noticed later).
+    pub fn end_in_process(&self, id: ConnId) {
+        self.disconnect(id);
     }
 
     /// Close a connection with a WebSocket close code (on a stream socket: close it).
@@ -1556,9 +1585,13 @@ impl BrokerHandle {
 
     /// Attach a connection of tilrd's own, made in process (`tilr.v1`
     /// forwarding): the other end of `fd` greets as on the Unix socket, the
-    /// owner. Removed with `tilr.v1`.
-    pub fn attach_in_process(&self, fd: OwnedFd) -> Attached {
+    /// owner. The holder of a namespace it calls is told `address`, the
+    /// `tilr.v1` client's, as where it comes from. Removed with `tilr.v1`.
+    pub fn attach_in_process(&self, fd: OwnedFd, address: String) -> Attached {
         let connection_id = self.next_connection_id();
+        if !address.is_empty() {
+            self.lock().addresses.insert(connection_id, address);
+        }
         let (state, watched) = watch::channel(ConnState::AwaitingHello);
         super::transport::spawn_in_process(self.clone(), connection_id, fd, state);
         Attached {
@@ -1920,7 +1953,7 @@ impl BrokerHandle {
                 let callee_identity = callee_conn.identity.clone();
                 // The holder of the call's namespace is told who calls (D5).
                 let caller = (st.holder(&call.method) == Some(callee_identity.as_str()))
-                    .then(|| caller_info(principal));
+                    .then(|| caller_info(principal, st.addresses.get(&from)));
                 if let Some((key, _)) = timer {
                     self.arm(key);
                 }
@@ -2003,7 +2036,7 @@ impl BrokerHandle {
                 ));
             }
             return Err(BusError::unavailable(format!(
-                "no provider of {method} is connected"
+                "{NO_PROVIDER}{method} is connected"
             )));
         }
         let spec_of = |st: &State, id: ConnId| {

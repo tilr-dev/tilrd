@@ -159,6 +159,10 @@ message CallerInfo {
   string client_name = 3;
   // How the caller is connected: "unix", "tcp" or "instance".
   string transport = 4;
+  // Where the caller comes from, for a connection tilrd made in process for a
+  // tilr.v1 client: that client's address ("127.0.0.1:51234", "unix (pid 42)");
+  // empty for any other.
+  string address = 5;
 }
 
 message Reply {

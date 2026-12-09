@@ -249,7 +249,11 @@ fn main() -> anyhow::Result<ExitCode> {
     #[cfg(feature = "failpoints")]
     {
         if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("state-formats")) {
-            fail::point("state-formats-before-startup")?;
+            // The child of the pane provider's check has a point of its own.
+            match std::env::var(fail::SCOPE_ENV) {
+                Ok(scope) => fail::point(&format!("{scope}-state-formats-before-startup"))?,
+                Err(_) => fail::point("state-formats-before-startup")?,
+            }
         }
         fail::state_formats_started()?;
     }

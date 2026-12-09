@@ -1584,9 +1584,10 @@ fn storm_reload_finished(log: &[String]) -> bool {
     // work starts AFTER this successor's initialization resume: only a
     // reload after the receipt and that reload's resume complete the burst.
     let after = &log[receipt + 1..];
+    // The server's own reload: the pane provider reloads with it and says so too.
     let Some(reload) = after
         .iter()
-        .position(|line| line.contains("reloading exe="))
+        .position(|line| line.contains("tilrd::supervisor: reloading exe="))
     else {
         return false;
     };

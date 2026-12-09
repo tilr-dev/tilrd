@@ -65,7 +65,7 @@ async fn numbered(
 }
 
 async fn applied(bus: &Bus) -> Vec<(String, u64)> {
-    call::<_, AppliedReply>(bus, "pane.applied", &AppliedRequest {})
+    call::<_, AppliedReply>(bus, "pane.applied", &AppliedRequest::default())
         .await
         .expect("pane.applied")
         .applied
@@ -871,7 +871,7 @@ async fn a_replayed_input_still_pending_is_written_once() {
     send_call(&mut client, 1, "pane.input", &big).await;
     // The same input again while its bytes wait for the pty.
     send_call(&mut client, 2, "pane.input", &big).await;
-    send_call(&mut client, 3, "pane.applied", &AppliedRequest {}).await;
+    send_call(&mut client, 3, "pane.applied", &AppliedRequest::default()).await;
     // Neither is answered before the counters, which say nothing is applied.
     let (id, counters) = next_reply(&mut client).await;
     assert_eq!(id, 3, "an input was answered before it was applied");

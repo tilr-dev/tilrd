@@ -217,4 +217,7 @@ message AuthorizeReply {}
 // of a namespace forgets what it kept for that caller (Call.caller).
 message ConnectionEnded {
   uint64 connection_id = 1;
+  // The connection of the same participant and client_id that superseded it (B12),
+  // which takes over what was kept for it; 0 if it was not superseded.
+  uint64 superseded_by = 2;
 }

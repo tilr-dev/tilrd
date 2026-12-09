@@ -970,7 +970,8 @@ enum FrameReader {
 }
 
 enum Incoming {
-    Envelope(Envelope),
+    /// Boxed: an envelope is far larger than the other variants.
+    Envelope(Box<Envelope>),
     /// A WebSocket message that did not decode; the connection stays.
     Bad(String),
     Closed(CloseInfo),
@@ -981,7 +982,7 @@ impl FrameReader {
         match self {
             Self::Stream { read, buf } => loop {
                 match codec::decode_stream(buf) {
-                    Ok(Some(envelope)) => return Incoming::Envelope(envelope),
+                    Ok(Some(envelope)) => return Incoming::Envelope(Box::new(envelope)),
                     Ok(None) => {}
                     Err(err) => {
                         return Incoming::Closed(CloseInfo {
@@ -1011,7 +1012,7 @@ impl FrameReader {
                 match source.next().await {
                     Some(Ok(WsMessage::Binary(message))) => {
                         return match codec::decode_ws(&message) {
-                            Ok(envelope) => Incoming::Envelope(envelope),
+                            Ok(envelope) => Incoming::Envelope(Box::new(envelope)),
                             Err(err) => Incoming::Bad(format!("bad packet: {err}")),
                         };
                     }
@@ -1645,17 +1646,17 @@ async fn handshake(
         .await
         .map_err(|err| BusError::unavailable(format!("send Hello: {err}")))?;
     let ack = match reader.recv().await {
-        Incoming::Envelope(Envelope {
-            msg: Some(Msg::HelloAck(ack)),
-        }) => ack,
-        Incoming::Envelope(Envelope {
-            msg: Some(Msg::ConnectionError(error)),
-        }) => return Err(BusError::new(error.code, error.message)),
-        Incoming::Envelope(_) => {
-            return Err(BusError::bad_reply(
-                "the broker did not answer Hello with HelloAck",
-            ));
-        }
+        Incoming::Envelope(envelope) => match envelope.msg {
+            Some(Msg::HelloAck(ack)) => ack,
+            Some(Msg::ConnectionError(error)) => {
+                return Err(BusError::new(error.code, error.message));
+            }
+            _ => {
+                return Err(BusError::bad_reply(
+                    "the broker did not answer Hello with HelloAck",
+                ));
+            }
+        },
         Incoming::Bad(err) => return Err(BusError::new(codes::BAD_FRAME, err)),
         Incoming::Closed(info) => {
             return Err(info.error.clone().unwrap_or_else(|| {
@@ -2187,6 +2188,18 @@ impl Subscription {
     pub async fn next(&mut self) -> Option<Event> {
         self.rx.recv().await
     }
+
+    /// The next event if one came already: the events that came before a call
+    /// this client serves are here when its handler starts.
+    pub fn try_next(&mut self) -> Option<Event> {
+        self.rx.try_recv().ok()
+    }
+
+    /// [`next`](Self::next) as a poll, for a caller that must not hold the
+    /// subscription across an await.
+    pub fn poll_next_event(&mut self, cx: &mut Context<'_>) -> Poll<Option<Event>> {
+        self.rx.poll_recv(cx)
+    }
 }
 
 impl Stream for Subscription {
@@ -2242,7 +2255,7 @@ async fn write_loop(
 async fn read_loop(mut reader: FrameReader, inner: Arc<Inner>, handle: Weak<Handle>) {
     loop {
         match reader.recv().await {
-            Incoming::Envelope(envelope) => dispatch(&inner, &handle, envelope),
+            Incoming::Envelope(envelope) => dispatch(&inner, &handle, *envelope),
             // The broker's packets keep their boundaries on a WebSocket: skip it.
             Incoming::Bad(_) => {}
             Incoming::Closed(info) => {

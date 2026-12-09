@@ -256,7 +256,9 @@ class AuthorizeReply(_message.Message):
     def __init__(self) -> None: ...
 
 class ConnectionEnded(_message.Message):
-    __slots__ = ("connection_id",)
+    __slots__ = ("connection_id", "superseded_by")
     CONNECTION_ID_FIELD_NUMBER: _ClassVar[int]
+    SUPERSEDED_BY_FIELD_NUMBER: _ClassVar[int]
     connection_id: int
-    def __init__(self, connection_id: _Optional[int] = ...) -> None: ...
+    superseded_by: int
+    def __init__(self, connection_id: _Optional[int] = ..., superseded_by: _Optional[int] = ...) -> None: ...

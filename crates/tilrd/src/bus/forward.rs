@@ -17,7 +17,7 @@
 //!
 //! Deleted with `tilr.v1`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::os::fd::OwnedFd;
 use std::pin::Pin;
@@ -27,6 +27,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use prost::Message;
+use tilr_bus::client::{ChunkStream, Reply};
 use tilr_bus::pane;
 use tilr_bus::{Bus, BusError, CallOptions, ConnectOptions, StreamOptions, codes, methods};
 use tilr_proto::{ClientMessage, ServerMessage, client_message::Msg, server_message};
@@ -82,11 +83,33 @@ pub(crate) fn is_pane_message(msg: &Msg) -> bool {
 pub(crate) struct Forward {
     tx: mpsc::UnboundedSender<ClientMessage>,
     task: AbortHandle,
+    broker: BrokerHandle,
+    /// Its bus connection, once made (0 before).
+    connection: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// The bus connection itself, once made: kept open by a superseded
+    /// forwarding ([`Forward::superseded`]) until its successor's supersedes it.
+    bus: std::sync::Arc<std::sync::Mutex<Option<Bus>>>,
+}
+
+impl Forward {
+    /// The client's newer connection took over: nothing more is served, but the
+    /// bus connection stays until the newer one's supersedes it (B12), so the
+    /// holder hears that it was superseded.
+    pub(crate) fn superseded(self) -> Self {
+        self.task.abort();
+        self
+    }
 }
 
 impl Drop for Forward {
+    /// The client is gone: so is its bus connection, at once, so that the holder
+    /// hears of its end before the calls of the client's next connection.
     fn drop(&mut self) {
         self.task.abort();
+        let connection = self.connection.load(std::sync::atomic::Ordering::SeqCst);
+        if connection != 0 {
+            self.broker.end_in_process(connection);
+        }
     }
 }
 
@@ -123,7 +146,15 @@ pub(crate) struct Ready {
 
 /// Start the forwarding of a client that said `Hello`: the task waits for the
 /// holder of `pane`, connects, asks `pane.applied` and reports [`Ready`].
-pub(crate) fn start(s: &mut Supervisor, client: ClientId, client_id: &str, name: &str) -> Forward {
+/// The forwardings of the client's connections it superseded (`superseded`) end
+/// once its own bus connection superseded theirs (B12), so the holder hears that.
+pub(crate) fn start(
+    s: &mut Supervisor,
+    client: ClientId,
+    client_id: &str,
+    name: &str,
+    superseded: Vec<Forward>,
+) -> Forward {
     start_watcher(s);
     let broker = s
         .bus
@@ -132,19 +163,33 @@ pub(crate) fn start(s: &mut Supervisor, client: ClientId, client_id: &str, name:
         .expect("forwarding needs the broker");
     let events = s.events.clone();
     let to_client = s.clients[&client].tx.clone();
+    let address = s.clients[&client].addr.to_string();
     let (tx, rx) = mpsc::unbounded_channel();
     let (client_id, name) = (client_id.to_owned(), name.to_owned());
+    let connection = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let made = std::sync::Arc::clone(&connection);
+    let kept = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let keep = std::sync::Arc::clone(&kept);
+    let forward_broker = broker.clone();
     let task = tokio::spawn(async move {
         let deadline = tokio::time::Instant::now() + PROVIDER_WAIT;
         let up = broker
             .wait_for_provider(methods::PANE_CREATE.name, deadline)
             .await;
         let bus = match up {
-            true => connect(&broker, &client_id, &name).await,
+            true => connect(&broker, &client_id, &name, &address)
+                .await
+                .map(|(bus, id)| {
+                    made.store(id, std::sync::atomic::Ordering::SeqCst);
+                    *keep.lock().unwrap_or_else(|err| err.into_inner()) = Some(bus.clone());
+                    bus
+                }),
             false => Err(BusError::unavailable(
                 "the holder of the namespace pane is not up",
             )),
         };
+        // Its bus connection superseded theirs (or there is none): they end.
+        drop(superseded);
         let bus = match bus {
             Ok(bus) => bus,
             Err(err) => {
@@ -157,29 +202,60 @@ pub(crate) fn start(s: &mut Supervisor, client: ClientId, client_id: &str, name:
                 return refuse_all(rx, to_client, err).await;
             }
         };
+        let panes = running_panes(&bus).await.unwrap_or_default();
         let applied = if client_id.is_empty() {
             Vec::new()
         } else {
-            bus.call_typed::<_, pane::AppliedReply>(
-                methods::PANE_APPLIED.name,
-                &pane::AppliedRequest {},
-                CallOptions::default(),
-            )
-            .await
-            .map(|reply| reply.applied.into_iter().map(v1_ack).collect())
-            .unwrap_or_default()
+            applied_everywhere(&bus, &panes).await.unwrap_or_default()
         };
         let _ = events.send(Event::Forwarded(Ready {
             client,
             seq_base: Some(bus.seq_base()),
             applied,
         }));
-        serve(bus, rx, to_client, events, client).await;
+        serve(bus, broker, rx, to_client, events, client, panes).await;
     });
     Forward {
         tx,
         task: task.abort_handle(),
+        broker: forward_broker,
+        connection,
+        bus: kept,
     }
+}
+
+/// `HelloAck.applied_input` as the core gave it: the client's applied counters in
+/// every running pane (`pane.applied` alone reports those it sent input to).
+async fn applied_everywhere(
+    bus: &Bus,
+    panes: &[String],
+) -> Result<Vec<tilr_proto::InputAck>, BusError> {
+    if panes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let request = pane::AppliedRequest {
+        pane_ids: panes.to_vec(),
+    };
+    let reply = bus
+        .call_typed::<_, pane::AppliedReply>(
+            methods::PANE_APPLIED.name,
+            &request,
+            CallOptions::default(),
+        )
+        .await?;
+    Ok(reply.applied.into_iter().map(v1_ack).collect())
+}
+
+/// The panes of the holder, by id.
+async fn running_panes(bus: &Bus) -> Result<Vec<String>, BusError> {
+    let reply = bus
+        .call_typed::<_, pane::ListReply>(
+            methods::PANE_LIST.name,
+            &pane::ListRequest {},
+            CallOptions::default(),
+        )
+        .await?;
+    Ok(reply.panes.into_iter().map(|info| info.pane_id).collect())
 }
 
 /// Pass a pane message of a greeted client on to its forwarding; `Subscribe` and
@@ -266,7 +342,7 @@ pub(crate) async fn metrics_of_instances(
     {
         return (Vec::new(), Vec::new());
     }
-    let Ok(bus) = connect(broker, "", "tilrd metrics").await else {
+    let Ok((bus, _)) = connect(broker, "", "tilrd metrics", "").await else {
         return (Vec::new(), Vec::new());
     };
     let panes = bus
@@ -310,15 +386,23 @@ pub(crate) async fn metrics_of_instances(
 /// The method whose text `/metrics` appends (D8).
 const METRICS_TEXT: &str = "metrics.text";
 
-async fn connect(broker: &BrokerHandle, client_id: &str, name: &str) -> Result<Bus, BusError> {
+/// A connection of the core's, for the `tilr.v1` client at `address` (empty: for
+/// the core itself).
+async fn connect(
+    broker: &BrokerHandle,
+    client_id: &str,
+    name: &str,
+    address: &str,
+) -> Result<(Bus, super::broker::ConnId), BusError> {
     let (ours, theirs) = std::os::unix::net::UnixStream::pair()
         .map_err(|err| BusError::unavailable(format!("socket pair: {err}")))?;
-    broker.attach_in_process(OwnedFd::from(ours));
+    let attached = broker.attach_in_process(OwnedFd::from(ours), address.to_owned());
     let mut options = ConnectOptions::new(if name.is_empty() { "tilr.v1" } else { name });
     if !client_id.is_empty() {
         options = options.client_id(client_id);
     }
-    Bus::connect(tilr_bus::Transport::Fd(OwnedFd::from(theirs)), options).await
+    let bus = Bus::connect(tilr_bus::Transport::Fd(OwnedFd::from(theirs)), options).await?;
+    Ok((bus, attached.connection_id))
 }
 
 /// Without a holder up: every pane message is answered with the refusal.
@@ -329,23 +413,201 @@ async fn refuse_all(
 ) {
     while let Some(message) = rx.recv().await {
         let Some(msg) = message.msg else { continue };
-        if matches!(msg, Msg::Unsubscribe(_)) {
-            continue;
-        }
-        let refusal = error(format!("{}: {}", err.code, err.message));
-        if send(&to_client, refusal).await.is_err() {
+        let reply = match msg {
+            Msg::Unsubscribe(_) => continue,
+            Msg::Ping(ping) => pong(ping.nonce),
+            _ => error(format!("{}: {}", err.code, err.message)),
+        };
+        if send(&to_client, reply).await.is_err() {
             return;
         }
     }
 }
 
-type Pending = Pin<Box<dyn Future<Output = Done> + Send>>;
+/// `Pong` for `Ping` number `nonce`.
+fn pong(nonce: u64) -> server_message::Msg {
+    server_message::Msg::Pong(tilr_proto::Pong { nonce })
+}
+
+/// `Ping`: the panes of the holder once it has taken the messages sent before
+/// it ([`Answers::listed`]); `None` if it did not say.
+async fn barrier(bus: Bus, holder: Holder) -> Done {
+    let panes = holder
+        .typed::<_, pane::ListReply>(&bus, methods::PANE_LIST.name, &pane::ListRequest {})
+        .await
+        .ok()
+        .map(|list| list.panes.into_iter().map(|info| info.pane_id).collect());
+    Done::Listed(panes)
+}
+
+type Pending = Pin<Box<dyn Future<Output = (u64, Done)> + Send>>;
+
+/// The forwarded message number `number` as it comes to `done`.
+fn numbered(number: u64, done: impl Future<Output = Done> + Send + 'static) -> Pending {
+    Box::pin(async move { (number, done.await) })
+}
 
 /// What a forwarded message came to.
 enum Done {
     Send(Vec<server_message::Msg>),
     /// A `pane.output` stream runs for `Subscribe` number `generation` of the pane.
     Watching(String, u64, Stop),
+    /// `Ping`: the holder's panes after the messages before it.
+    Listed(Option<HashSet<String>>),
+}
+
+/// What the answer of a forwarded message waits for.
+#[derive(Clone, Debug, PartialEq)]
+enum Waits {
+    /// Nothing: the holder answers at once (`ListPanes`, `FinalizeInput`).
+    No,
+    /// The pane's process: input, resizes and `Subscribe` (its acknowledgement,
+    /// its first frame come once the pane took it), at once if the pane is not
+    /// there.
+    Pane(String),
+    /// A pane's start or end (`CreatePane`, `ClosePane`): the core answered the
+    /// messages after it meanwhile.
+    Long,
+}
+
+fn waits(msg: &Msg) -> Waits {
+    let named: &str = match msg {
+        Msg::CreatePane(_) | Msg::ClosePane(_) => return Waits::Long,
+        Msg::Subscribe(subscribe) => &subscribe.pane_id,
+        msg => match tilr_proto::input::pane(msg) {
+            Some(named) => named,
+            None => return Waits::No,
+        },
+    };
+    Waits::Pane(as_listed(named))
+}
+
+/// A pane's name as the holder lists it.
+fn as_listed(named: &str) -> String {
+    named
+        .parse::<PaneId>()
+        .map_or_else(|_| named.to_owned(), |id| id.to_string())
+}
+
+/// The answers of a client's forwarded messages, in the order `tilr.v1` gave
+/// them: the holder answers its calls each in a task of its own, so their
+/// replies may come in another order than the calls went.
+///
+/// An answer goes once every message before it is answered, but for the
+/// messages that wait for a running pane (input, resizes and `Subscribe` of a
+/// pane the holder has) or a pane's start or end ([`Waits`]): the core did not
+/// hold the others' answers for them either. The answers about one pane go in the order of its
+/// messages, as the core acknowledged its input. A `Pong` goes so as well, the
+/// panes the holder has taken from `pane.list` after the messages before it, and
+/// a `Pong`, a client's sign of life, never waits for a pane.
+#[derive(Default)]
+struct Answers {
+    /// The messages whose answer did not go yet, by number, with what they wait
+    /// for.
+    open: BTreeMap<u64, Waits>,
+    /// Answers that came before one that goes first.
+    held: BTreeMap<u64, Vec<server_message::Msg>>,
+    /// `Ping`s by number: the nonce and, once `pane.list` came back, whether it
+    /// did (the panes are taken into `running`).
+    pongs: BTreeMap<u64, (u64, bool)>,
+    /// The panes the holder has, as far as the answers said.
+    running: HashSet<String>,
+}
+
+impl Answers {
+    fn open(&mut self, number: u64, pane: Waits) {
+        self.open.insert(number, pane);
+    }
+
+    /// `Ping` number `number`: its `Pong` goes after those before it.
+    fn ping(&mut self, number: u64, nonce: u64) {
+        self.pongs.insert(number, (nonce, false));
+    }
+
+    /// The holder's panes now.
+    fn running(&mut self, panes: impl IntoIterator<Item = String>) {
+        self.running = panes.into_iter().collect();
+    }
+
+    /// The answer of message `number` came: what goes now, in order.
+    fn answered(
+        &mut self,
+        number: u64,
+        msgs: Vec<server_message::Msg>,
+    ) -> Vec<server_message::Msg> {
+        for msg in &msgs {
+            match msg {
+                server_message::Msg::PaneCreated(created) => {
+                    if let Some(pane) = &created.pane {
+                        self.running.insert(pane.pane_id.clone());
+                    }
+                }
+                server_message::Msg::PaneList(list) => {
+                    self.running(list.panes.iter().map(|pane| pane.pane_id.clone()));
+                }
+                _ => {}
+            }
+        }
+        self.held.insert(number, msgs);
+        self.release()
+    }
+
+    /// `Ping` number `number` got the holder's panes (`None`: it did not say).
+    fn listed(&mut self, number: u64, panes: Option<HashSet<String>>) -> Vec<server_message::Msg> {
+        if let Some(panes) = panes {
+            self.running = panes;
+        }
+        if let Some((_, listed)) = self.pongs.get_mut(&number) {
+            *listed = true;
+        }
+        self.release()
+    }
+
+    /// Whether an earlier message waiting for `earlier` holds back the answer of
+    /// one waiting for `later`.
+    fn holds(&self, earlier: &Waits, later: &Waits) -> bool {
+        match earlier {
+            Waits::No => true,
+            Waits::Long => false,
+            Waits::Pane(pane) => later == earlier || !self.running.contains(pane),
+        }
+    }
+
+    fn release(&mut self) -> Vec<server_message::Msg> {
+        let mut out = Vec::new();
+        loop {
+            let mut moved = false;
+            let numbers: Vec<u64> = self.held.keys().copied().collect();
+            for number in numbers {
+                let about = self.open.get(&number).cloned().unwrap_or(Waits::No);
+                let behind = self.pongs.range(..number).next().is_some()
+                    || self
+                        .open
+                        .range(..number)
+                        .any(|(_, pane)| self.holds(pane, &about));
+                if !behind {
+                    out.extend(self.held.remove(&number).unwrap_or_default());
+                    self.open.remove(&number);
+                    moved = true;
+                }
+            }
+            while let Some((&number, &(nonce, true))) = self.pongs.first_key_value() {
+                if self
+                    .open
+                    .range(..number)
+                    .any(|(_, pane)| self.holds(pane, &Waits::No))
+                {
+                    break;
+                }
+                out.push(pong(nonce));
+                self.pongs.pop_first();
+                moved = true;
+            }
+            if !moved {
+                return out;
+            }
+        }
+    }
 }
 
 /// The client's pane messages, in the order sent: each call is queued on the
@@ -354,12 +616,18 @@ enum Done {
 /// fair), while their answers come back as they come.
 async fn serve(
     bus: Bus,
+    broker: BrokerHandle,
     mut rx: mpsc::UnboundedReceiver<ClientMessage>,
     to_client: ToClient,
     events: mpsc::UnboundedSender<Event>,
     client: ClientId,
+    running: Vec<String>,
 ) {
+    let holder = Holder::new(broker);
     let mut pending: FuturesUnordered<Pending> = FuturesUnordered::new();
+    let mut answers = Answers::default();
+    answers.running(running);
+    let mut number = 0;
     let mut watches: HashMap<String, (u64, Option<Stop>)> = HashMap::new();
     let mut generation = 0;
     let closed = bus.closed();
@@ -367,18 +635,23 @@ async fn serve(
     loop {
         tokio::select! {
             biased;
-            Some(done) = pending.next(), if !pending.is_empty() => match done {
-                Done::Send(msgs) => {
-                    for msg in msgs {
-                        if send(&to_client, msg).await.is_err() {
-                            return;
+            Some((number, done)) = pending.next(), if !pending.is_empty() => {
+                let release = match done {
+                    Done::Send(msgs) => answers.answered(number, msgs),
+                    Done::Watching(named, generation, stop) => {
+                        match watches.get_mut(&named) {
+                            Some((current, slot)) if *current == generation => *slot = Some(stop),
+                            _ => stop.now().await,
                         }
+                        answers.answered(number, Vec::new())
+                    }
+                    Done::Listed(panes) => answers.listed(number, panes),
+                };
+                for msg in release {
+                    if send(&to_client, msg).await.is_err() {
+                        return;
                     }
                 }
-                Done::Watching(named, number, stop) => match watches.get_mut(&named) {
-                    Some((current, slot)) if *current == number => *slot = Some(stop),
-                    _ => stop.now().await,
-                },
             },
             message = rx.recv() => {
                 let Some(ClientMessage { msg: Some(msg), seq, input_seq, .. }) = message else {
@@ -387,6 +660,11 @@ async fn serve(
                     }
                     continue;
                 };
+                number += 1;
+                let number = number;
+                if !matches!(msg, Msg::Unsubscribe(_) | Msg::Ping(_)) {
+                    answers.open(number, waits(&msg));
+                }
                 match msg {
                     Msg::Subscribe(subscribe) => {
                         generation += 1;
@@ -395,8 +673,9 @@ async fn serve(
                         {
                             old.now().await;
                         }
-                        pending.push(Box::pin(watch(
+                        pending.push(numbered(number, watch(
                             bus.clone(),
+                            holder.clone(),
                             subscribe.pane_id,
                             generation,
                             to_client.clone(),
@@ -409,7 +688,17 @@ async fn serve(
                             stop.now().await;
                         }
                     }
-                    msg => pending.push(Box::pin(call(bus.clone(), msg, seq, input_seq))),
+                    Msg::Ping(ping) => {
+                        answers.ping(number, ping.nonce);
+                        pending.push(numbered(number, barrier(bus.clone(), holder.clone())));
+                    }
+                    msg => pending.push(numbered(number, call(
+                        bus.clone(),
+                        holder.clone(),
+                        msg,
+                        seq,
+                        input_seq,
+                    ))),
                 }
             }
             info = &mut closed => {
@@ -424,7 +713,7 @@ async fn serve(
 }
 
 /// One pane message other than `Subscribe` and `Unsubscribe` as its call.
-async fn call(bus: Bus, msg: Msg, seq: u64, input_seq: u64) -> Done {
+async fn call(bus: Bus, holder: Holder, msg: Msg, seq: u64, input_seq: u64) -> Done {
     use pane::input_request::Input;
     let input = |named: String, input: Input| pane::InputRequest {
         pane_id: named,
@@ -446,12 +735,8 @@ async fn call(bus: Bus, msg: Msg, seq: u64, input_seq: u64) -> Done {
                 cwd: create.cwd,
                 profile: String::new(),
             };
-            let answer = bus
-                .call_typed::<_, pane::PaneInfo>(
-                    methods::PANE_CREATE.name,
-                    &request,
-                    CallOptions::default(),
-                )
+            let answer = holder
+                .typed::<_, pane::PaneInfo>(&bus, methods::PANE_CREATE.name, &request)
                 .await;
             return Done::Send(vec![match answer {
                 Ok(info) => server_message::Msg::PaneCreated(tilr_proto::PaneCreated {
@@ -462,21 +747,19 @@ async fn call(bus: Bus, msg: Msg, seq: u64, input_seq: u64) -> Done {
             }]);
         }
         Msg::ListPanes(list) => {
-            return Done::Send(vec![match pane_list(&bus, list.request_id).await {
-                Ok(list) => server_message::Msg::PaneList(list),
-                Err(err) => error(err.message),
-            }]);
+            return Done::Send(vec![
+                match pane_list(&bus, Some(&holder), list.request_id).await {
+                    Ok(list) => server_message::Msg::PaneList(list),
+                    Err(err) => error(err.message),
+                },
+            ]);
         }
         Msg::ClosePane(close) => {
             let request = pane::CloseRequest {
                 pane_id: close.pane_id,
             };
-            let answer = bus
-                .call_typed::<_, pane::CloseReply>(
-                    methods::PANE_CLOSE.name,
-                    &request,
-                    CallOptions::default(),
-                )
+            let answer = holder
+                .typed::<_, pane::CloseReply>(&bus, methods::PANE_CLOSE.name, &request)
                 .await;
             return Done::Send(match answer {
                 Ok(_) => Vec::new(),
@@ -484,11 +767,11 @@ async fn call(bus: Bus, msg: Msg, seq: u64, input_seq: u64) -> Done {
             });
         }
         Msg::FinalizeInput(_) => {
-            let _ = bus
-                .call_typed::<_, pane::InputFinalizeReply>(
+            let _ = holder
+                .typed::<_, pane::InputFinalizeReply>(
+                    &bus,
                     methods::PANE_INPUT_FINALIZE.name,
                     &pane::InputFinalizeRequest {},
-                    CallOptions::default(),
                 )
                 .await;
             return Done::Send(Vec::new());
@@ -539,7 +822,7 @@ async fn call(bus: Bus, msg: Msg, seq: u64, input_seq: u64) -> Done {
         }
         _ => return Done::Send(Vec::new()),
     };
-    let answer = bus.call(method, payload, CallOptions::default()).await;
+    let answer = holder.call(&bus, method, payload.into()).await;
     // As `tilr.v1` acknowledged input: numbered input only, also when its pane
     // is gone (no replay can apply it).
     let ack = |seq: u64| {
@@ -561,14 +844,26 @@ async fn call(bus: Bus, msg: Msg, seq: u64, input_seq: u64) -> Done {
 }
 
 /// `pane.list` as `tilr.v1`'s `PaneList`.
-async fn pane_list(bus: &Bus, request_id: u64) -> Result<tilr_proto::PaneList, BusError> {
-    let reply = bus
-        .call_typed::<_, pane::ListReply>(
-            methods::PANE_LIST.name,
-            &pane::ListRequest {},
-            CallOptions::default(),
-        )
-        .await?;
+async fn pane_list(
+    bus: &Bus,
+    holder: Option<&Holder>,
+    request_id: u64,
+) -> Result<tilr_proto::PaneList, BusError> {
+    let reply = match holder {
+        Some(holder) => {
+            holder
+                .typed::<_, pane::ListReply>(bus, methods::PANE_LIST.name, &pane::ListRequest {})
+                .await?
+        }
+        None => {
+            bus.call_typed::<_, pane::ListReply>(
+                methods::PANE_LIST.name,
+                &pane::ListRequest {},
+                CallOptions::default(),
+            )
+            .await?
+        }
+    };
     let panes = reply
         .panes
         .iter()
@@ -587,23 +882,120 @@ async fn pane_list(bus: &Bus, request_id: u64) -> Result<tilr_proto::PaneList, B
     Ok(tilr_proto::PaneList { panes, request_id })
 }
 
-/// `Subscribe`: open `pane.output` and run its stream to the client.
-async fn watch(bus: Bus, named: String, number: u64, to_client: ToClient) -> Done {
-    let request = pane::OutputRequest {
-        pane_id: named.clone(),
-        ..Default::default()
-    };
-    let opened = bus
-        .stream(
-            methods::PANE_OUTPUT.name,
-            request.encode_to_vec(),
-            StreamOptions::default(),
-        )
-        .await;
-    let mut stream = match opened {
+/// How many times in a row the forwarding opens `pane.output` again for a
+/// client after the holder of `pane` went away, without a chunk in between.
+const REOPENS: u32 = 3;
+
+/// The holder of `pane` as the forwarding calls it: a call it does not take
+/// because it is away (a reload or a restart of the pane provider) waits for it
+/// to be back and goes again, as the core took a `tilr.v1` client's messages
+/// at any time. Calls go again one at a time, in the order they were refused,
+/// and the calls made meanwhile wait behind them.
+#[derive(Clone)]
+struct Holder {
+    broker: BrokerHandle,
+    turn: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Holder {
+    fn new(broker: BrokerHandle) -> Self {
+        Self {
+            broker,
+            turn: Default::default(),
+        }
+    }
+
+    /// Wait until no call that the holder refused is going again.
+    async fn behind_retries(&self) {
+        if self.turn.try_lock().is_err() {
+            drop(self.turn.lock().await);
+        }
+    }
+
+    /// Whether `err` says that no provider took the call: nobody saw it.
+    fn away(err: &BusError) -> bool {
+        err.code == codes::UNAVAILABLE && super::broker::is_no_provider(&err.message)
+    }
+
+    /// `ask` of `method`, again while the holder is away and comes back.
+    async fn again<T, F, Fut>(&self, method: &str, ask: F) -> Result<T, BusError>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<T, BusError>>,
+    {
+        self.behind_retries().await;
+        let mut err = match ask().await {
+            Err(err) if Self::away(&err) => err,
+            answer => return answer,
+        };
+        let _turn = self.turn.lock().await;
+        for _ in 0..REOPENS {
+            let deadline = tokio::time::Instant::now() + PROVIDER_WAIT;
+            if !self.broker.wait_for_provider(method, deadline).await {
+                break;
+            }
+            match ask().await {
+                Err(again) if Self::away(&again) => err = again,
+                answer => return answer,
+            }
+        }
+        Err(err)
+    }
+
+    async fn call(&self, bus: &Bus, method: &str, payload: Bytes) -> Result<Reply, BusError> {
+        self.again(method, || {
+            bus.call(method, payload.clone(), CallOptions::default())
+        })
+        .await
+    }
+
+    async fn typed<Req: Message, Resp: Message + Default>(
+        &self,
+        bus: &Bus,
+        method: &str,
+        request: &Req,
+    ) -> Result<Resp, BusError> {
+        self.call(bus, method, request.encode_to_vec().into())
+            .await?
+            .decode()
+    }
+
+    /// `pane.output` of `named`.
+    async fn output(&self, bus: &Bus, named: &str) -> Result<ChunkStream, BusError> {
+        let request = pane::OutputRequest {
+            pane_id: named.to_owned(),
+            ..Default::default()
+        };
+        let payload = Bytes::from(request.encode_to_vec());
+        self.again(methods::PANE_OUTPUT.name, || {
+            bus.stream(
+                methods::PANE_OUTPUT.name,
+                payload.clone(),
+                StreamOptions::default(),
+            )
+        })
+        .await
+    }
+}
+
+/// `Subscribe`: open `pane.output` and run its stream to the client. When the
+/// holder of `pane` goes away (its reload or restart ends its streams), the
+/// stream is opened again once it is back: its first frame is a full one, so
+/// the client's screen is right again, as a client of the core never noticed.
+async fn watch(bus: Bus, holder: Holder, named: String, number: u64, to_client: ToClient) -> Done {
+    let mut stream = match holder.output(&bus, &named).await {
         Ok(stream) => stream,
         Err(err) => return Done::Send(vec![error(err.message)]),
     };
+    // Its first item, the full frame or the refusal (no such pane), answers the
+    // `Subscribe`, as the core answered it at once.
+    let mut first = match stream.next().await {
+        Some(Err(err)) if err.code != codes::UNAVAILABLE => {
+            return Done::Send(vec![error(err.message)]);
+        }
+        first => Some(first),
+    };
+    let pane_id = named.clone();
     let (stop, mut stopped) = oneshot::channel::<oneshot::Sender<()>>();
     tokio::spawn(async move {
         let mut images = Vec::new();
@@ -624,15 +1016,45 @@ async fn watch(bus: Bus, named: String, number: u64, to_client: ToClient) -> Don
                 }
             };
         }
+        let mut reopens = 0;
         loop {
-            let chunk = match or_stop!(stream.next()) {
+            let next = match first.take() {
+                Some(item) => item,
+                None => or_stop!(stream.next()),
+            };
+            let chunk = match next {
                 Some(Ok(chunk)) => chunk,
+                Some(Err(err)) if err.code == codes::UNAVAILABLE && reopens < REOPENS => {
+                    reopens += 1;
+                    let deadline = tokio::time::Instant::now() + PROVIDER_WAIT;
+                    let up = or_stop!(
+                        holder
+                            .broker
+                            .wait_for_provider(methods::PANE_OUTPUT.name, deadline)
+                    );
+                    let reopened = match up {
+                        true => or_stop!(holder.output(&bus, &pane_id)),
+                        false => Err(err),
+                    };
+                    match reopened {
+                        Ok(again) => {
+                            tracing::info!(pane = %pane_id, "tilr.v1 forwarding: pane.output opened again");
+                            stream = again;
+                        }
+                        Err(err) => {
+                            let _ = send(&to_client, error(err.message)).await;
+                            return;
+                        }
+                    }
+                    continue;
+                }
                 Some(Err(err)) => {
                     let _ = send(&to_client, error(err.message)).await;
                     return;
                 }
                 None => break,
             };
+            reopens = 0;
             let read_at = std::time::Instant::now();
             let Ok(bytes) = chunk.bytes() else { continue };
             let Some(packet) = frame_packet(&bytes, &mut images) else {
@@ -767,9 +1189,9 @@ async fn follow(
     broker: &BrokerHandle,
     supervisor: &super::SupervisorHandle,
 ) -> Result<(), BusError> {
-    let bus = connect(broker, "", "tilrd").await?;
+    let (bus, _) = connect(broker, "", "tilrd", "").await?;
     let mut events = bus.subscribe("pane.*").await?;
-    let list = pane_list(&bus, 0).await?;
+    let list = pane_list(&bus, None, 0).await?;
     let _ = supervisor.with(move |s| s.forwarded_panes(list, None, false));
     while let Some(event) = events.next().await {
         match event.subject.as_str() {
@@ -779,7 +1201,7 @@ async fn follow(
                 let exited = (event.subject == methods::events::PANE_EXITED)
                     .then(|| pane::PaneExited::decode(event.payload.as_ref()).ok())
                     .flatten();
-                let list = pane_list(&bus, 0).await?;
+                let list = pane_list(&bus, None, 0).await?;
                 let _ = supervisor.with(move |s| s.forwarded_panes(list, exited, true));
             }
             methods::events::PANE_BELL | methods::events::PANE_COMMAND_FINISHED => {

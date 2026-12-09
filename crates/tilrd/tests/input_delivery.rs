@@ -683,7 +683,10 @@ async fn a_numbered_resize_updates_the_pane_list_while_pty_input_waits() {
     let info = client.list_panes().await;
     assert_eq!((info[0].cols, info[0].rows), (120, 40));
     drop(client);
-    let (mut client, hello) = identify(&server).await;
+    // Back, the client replays what it holds, as clients do (`Clients SHALL
+    // ... retain it until ACK for ordered replay`): the acknowledgement comes on
+    // the replay, whoever holds the panes.
+    let (mut client, hello) = resume(&server, &mut queue).await;
     assert_eq!(
         hello
             .applied_input

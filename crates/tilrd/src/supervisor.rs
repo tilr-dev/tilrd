@@ -317,6 +317,9 @@ struct Client {
     lagging: HashMap<PaneId, Lag>,
     /// Its pane messages go to the holder of `pane` (`bus::forward`).
     forward: Option<bus::forward::Forward>,
+    /// The forwardings of the older connections it superseded, until its own
+    /// bus connection supersedes theirs.
+    superseded: Vec<bus::forward::Forward>,
 }
 
 /// What a client missed of a pane while its frames were skipped.
@@ -1942,6 +1945,7 @@ impl Supervisor {
                         token: String::new(),
                         lagging: HashMap::new(),
                         forward: None,
+                        superseded: Vec::new(),
                     },
                 );
             }
@@ -2612,7 +2616,9 @@ impl Supervisor {
             _ if !greeted => return self.refuse(client_id, "expected Hello first"),
             _ => {}
         }
-        if bus::forward::is_pane_message(&msg)
+        // A `Ping` goes the way of the pane messages: its `Pong` follows their
+        // answers, as it did from the core.
+        if (bus::forward::is_pane_message(&msg) || matches!(msg, Msg::Ping(_)))
             && self
                 .clients
                 .get(&client_id)
@@ -2722,7 +2728,11 @@ impl Supervisor {
                     let client = &self.clients[&client_id];
                     let id = bus::forward::bus_client_id(&client.client_id, &identity);
                     let name = client.name.clone();
-                    let forward = bus::forward::start(self, client_id, &id, &name);
+                    // A second `Hello` on the connection supersedes its forwarding too.
+                    let this = self.clients.get_mut(&client_id).expect("connected");
+                    let mut superseded = std::mem::take(&mut this.superseded);
+                    superseded.extend(this.forward.take().map(bus::forward::Forward::superseded));
+                    let forward = bus::forward::start(self, client_id, &id, &name, superseded);
                     let client = self.clients.get_mut(&client_id).expect("connected");
                     client.forward = Some(forward);
                     client.hello_pending = Some(PendingHello {
@@ -3714,7 +3724,13 @@ impl Supervisor {
                     "superseding the client's older connection"
                 );
             }
+            // Its forwarding goes on to the new client's: the holder of `pane`
+            // learns that it was superseded, not that it ended.
+            let forward = self.clients.get_mut(&id).and_then(|old| old.forward.take());
             self.drop_client(id, Gone::Dropped(ClientDrop::Superseded));
+            if let (Some(forward), Some(by)) = (forward, self.clients.get_mut(&new)) {
+                by.superseded.push(forward.superseded());
+            }
         }
     }
 

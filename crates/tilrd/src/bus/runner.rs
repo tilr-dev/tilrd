@@ -1289,6 +1289,9 @@ impl Life {
         // Until its Hello.
         let limit = tokio::time::sleep(process_hello_limit());
         tokio::pin!(limit);
+        // A reload that came before the Hello: held once it is up (not stopped, so
+        // what it holds, such as an instance's own reload's panes, is kept).
+        let mut handover = None;
         let mut conn = loop {
             tokio::select! {
                 bound = running.bound.recv() => match bound {
@@ -1344,13 +1347,9 @@ impl Life {
                         self.reload = Some(ReloadWait { old_pid: pid, done });
                         return Served::Ended(Outcome::Reload);
                     }
-                    // Not up: stopped, and started again by the successor.
-                    Some(Cmd::HandOver(answer)) => {
-                        terminate(running).await;
-                        self.finish(None);
-                        let _ = answer.send(None);
-                        return Served::Ended(Outcome::Stopped);
-                    }
+                    // Not up: held once it is; if it does not come up, its
+                    // answer is dropped and the successor starts it again.
+                    Some(Cmd::HandOver(answer)) => handover = Some(answer),
                 },
             }
         };
@@ -1376,6 +1375,9 @@ impl Life {
         });
         tracing::info!(target: "tilrd::bus", "instance {} is up (pid {pid})", self.name);
         self.resolve(Ok(pid));
+        if let Some(answer) = handover {
+            return self.hand_over(spec, running, conn, answer).await;
+        }
         let up = Instant::now();
         let mut state = conn.state.clone();
         loop {

@@ -49,6 +49,41 @@ pub async fn point_async(name: String) {
         .expect("failpoint failed");
 }
 
+/// Set on the `state-formats` child of a process with a scope ([`set_scope`]):
+/// that child's point is `<scope>-state-formats-before-startup`.
+pub const SCOPE_ENV: &str = "TILR_FAILPOINTS_SCOPE";
+
+#[cfg(feature = "failpoints")]
+static SCOPE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Give the successor checks of this process names of their own, for a process
+/// whose reload runs alongside the server's in one test (the pane provider:
+/// `panes`): the deadlines `<scope>-check-formats` and `<scope>-check-successor`,
+/// the point `<scope>-state-formats-before-startup` of its `state-formats` child
+/// and no startup handshake of it. The points the process passes itself keep
+/// their names.
+pub fn set_scope(scope: &str) {
+    #[cfg(feature = "failpoints")]
+    let _ = SCOPE.set(scope.to_owned());
+    #[cfg(not(feature = "failpoints"))]
+    let _ = scope;
+}
+
+/// The scope [`set_scope`] gave this process.
+#[cfg(feature = "failpoints")]
+pub fn scope() -> Option<&'static str> {
+    SCOPE.get().map(String::as_str)
+}
+
+/// `name` in this process's scope: `<scope>-<name>`, or `name` without one.
+#[cfg(feature = "failpoints")]
+pub fn scoped(name: &str) -> String {
+    match scope() {
+        Some(scope) => format!("{scope}-{name}"),
+        None => name.to_owned(),
+    }
+}
+
 /// A place where a test may make things go wrong.
 #[cfg(not(feature = "failpoints"))]
 #[inline(always)]
