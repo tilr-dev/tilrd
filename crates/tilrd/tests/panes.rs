@@ -555,6 +555,32 @@ async fn a_malformed_packet_gets_an_error_and_the_connection_stays() {
 }
 
 #[tokio::test]
+async fn server_identity_must_fit_in_the_stamped_packet() {
+    let server = Server::start(&[]);
+    let mut client = Client::connect_silent(&server).await;
+    client.client_id = "body-limit-test".into();
+    client.hello().await;
+
+    let mut raw = RawInput {
+        pane_id: PaneId::new_v4().to_string(),
+        data: Bytes::from(vec![0; tilr_proto::MAX_BODY]),
+    };
+    // Both protobuf length prefixes keep their widths after trimming.
+    let envelope_len = Msg::Raw(raw.clone()).encoded_len();
+    let overhead = envelope_len - raw.data.len();
+    raw.data.truncate(tilr_proto::MAX_BODY - overhead);
+    let msg = ClientMessage::from(Msg::Raw(raw));
+    assert_eq!(prost::Message::encoded_len(&msg), tilr_proto::MAX_BODY);
+    client
+        .ws
+        .send(Message::Binary(tilr_proto::encode(&msg)))
+        .await
+        .unwrap();
+    assert!(client.error().await.starts_with("bad packet:"));
+    assert!(client.list_panes().await.is_empty());
+}
+
+#[tokio::test]
 async fn asking_for_a_pane_that_does_not_exist_gets_an_error() {
     let server = Server::start(&[]);
     let mut client = Client::connect(&server).await;
