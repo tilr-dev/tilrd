@@ -38,9 +38,9 @@ use uuid::Uuid;
 
 use crate::metrics::{self, ClientDrop};
 use crate::outbox::{self, Outgoing, ToClient};
-use crate::{
-    agent, auth, clipboard, cloud, exec, files, host, identity, local, pty, reload, shell, socks,
-};
+#[cfg(feature = "panes")]
+use crate::shell;
+use crate::{agent, auth, clipboard, cloud, exec, files, host, identity, local, reload, socks};
 
 /// The bus broker (`tilr.bus.v1`), beside `tilr.v1` until `remove-tilr-v1`. A
 /// child of this module so the core's methods (`bus/core/*.rs`) reach the
@@ -50,7 +50,7 @@ pub(crate) mod bus;
 
 /// Bound both packet metadata and payload retained by a pending Hello.
 const HELLO_QUEUE_PACKETS: usize = 128;
-const HELLO_QUEUE_BYTES: usize = crate::link::MAX_PACKET;
+const HELLO_QUEUE_BYTES: usize = crate::pane_env::MAX_PACKET;
 /// Pings sent to a client within the time it may stay silent, so that one
 /// lost ping does not cost the connection.
 const PINGS_PER_TIMEOUT: u32 = 3;
@@ -522,7 +522,7 @@ pub fn run(options: Options) -> Result<()> {
                         && let Some(dir) = agent::socket_path(PaneId::nil()).parent()
                     {
                         env.push((
-                            OsString::from(tilr_panes::provider::AGENT_DIR),
+                            OsString::from(crate::pane_env::AGENT_DIR),
                             dir.as_os_str().to_owned(),
                         ));
                     }
@@ -693,7 +693,7 @@ fn inherit_listener(fd: RawFd) -> std::io::Result<TcpListener> {
     // SAFETY: the supervisor that exec'd this process left the descriptor
     // open for it and nothing else here owns it.
     let listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
-    pty::set_cloexec(fd, true)?;
+    crate::pane_env::set_cloexec(fd, true)?;
     listener.set_nonblocking(true)?;
     TcpListener::from_std(listener)
 }
@@ -777,6 +777,8 @@ fn set_up_shims(
     }
     // The login shells' startup wrappers, which keep the tools first on PATH;
     // without them shells start as before (and stale ones must not be used).
+    // A server built without the pane provider runs no shells of its own.
+    #[cfg(feature = "panes")]
     if let Err(err) = shell::install_wrappers(&runtime_dir) {
         tracing::warn!("shell startup wrappers are off: {err:#}");
         let _ = std::fs::remove_dir_all(shell::wrapper_dir(&runtime_dir));
@@ -1968,7 +1970,7 @@ impl Supervisor {
         let set_inheritable = |inheritable: bool| {
             inherited
                 .iter()
-                .try_for_each(|&fd| pty::set_cloexec(fd, !inheritable))
+                .try_for_each(|&fd| crate::pane_env::set_cloexec(fd, !inheritable))
         };
         let exe = crate::exe();
         let err = match set_inheritable(true) {

@@ -1,10 +1,12 @@
 //! What the tilrd server and its pane processes share: private state files and
 //! the reload of a process into the executable on disk ([`reload`]), where their
 //! files are ([`paths`]), the JSON mapping of the bus payloads ([`json`]), the
-//! measurement clock ([`time`]) and the failpoints of the tests ([`fail`]).
+//! measurement clock ([`time`]), the failpoints of the tests ([`fail`]) and what
+//! the server and the pane provider agree on about a pane ([`pane_env`]).
 
 pub mod fail;
 pub mod json;
+pub mod pane_env;
 pub mod paths;
 pub mod reload;
 pub mod time;

@@ -34,7 +34,9 @@
 //! max_bytes = "64MB"
 //! ```
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(feature = "panes")]
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -158,6 +160,7 @@ pub fn allow_origins(cli: Vec<String>, config: &Config) -> Vec<String> {
 /// the configuration file in use (`path` is `--config`; without it the default one),
 /// made absolute against the directory the server starts in. `None`: no configuration
 /// file to be next to, so no profiles.
+#[cfg(feature = "panes")]
 pub fn profiles_dir(path: Option<&Path>, config: &Config) -> Result<Option<PathBuf>> {
     if let Some(dir) = &config.profiles_dir {
         let home = crate::profile::home();
@@ -205,6 +208,7 @@ mod tests {
         assert_eq!(allow_origins(vec![], &Config::default()), DEFAULT_ORIGINS);
     }
 
+    #[cfg(feature = "panes")]
     #[test]
     fn profiles_dir_defaults_next_to_the_configuration_file() {
         let config = Config::default();
@@ -222,6 +226,7 @@ mod tests {
         assert!(err.contains("profiles_dir"), "{err}");
     }
 
+    #[cfg(feature = "panes")]
     #[test]
     fn a_relative_configuration_file_gives_an_absolute_profiles_dir() {
         let cwd = std::env::current_dir().unwrap();

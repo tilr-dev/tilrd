@@ -29,11 +29,7 @@ pub fn wrapper_dir(runtime_dir: &Path) -> PathBuf {
     runtime_dir.join("shell")
 }
 
-/// The user's `ZDOTDIR`, kept while zsh reads the wrapper's `.zshenv`.
-pub const ZDOTDIR_ENV: &str = "TILR_ZDOTDIR";
-/// Set when the pane set `HISTFILE` only because posix mode would use
-/// ~/.sh_history; the wrapper un-exports it again.
-pub const HISTFILE_ENV: &str = "TILR_BASH_UNEXPORT_HISTFILE";
+pub use tilrd_common::pane_env::{HISTFILE_ENV, ZDOTDIR_ENV};
 
 /// zsh's `.zshenv` in `shell/zsh`.
 pub const ZSHENV: &str = r#"# Written by tilrd: the user's zsh startup files, then the pane tools ($TILR_SHIMS)

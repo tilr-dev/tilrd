@@ -370,7 +370,7 @@ pub fn run(command: Command) -> ExitCode {
         target
     };
     let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
-    let (Some(pane_id), Some(sock)) = (var(crate::pty::PANE_ENV), var(SOCK_ENV)) else {
+    let (Some(pane_id), Some(sock)) = (var(crate::pane_env::PANE_ENV), var(SOCK_ENV)) else {
         eprintln!("tilr: not inside a tilr pane");
         return ExitCode::FAILURE;
     };

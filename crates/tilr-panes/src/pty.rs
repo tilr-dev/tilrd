@@ -86,23 +86,10 @@ fn open_pidfd(_pid: u32) -> Option<Pidfd> {
     None
 }
 
-/// Name of the variable that tells what runs in a pane which pane it is in.
-pub const PANE_ENV: &str = "TILR_PANE";
+pub use tilrd_common::pane_env::{PANE_ENV, SERVICE_MANAGER_ENV, set_cloexec};
 
 /// Variables a launchd job hands its children that mean nothing to a shell.
 const LAUNCHD_ENV: [&str; 2] = ["XPC_SERVICE_NAME", "XPC_FLAGS"];
-
-/// Variables systemd hands the server (a `Type=notify` unit, socket
-/// activation, the watchdog) that are about the server only: a program in a
-/// pane or an exec that knows them would act on them for a unit it is not.
-pub const SERVICE_MANAGER_ENV: [&str; 6] = [
-    "NOTIFY_SOCKET",
-    "LISTEN_FDS",
-    "LISTEN_FDNAMES",
-    "LISTEN_PID",
-    "WATCHDOG_USEC",
-    "WATCHDOG_PID",
-];
 
 /// The user this process runs as, from the password database.
 #[derive(Debug, Default)]
@@ -498,16 +485,6 @@ pub fn set_window_size(fd: BorrowedFd<'_>, cols: u16, rows: u16) -> io::Result<(
     let size = winsize(cols, rows);
     // SAFETY: fd is a live pty master and `size` outlives the call.
     if unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCSWINSZ, &size) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// Set whether `fd` is closed when this process execs.
-pub fn set_cloexec(fd: RawFd, close: bool) -> io::Result<()> {
-    let flags = if close { libc::FD_CLOEXEC } else { 0 };
-    // SAFETY: plain fcntl on a descriptor.
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags) } == -1 {
         return Err(io::Error::last_os_error());
     }
     Ok(())

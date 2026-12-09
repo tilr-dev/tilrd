@@ -21,8 +21,10 @@ mod update;
 
 // The pane process, launch profiles and the pane sandbox (crate tilr-panes) and
 // what the server shares with them (tilrd-common), under the paths the server uses.
-use tilr_panes::{link, pane, profile, pty, sandbox, shell};
+#[cfg(feature = "panes")]
+use tilr_panes::{pane, profile, sandbox, shell};
 pub use tilrd_common::exe;
+use tilrd_common::pane_env;
 use tilrd_common::{fail, reload, time};
 
 /// The bus broker, declared in `supervisor` (see `bus/mod.rs`).
@@ -151,10 +153,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Internal: per-pane process started by the supervisor.
+    #[cfg(feature = "panes")]
     #[command(hide = true)]
     Pane(pane::Args),
     /// Internal: the pane provider, an instance of the bus (`bus.toml`) that
     /// holds the namespace `pane` and runs the pane processes.
+    #[cfg(feature = "panes")]
     #[command(hide = true)]
     Panes,
     /// Internal: print the versions of the reload state this executable
@@ -303,7 +307,9 @@ fn main() -> anyhow::Result<ExitCode> {
 
     let cli = Cli::parse();
     match cli.command {
+        #[cfg(feature = "panes")]
         Some(Command::Pane(args)) => pane::run(args)?,
+        #[cfg(feature = "panes")]
         Some(Command::Panes) => {
             pane_provider_dirs(cli.config.as_deref())?;
             tilr_panes::provider::run()?
@@ -387,10 +393,13 @@ fn server_options(cli: Cli) -> anyhow::Result<supervisor::Options> {
     });
     let config = config::load(cli.config.as_deref())?;
     let allow_origins = config::allow_origins(cli.allow_origins, &config);
-    if let Some(dir) = config::profiles_dir(cli.config.as_deref(), &config)? {
-        profile::set_dir(dir);
+    #[cfg(feature = "panes")]
+    {
+        if let Some(dir) = config::profiles_dir(cli.config.as_deref(), &config)? {
+            profile::set_dir(dir);
+        }
+        sandbox::set_server_dirs(cli.config.as_deref(), profile::dir());
     }
-    sandbox::set_server_dirs(cli.config.as_deref(), profile::dir());
     Ok(supervisor::Options {
         listen,
         local,
@@ -410,6 +419,7 @@ fn server_options(cli: Cli) -> anyhow::Result<supervisor::Options> {
     })
 }
 
+#[cfg(feature = "panes")]
 /// Where the pane provider finds the profiles and puts what its sandboxes need:
 /// where the server would, from the same configuration file.
 fn pane_provider_dirs(config_file: Option<&Path>) -> anyhow::Result<()> {
@@ -435,7 +445,9 @@ fn check_resume(state: &Path) -> anyhow::Result<()> {
     })?;
     match cli.command {
         None => supervisor::check(&server_options(cli)?, state),
+        #[cfg(feature = "panes")]
         Some(Command::Pane(args)) => pane::check(&args, state),
+        #[cfg(feature = "panes")]
         Some(Command::Panes) => tilr_panes::provider::check(state),
         Some(_) => {
             anyhow::bail!("not the command line of a server, a pane process or the pane provider")

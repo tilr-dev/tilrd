@@ -32,11 +32,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use host::{Event, Host, HostHandle};
 
-/// The variable naming the file of the pane environment.
-pub const PANES_ENV: &str = "TILR_PANES_ENV";
-/// The entry of that file naming the directory of the panes' SSH agent sockets
-/// (`<dir>/<pane id>.sock`); not put into the panes' environment.
-pub const AGENT_DIR: &str = "TILR_PANES_AGENT_DIR";
+pub use tilrd_common::pane_env::{AGENT_DIR, PANES_ENV};
 
 /// Run the pane provider until its connection ends or it is told to stop; its
 /// panes end with it.

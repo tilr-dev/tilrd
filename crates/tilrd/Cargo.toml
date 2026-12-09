@@ -12,8 +12,12 @@ keywords = ["terminal", "server", "websocket", "pty", "tilr"]
 categories = ["command-line-utilities", "network-programming"]
 
 [features]
+default = ["panes"]
+# The pane provider (`tilrd panes`, the built-in instance `panes`) and the pane
+# process (`tilrd pane`): without it the server serves no panes of its own.
+panes = ["dep:tilr-panes"]
 # Fault injection for the tests, see tilrd-common's fail.rs.
-failpoints = ["tilrd-common/failpoints", "tilr-panes/failpoints"]
+failpoints = ["tilrd-common/failpoints", "tilr-panes?/failpoints"]
 
 [dependencies]
 tilr-websocket.workspace = true
@@ -22,8 +26,8 @@ tilr-proto.workspace = true
 tilr-bus = { path = "../tilr-bus", features = ["attenuate"] }
 tilr-screen.workspace = true
 tilrd-common = { path = "../tilrd-common" }
-# The pane process, profiles and the pane sandbox.
-tilr-panes = { path = "../tilr-panes" }
+# The pane provider, the pane process, profiles and the pane sandbox (feature `panes`).
+tilr-panes = { path = "../tilr-panes", optional = true }
 anyhow.workspace = true
 # Bus rights (design R1): exact version, without PEM and full regex. 7.0.0-rc.1, not 6.0.0:
 # 6.0.0 pins ed25519-dalek 2 and with it curve25519-dalek 4 (RUSTSEC-2026-0620, fixed in

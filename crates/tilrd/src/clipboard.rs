@@ -751,7 +751,7 @@ fn copy(tool: &str, copy: CopyRequest, dir: PathBuf) -> ExitCode {
     let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
     // Outside a pane of a server with a host socket there is nobody to
     // tell: the copy is in the store, for the panes to paste.
-    let (Some(pane_id), Some(sock)) = (var(crate::pty::PANE_ENV), var(crate::host::SOCK_ENV))
+    let (Some(pane_id), Some(sock)) = (var(crate::pane_env::PANE_ENV), var(crate::host::SOCK_ENV))
     else {
         return ExitCode::SUCCESS;
     };

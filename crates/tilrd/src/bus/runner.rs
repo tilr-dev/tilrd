@@ -86,7 +86,7 @@ pub const LINE_MAX: usize = 64 << 10;
 /// Variables of a pane's environment: a process the server starts is not in a pane.
 fn pane_variables() -> [&'static str; 10] {
     [
-        crate::pty::PANE_ENV,
+        crate::pane_env::PANE_ENV,
         tilr_proto::local::SOCKET_ENV,
         crate::host::SOCK_ENV,
         crate::host::SERVER_ENV,
@@ -94,8 +94,8 @@ fn pane_variables() -> [&'static str; 10] {
         crate::clipboard::DIR_ENV,
         crate::clipboard::MAX_ENV,
         crate::clipboard::TTL_ENV,
-        crate::shell::ZDOTDIR_ENV,
-        crate::shell::HISTFILE_ENV,
+        crate::pane_env::ZDOTDIR_ENV,
+        crate::pane_env::HISTFILE_ENV,
     ]
 }
 
@@ -1810,7 +1810,7 @@ fn launch(
         command.env("TILR_CONFIG_DIR", config_dir);
     }
     if let Some(path) = runner.pane_env_for(name) {
-        command.env(tilr_panes::provider::PANES_ENV, path);
+        command.env(crate::pane_env::PANES_ENV, path);
     }
     command.stdin(Stdio::null());
     command.stdout(Stdio::piped());
@@ -1964,7 +1964,7 @@ fn adopt(
         let Some(fd) = fd else {
             continue;
         };
-        let _ = crate::pty::set_cloexec(fd.as_raw_fd(), true);
+        let _ = crate::pane_env::set_cloexec(fd.as_raw_fd(), true);
         *keep = fd.try_clone().ok();
         match tokio::net::unix::pipe::Receiver::from_owned_fd(fd) {
             Ok(pipe) => {
@@ -1975,7 +1975,7 @@ fn adopt(
             }
         }
     }
-    let _ = crate::pty::set_cloexec(connection.as_raw_fd(), true);
+    let _ = crate::pane_env::set_cloexec(connection.as_raw_fd(), true);
     // Its socket served the first Hello only: nobody accepts on it any more.
     if spec.connect == Connect::Socket {
         let _ = std::fs::remove_file(config::socket_path(&runner.0.runtime_dir, name));

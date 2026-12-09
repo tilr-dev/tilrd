@@ -143,6 +143,15 @@ fn may_reload(broker: &crate::bus::BrokerHandle, ctx: &CallCtx) -> Result<(), Bu
 /// The `server.info` feature of a server that enforces a profile's `[sandbox]`.
 const FEATURE_SANDBOX: &str = "sandbox";
 
+/// Whether sandboxed profiles start: the pane provider's start-up check passed.
+/// A server built without it has no sandboxed panes.
+fn sandbox_starts() -> bool {
+    #[cfg(feature = "panes")]
+    return crate::sandbox::features().is_ok();
+    #[cfg(not(feature = "panes"))]
+    false
+}
+
 /// `server.info`: as `tilr.v1`'s `HelloAck`.
 fn info(s: &mut Supervisor) -> Result<InfoReply, BusError> {
     let clipboard_max_bytes = s.clipboard.as_ref().map(|c| c.max_bytes());
@@ -154,7 +163,7 @@ fn info(s: &mut Supervisor) -> Result<InfoReply, BusError> {
         (FEATURE_AGENT, s.agent.is_some()),
         (FEATURE_EXEC, s.exec),
         // Sandboxed profiles start (S9): the start-up check passed.
-        (FEATURE_SANDBOX, crate::sandbox::features().is_ok()),
+        (FEATURE_SANDBOX, sandbox_starts()),
     ];
     Ok(InfoReply {
         server_version: crate::VERSION.into(),

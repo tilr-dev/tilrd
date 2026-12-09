@@ -282,8 +282,12 @@ pub fn parse(text: &str, runtime_dir: &Path) -> Result<BusConfig, ConfigError> {
             format!("instance:{BUILTIN_PANES}"),
         );
     }
-    let builtin_panes = config.namespaces.get(PANE_NAMESPACE).map(String::as_str)
-        == Some(&format!("instance:{BUILTIN_PANES}"));
+    // A server built without the pane provider (feature `panes`) has no built-in
+    // instance: `pane` stays held by `panes`, whose calls are `unavailable`
+    // unless bus.toml names a module for it.
+    let builtin_panes = cfg!(feature = "panes")
+        && config.namespaces.get(PANE_NAMESPACE).map(String::as_str)
+            == Some(&format!("instance:{BUILTIN_PANES}"));
     for (name, instance) in raw.instances {
         check_name(&name)?;
         if instance.calls.is_some() {
