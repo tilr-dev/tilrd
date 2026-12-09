@@ -208,9 +208,19 @@ Every family name SHALL start with `tilrd_`. There SHALL be `# HELP` and `# TYPE
 - **WHEN** `/metrics` is scraped on a server with one pane after some traffic
 - **THEN** every `# TYPE` line and every sample names a family starting with `tilrd_`, and none starts with `tilr_`
 
+### Requirement: The pane families come from the pane provider
+**ID**: metrics-the-pane-families-come-from-the-pane-provider
+The pane families (`tilrd_panes`, the per-pane counters, `tilrd_route_input_seconds`) SHALL be the pane provider's: it provides `metrics.text` with their text, and `/metrics` SHALL append the `metrics.text` of every instance that provides it; without a pane provider they are missing.
+
+**Verified by**: unit test `provider::metrics::tests::the_pane_families_keep_the_servers_names` (crates/tilr-panes/src/provider/metrics.rs), `metrics::metrics_count_frames_input_and_routing`.
+
+#### Scenario: Panes counted by the provider
+- **WHEN** `/metrics` is scraped on a server with one pane after a client typed into it
+- **THEN** `tilrd_panes` is 1 and the pane's `tilrd_pane_frames_total` and `tilrd_pane_input_total` samples are there, from the pane provider's `metrics.text`
+
 ### Requirement: Per-pane frame counters
 **ID**: metrics-per-pane-frame-counters
-For each running pane (label `pane` = its id) the server SHALL count `tilrd_pane_frames_total` (frames the pane produced), `tilrd_pane_frame_bytes_total` (their bytes as routed, once per frame whatever the number of clients), `tilrd_pane_frames_sent_total` (one per frame and client it was handed to) and `tilrd_pane_frames_skipped_total` (one per frame and lagging client it was not sent to).
+For each running pane (label `pane` = its id) the pane provider SHALL count `tilrd_pane_frames_total` (frames the pane produced), `tilrd_pane_frame_bytes_total` (their bytes as routed, once per frame whatever the number of readers), `tilrd_pane_frames_sent_total` (one per frame and `pane.output` reader it was handed to; a `tilr.v1` client's subscription to the pane is one reader) and `tilrd_pane_frames_skipped_total` (one per frame and lagging reader it was not sent to).
 
 **Verified by**: `metrics::metrics_count_frames_input_and_routing` and itests `UC-049` (`uc_049.py::a_slow_client_under_heavy_output_gets_the_latest_screens_without_slowing_the_others`).
 
@@ -220,7 +230,7 @@ For each running pane (label `pane` = its id) the server SHALL count `tilrd_pane
 
 ### Requirement: Per-pane input counters
 **ID**: metrics-per-pane-input-counters
-`tilrd_pane_input_total{pane}` and `tilrd_pane_input_bytes_total{pane}` SHALL count the key, mouse, paste, raw and scroll packets passed to the pane and their bytes (`Resize` is not counted). All per-pane counters SHALL start from zero when the supervisor starts, a reload included, and a pane's series SHALL go when the pane does.
+`tilrd_pane_input_total{pane}` and `tilrd_pane_input_bytes_total{pane}` SHALL count the key, mouse, paste, raw and scroll packets passed to the pane and their bytes (`Resize` is not counted). All per-pane counters SHALL be the pane provider's and SHALL start from zero when the pane provider starts, its reload with the server's included, and a pane's series SHALL go when the pane does.
 
 **Verified by**: `metrics::metrics_count_frames_input_and_routing`.
 
@@ -252,7 +262,7 @@ For each running pane (label `pane` = its id) the server SHALL count `tilrd_pane
 
 ### Requirement: Routing and event-loop histograms
 **ID**: metrics-routing-and-event-loop-histograms
-`tilrd_route_seconds` SHALL observe a pane's packet from the supervisor reading it off the pane process's pipe to the WebSocket write to the client returning; `tilrd_route_input_seconds` a client's input from the supervisor reading it off the WebSocket to the write to the pane process returning; `tilrd_supervisor_loop_lag_seconds` how late the event loop gets to a once-a-second tick.
+`tilrd_route_seconds` SHALL observe a frame for a `tilr.v1` client from the supervisor taking it off the pane provider's `pane.output` stream to the WebSocket write to the client returning; `tilrd_route_input_seconds` an input from the pane provider taking the call to the write to the pane process returning; `tilrd_supervisor_loop_lag_seconds` how late the event loop gets to a once-a-second tick.
 
 **Verified by**: `metrics::metrics_count_frames_input_and_routing`.
 

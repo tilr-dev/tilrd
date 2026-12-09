@@ -64,7 +64,7 @@ Every pane SHALL be named by a random UUID (v4) made when it is created, never r
 **ID**: panes-a-pane-without-a-command-runs-the-user-s-login-shell
 A pane whose `CreatePane.command` is empty SHALL run the user's shell from the password database, else `$SHELL` (if not empty), else `/bin/sh`, as a login shell: `argv[0]` is the shell's file name with a leading `-`.
 
-**Verified by**: `panes::a_pane_without_a_command_runs_the_users_login_shell` and unit tests `pty::tests::a_login_shell_is_started_under_its_name_with_a_dash`, `pty::tests::the_login_shell_comes_from_the_password_database_first` (crates/tilrd/src/pty.rs).
+**Verified by**: `panes::a_pane_without_a_command_runs_the_users_login_shell` and unit tests `pty::tests::a_login_shell_is_started_under_its_name_with_a_dash`, `pty::tests::the_login_shell_comes_from_the_password_database_first` (crates/tilr-panes/src/pty.rs).
 
 #### Scenario: Login shell name
 - **WHEN** a pane is created with no command and `case "$0" in "-${SHELL##*/}") true;; *) false;; esac` runs in it
@@ -182,7 +182,7 @@ The server SHALL push a `PaneList` with `request_id` 0 to every client that has 
 **ID**: panes-watching-a-pane
 `Subscribe` SHALL add the connection to the pane's viewers and be followed by a full frame (see `screen-frames`); a viewer SHALL get the pane's frames until it unsubscribes, the pane exits or the connection ends. `PaneInfo.viewers` SHALL count the subscribed connections and `viewed_by` list one `Viewer` per connection (see `client-liveness`). The first frame delivered after each `Subscribe` SHALL be full.
 
-**Verified by**: `reconnect::subscribing_again_sends_the_whole_screen_again`, `reconnect::a_client_back_on_a_new_connection_supersedes_its_old_one_at_once` and `supervisor::tests::a_subscriber_gets_full_before_delta_and_keeps_its_own_input_echo`.
+**Verified by**: `reconnect::subscribing_again_sends_the_whole_screen_again`, `reconnect::a_client_back_on_a_new_connection_supersedes_its_old_one_at_once` and `reconnect::a_test_controls_output_accept_subscribe_and_full_frame_on_reconnect` (the pane provider's `pane.output`, which the `tilr.v1` forwarding opens on `Subscribe`, starts with a full frame).
 
 #### Scenario: Subscribe while delta is in flight
 - **GIVEN** a pane with an existing viewer and an in-flight delta
@@ -354,7 +354,7 @@ When a pane runs the user's login shell, that shell is zsh, bash or fish, and th
 **ID**: panes-the-shell-wrappers-survive-another-server-starting
 The wrappers in `<runtime dir>/shell/` are shared by all servers of the user. A starting server SHALL write a wrapper only when its content differs, whole (through a temporary file of its own, renamed over it), and two servers starting at once MUST both succeed, so neither removes the wrappers the other's panes start through.
 
-**Verified by**: unit test `shell::tests::servers_starting_at_once_each_install_the_wrappers` (crates/tilrd/src/shell.rs).
+**Verified by**: unit test `shell::tests::servers_starting_at_once_each_install_the_wrappers` (crates/tilr-panes/src/shell.rs).
 
 #### Scenario: Servers starting at once
 - **WHEN** four installs of the wrappers run at once, 100 times each, with an older copy put back before each
@@ -364,7 +364,7 @@ The wrappers in `<runtime dir>/shell/` are shared by all servers of the user. A 
 **ID**: panes-the-pane-process-title-follows-the-pane
 After its start arguments, a pane process SHALL show ` [shell <shell pid> in <cwd>]`, or ` [shell <shell pid> in <cwd>: <command>]` while another process group is in the foreground of its pty (`<cwd>` is `PaneInfo.cwd`, `<command>` the group leader's command line, its process name when the command line cannot be read, or `?` when the leader is gone; at most 80 bytes). It SHALL update the title within a second of either changing and SHALL set it again after a reload.
 
-**Verified by**: `panes::the_pane_process_title_follows_the_directory_and_the_command`, `panes::the_pane_process_title_follows_exec_in_the_same_foreground_group` and `reload::the_pane_process_title_is_set_again_after_a_reload`; unit tests `title::tests::a_leader_that_is_gone_is_shown_as_a_placeholder` (Linux and macOS), `title::tests::a_zombie_leader_is_named_by_its_process` (Linux), and `title::tests::another_users_leader_is_named_by_its_process` (macOS), all in crates/tilrd/src/title.rs.
+**Verified by**: `panes::the_pane_process_title_follows_the_directory_and_the_command`, `panes::the_pane_process_title_follows_exec_in_the_same_foreground_group` and `reload::the_pane_process_title_is_set_again_after_a_reload`; unit tests `title::tests::a_leader_that_is_gone_is_shown_as_a_placeholder` (Linux and macOS), `title::tests::a_zombie_leader_is_named_by_its_process` (Linux), and `title::tests::another_users_leader_is_named_by_its_process` (macOS), all in crates/tilr-panes/src/title.rs.
 
 #### Scenario: cd in a pane
 - **WHEN** the shell in a pane runs `cd /tmp`
@@ -387,7 +387,7 @@ After its start arguments, a pane process SHALL show ` [shell <shell pid> in <cw
 **ID**: panes-a-title-that-does-not-fit-is-cut
 A title longer than the space the pane process has for it SHALL be cut at the end of that space; when no title can be set at all, the command line SHALL stay the start arguments and the server SHALL log `pane title: no room` once.
 
-**Verified by**: unit test `title::tests::a_title_is_cut_to_the_area` (crates/tilrd/src/title.rs).
+**Verified by**: unit test `title::tests::a_title_is_cut_to_the_area` (crates/tilr-panes/src/title.rs).
 
 #### Scenario: A very long directory
 - **WHEN** the shell enters a directory whose path is longer than the title space
