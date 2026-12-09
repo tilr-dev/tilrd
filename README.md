@@ -176,7 +176,10 @@ come from `--cdn URL`, `TILR_CDN`, or `https://cdn.tilr.dev`; `--archive FILE` u
 local `tilr-<version>-<platform>.tar.gz` with its `.sha256` alongside it. Supported
 hosts are Linux x86_64/aarch64 and macOS arm64 (macOS requires a local archive).
 An existing server reloads into the new release and keeps its panes. Failures before
-installation and startup complete restore the previous remote files. If the subsequent
+installation and startup complete restore the previous remote files, stop a daemon
+started by the failed service installation, and preserve other files in shared
+directories. A later deploy clears abandoned staging directories. If another deploy
+is active, the new attempt exits before changing the installation. If the subsequent
 reload request fails, deploy keeps both new programs, exits non-zero with an explicit
 request error and prints no connection instructions or token.
 

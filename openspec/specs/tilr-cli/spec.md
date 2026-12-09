@@ -496,7 +496,7 @@ When the server closes an attached `tilr`'s connection with close code 4000 (`su
 **ID**: tilr-cli-tilr-deploy-installs-and-starts-tilrd-over-ssh
 `tilr deploy [--service] [--archive FILE] [--cdn URL] <dest>` SHALL use SSH to install a locally checked platform release in remote `~/.local/bin`, optionally install its service, start tilrd, and print attach/forward commands and token. Failures SHALL exit non-zero and restore remote files, except reload request failure after installation: retain both new programs, report installation succeeded but reload could not be requested, and omit success output.
 
-**Verified by**: `client::deploy_requests_reload_without_a_default_server_and_keeps_a_refused_installation`, itests `UC-07C` (`uc_07c.py::deploy_installs_and_starts_tilrd_on_a_host_reached_over_ssh`, `uc_07c.py::a_failed_deploy_leaves_the_remote_as_it_was`) and `client::deploy_names_a_platform_without_a_release`, `client::deploy_through_a_stub_ssh_installs_both_and_prints_how_to_connect`, `client::deploy_rolls_back_both_programs_when_remote_start_or_service_fails`, `client::deploy_gets_the_token_before_replacing_an_old_protocol_client`, `client::deploy_restores_service_configuration_when_the_manager_refuses_it`, `client::deploy_restores_the_crontab_after_a_service_failure`, `client::deploy_does_not_start_a_daemon_before_a_failing_service_install` (crates/tilr/tests/client.rs).
+**Verified by**: `client::deploy_requests_reload_without_a_default_server_and_keeps_a_refused_installation`, itests `UC-07C` (`uc_07c.py::deploy_installs_and_starts_tilrd_on_a_host_reached_over_ssh`, `uc_07c.py::a_failed_deploy_leaves_the_remote_as_it_was`) and `client::deploy_names_a_platform_without_a_release`, `client::deploy_through_a_stub_ssh_installs_both_and_prints_how_to_connect`, `client::deploy_rolls_back_both_programs_when_remote_start_or_service_fails`, `client::deploy_gets_the_token_before_replacing_an_old_protocol_client`, `client::deploy_restores_service_configuration_when_the_manager_refuses_it`, `client::deploy_restores_the_crontab_after_a_service_failure`, `client::deploy_does_not_start_a_daemon_before_a_failing_service_install`, `client::deploy_rolls_back_service_start_when_token_fails`, `client::deploy_rollback_preserves_other_files_in_created_directories` and `client::deploy_removes_staging_left_by_an_interrupted_install` (crates/tilr/tests/client.rs).
 
 #### Scenario: A fresh host
 - **WHEN** the user runs `tilr deploy user@host` and host runs Linux x86_64 without tilr
@@ -549,6 +549,18 @@ When the server closes an attached `tilr`'s connection with close code 4000 (`su
 #### Scenario: Reload request fails after installation
 - **WHEN** both programs are installed and token retrieval succeeds but the explicit reload request fails
 - **THEN** deploy exits non-zero with an installed-but-reload-failed error, keeps both new programs and prints no success instructions or token
+
+#### Scenario: Token retrieval fails after service startup
+- **WHEN** service installation starts tilrd and token retrieval fails
+- **THEN** deploy stops the newly started daemon and restores the previous binaries and service configuration
+
+#### Scenario: A shared directory gains other files during deployment
+- **WHEN** deployment fails after creating a directory that has since gained unrelated files
+- **THEN** rollback preserves those files
+
+#### Scenario: An interrupted deployment leaves staging files
+- **WHEN** a later deploy finds staging directories from an interrupted deployment
+- **THEN** it removes abandoned staging directories, preserves staging directories owned by running installers, and exits non-zero before changing the installation if another installer is still running
 
 ### Requirement: Internal release fetching for deploy
 **ID**: tilr-cli-internal-release-fetching-for-deploy
