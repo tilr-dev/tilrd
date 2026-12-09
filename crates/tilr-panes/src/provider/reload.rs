@@ -495,30 +495,35 @@ fn exec_successor(h: &Host, panes: &[(PaneId, pipe::Sender, Detached)]) -> anyho
             .try_for_each(|&fd| pty::set_cloexec(fd, !inheritable))
     };
     let exe = tilrd_common::exe();
-    let err = match set_inheritable(true) {
+    let program = match tilrd_common::fail::point("panes-reload-exec-missing") {
+        Ok(()) => exe.to_path_buf(),
+        Err(_) => exe.with_extension("missing"),
+    };
+    let mut command = std::process::Command::new(&program);
+    command.args(std::env::args_os().skip(1));
+    command.env(PANES_RESUME_ENV, std::process::id().to_string());
+    reload::hold_signals(&mut command);
+    // Held first: no thread starts a child while the descriptors are
+    // inheritable, so none of them leaks into one.
+    let err = match reload::hold_everywhere() {
         Ok(()) => {
-            let program = match tilrd_common::fail::point("panes-reload-exec-missing") {
-                Ok(()) => exe.to_path_buf(),
-                Err(_) => exe.with_extension("missing"),
-            };
-            let mut command = std::process::Command::new(&program);
-            command.args(std::env::args_os().skip(1));
-            command.env(PANES_RESUME_ENV, std::process::id().to_string());
-            reload::hold_signals(&mut command);
-            let err = match reload::hold_everywhere() {
+            let err = match set_inheritable(true) {
                 Ok(()) => {
                     let err = command.exec();
                     reload::ignore_sigpipe();
                     anyhow::Error::new(err).context(format!("exec {}", program.display()))
                 }
-                Err(err) => err,
+                Err(err) => anyhow::Error::new(err).context("make descriptors inheritable"),
             };
+            let _ = set_inheritable(false);
             reload::release_everywhere();
             err
         }
-        Err(err) => anyhow::Error::new(err).context("make descriptors inheritable"),
+        Err(err) => {
+            reload::release_everywhere();
+            err
+        }
     };
-    let _ = set_inheritable(false);
     let _ = std::fs::remove_file(file);
     err
 }
