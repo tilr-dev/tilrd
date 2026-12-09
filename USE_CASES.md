@@ -236,6 +236,13 @@ Cloud repository.
 | † Starting `cloudflared` panics (failpoint `spawn-unblocked`): the next reload is not held up by it and goes through; the successor starts its own | `a_panic_starting_cloudflared_does_not_hold_up_the_next_reload` |
 | Unit: only a process running this runtime directory's `config.yml` is taken for a leftover `cloudflared` (`src/cloud.rs`) | `cloud::tests::only_a_process_running_this_configuration_is_taken_for_a_leftover` |
 
+## Client liveness with controlled time — `src/supervisor.rs`
+
+| Use case | Test |
+|---|---|
+| A client still sends (its own `Ping`s) but no longer hears the server: it does not read and does not answer the server's pings (the direction to the client is cut); the server drops it as unresponsive, not as silent | `a_client_that_still_sends_but_no_longer_hears_the_server_is_dropped` |
+| A client's Ping sender stalls for one full timeout and the server drops it as silent | `a_client_whose_ping_sender_stalls_is_dropped_as_silent` |
+
 ## Reconnecting — `tests/reconnect.rs`
 
 | Use case | Test |
@@ -249,7 +256,6 @@ Cloud repository.
 | Dropping a read-pause handle without resume fails the next read | `a_dropped_read_pause_fails_the_next_read` |
 | Many reconnects leave no "ghost" viewers | `many_reconnects_leave_no_viewers_behind` |
 | A client vanished silently (connection open, no answer to pings): the server drops it on its own, the others get an updated list; once back, the client reconnects to its pane | `a_client_that_vanishes_without_closing_is_dropped` |
-| A client still sends (its own `Ping`s) but no longer hears the server: it does not read and does not answer the server's pings (the direction to the client is cut); the server drops it as unresponsive, not as silent | `a_client_that_still_sends_but_no_longer_hears_the_server_is_dropped` |
 | A client is silent but still there (answers pings): the connection stays | `an_idle_client_that_is_still_there_stays_connected` |
 | With `--client-timeout 0` silent clients are not dropped | `a_silent_client_is_kept_when_the_timeout_is_off` |
 | The server vanished silently: the client sends `Ping`, no `Pong` comes back, and the client sees it; the server comes back to life and the answer arrives | `a_client_can_tell_that_the_server_vanished_without_closing` |
