@@ -718,7 +718,7 @@ pub enum CallCheck {
     /// Any access to the pane `pane_id` made by `creator`.
     PaneAccess { pane_id: String, creator: String },
     /// Timeout recovery in pane.applied needs permission to close the pane.
-    PaneClose { pane_id: String, creator: String },
+    CloseAfterProbe { pane_id: String, creator: String },
 }
 
 /// How an attached connection is doing, for its runner.
@@ -980,7 +980,7 @@ impl BrokerHandle {
                     ),
                 ));
             }
-            if matches!(check, CallCheck::PaneClose { .. })
+            if matches!(check, CallCheck::CloseAfterProbe { .. })
                 && served.method != tilr_bus::methods::PANE_APPLIED.name
             {
                 return Err(BusError::bad_request(
@@ -999,7 +999,7 @@ impl BrokerHandle {
             )
         };
         let credential = (!credential.is_empty()).then_some(credential.as_ref());
-        let method = if matches!(check, CallCheck::PaneClose { .. }) {
+        let method = if matches!(check, CallCheck::CloseAfterProbe { .. }) {
             let close = tilr_bus::methods::PANE_CLOSE.name;
             self.0.authz.authorize(
                 &principal,
@@ -1024,7 +1024,7 @@ impl BrokerHandle {
                 call,
             },
             CallCheck::PaneAccess { pane_id, creator }
-            | CallCheck::PaneClose { pane_id, creator } => AuthzRequest::PaneAccess {
+            | CallCheck::CloseAfterProbe { pane_id, creator } => AuthzRequest::PaneAccess {
                 pane_id,
                 creator,
                 call,

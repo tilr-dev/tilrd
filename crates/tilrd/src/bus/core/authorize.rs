@@ -40,7 +40,7 @@ fn authorize(
             pane_id: check.pane_id,
             creator: check.creator,
         },
-        Some(authorize_request::Request::PaneClose(check)) => CallCheck::PaneClose {
+        Some(authorize_request::Request::PaneClose(check)) => CallCheck::CloseAfterProbe {
             pane_id: check.pane_id,
             creator: check.creator,
         },
