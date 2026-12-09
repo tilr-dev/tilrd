@@ -385,17 +385,14 @@ impl Runner {
     }
 
     /// `bus.toml` now: read at start, adopting what a reload left. A bad file is logged
-    /// and leaves no instances (an adopted one is killed).
+    /// and leaves only the built-in instances, with their defaults (another adopted one
+    /// is killed).
     pub fn start_from_file(&self, adopted: Vec<(String, Adopted)>) {
-        match self.load() {
-            Ok(config) => self.install_adopting(config, adopted),
-            Err(err) => {
-                tracing::error!(target: "tilrd::bus", "no instances are started: {err}");
-                adopted
-                    .into_iter()
-                    .for_each(|(_, adopted)| release(adopted));
-            }
-        }
+        let config = self.load().unwrap_or_else(|err| {
+            tracing::error!(target: "tilrd::bus", "only the built-in instances are started: {err}");
+            config::empty(&self.0.runtime_dir)
+        });
+        self.install_adopting(config, adopted);
     }
 
     /// Take `config` as the first and start its `autostart` instances.

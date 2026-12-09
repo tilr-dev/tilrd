@@ -1873,8 +1873,9 @@ async fn a_reader_that_never_credits_cannot_grow_the_relay() {
 
 use common::bus_instances::{
     WRITTEN, alive, bounded, info, instance, instance_socket, instance_with, listing, method_list,
-    module, reload, reload_config, script_module, start as start_instance, stop as stop_instance,
-    test_module, token_module, wait_gone, wait_instance, wait_tokens, wait_up, write_bus_toml,
+    module, names, reload, reload_config, script_module, start as start_instance,
+    stop as stop_instance, test_module, token_module, wait_gone, wait_instance, wait_tokens,
+    wait_up, write_bus_toml,
 };
 
 use tilr_bus::bus::reload_request::What;
@@ -1945,7 +1946,8 @@ async fn an_instance_from_bus_toml_is_started_and_answers() {
 
 #[tokio::test]
 async fn a_bad_bus_toml_leaves_panes_working() {
-    // A misspelt key: logged with the file and the key, no instances, panes as usual.
+    // A misspelt key: logged with the file and the key, no instances but the built-in
+    // pane provider, panes as usual.
     let server = instances_server(
         format!("{}[instances.t-1]\nmodul = \"t\"\n", test_module("t", &[])),
         &[],
@@ -1960,7 +1962,7 @@ async fn a_bad_bus_toml_leaves_panes_working() {
     let mut v1 = Client::connect(&server).await;
     v1.open_pane().await;
     let owner = server.owner().await;
-    assert!(listing(&owner).await.instances.is_empty());
+    assert_eq!(names(&listing(&owner).await), ["panes"]);
 
     // The first round's key names its replacement.
     let server = instances_server(
@@ -1978,16 +1980,16 @@ async fn a_bad_bus_toml_leaves_panes_working() {
         .unwrap();
     assert!(line.contains("[instances.t-1.rights] call"), "{line}");
     let owner = server.owner().await;
-    assert!(listing(&owner).await.instances.is_empty());
+    assert_eq!(names(&listing(&owner).await), ["panes"]);
 
-    // After the file is mended, reload_config starts what it names.
+    // After the file is mended, reload_config starts what it names; the built-in pane
+    // provider runs on.
     write_bus_toml(
         &server,
         &format!("{}{}", test_module("t", &[]), instance("t-1", "t")),
     );
     let done = reload_config(&owner).await.unwrap();
-    // The built-in pane provider starts with the first good file.
-    assert_eq!(done.started, ["panes", "t-1"]);
+    assert_eq!(done.started, ["t-1"]);
     wait_up(&server, &owner, "t-1").await;
 }
 
@@ -2050,7 +2052,7 @@ async fn a_socket_path_that_is_too_long_is_a_config_error() {
         .unwrap();
     assert!(line.contains("bus.toml"), "{line}");
     let owner = server.owner().await;
-    assert!(listing(&owner).await.instances.is_empty());
+    assert_eq!(names(&listing(&owner).await), ["panes"]);
     // The same name over descriptor 3 has no socket and is fine.
     write_bus_toml(
         &server,

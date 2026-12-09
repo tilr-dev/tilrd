@@ -41,12 +41,11 @@ pub struct BusOptions {
 /// Whether a server whose `bus.toml` is `text` starts the built-in pane provider
 /// (the instance `panes`, `tilrd panes`): unless `[namespaces]` gives `pane` to
 /// another holder or `[instances.panes]` says `autostart = false`, it does by
-/// default. A file the server refuses for what TOML cannot tell (a misspelt key)
-/// starts no instances: [`BusServer::start`] stops waiting when the server says so.
+/// default, and so does a file the server refuses (with its defaults).
 fn builtin_pane_provider(text: Option<&str>) -> bool {
     let Some(text) = text else { return true };
     let Ok(table) = text.parse::<toml::Table>() else {
-        return false;
+        return true;
     };
     let holder = table
         .get("namespaces")
@@ -147,9 +146,8 @@ impl BusServer {
             bus.socket().display()
         );
         if provider {
-            // Up, or not started at all: the server refused its `bus.toml`.
             let deadline = std::time::Instant::now() + TIMEOUT;
-            while !bus.logged("instance panes is up") && !bus.logged("no instances are started") {
+            while !bus.logged("instance panes is up") {
                 assert!(
                     std::time::Instant::now() < deadline,
                     "instance panes is not up within {TIMEOUT:?}\n{}",
