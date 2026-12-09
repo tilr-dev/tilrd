@@ -107,6 +107,19 @@ the line.
 
 - Assume the repo is public: no tokens, keys, `.env` files or personal data in code, tests,
   fixtures or commit messages. gitleaks scans the history in CI.
+- For a manual scan, run this Bash snippet from the repository root. It scans the
+  committed source tree at `HEAD`, including dotfiles. The export excludes local
+  build artifacts such as `target/` and uncommitted changes.
+
+  ```bash
+  (
+    set -e -o pipefail
+    scan_dir=$(mktemp -d)
+    trap 'rm -rf -- "$scan_dir"' EXIT
+    git archive HEAD | tar -xf - -C "$scan_dir"
+    gitleaks dir --redact --no-banner --exit-code 1 "$scan_dir"
+  )
+  ```
 
 ---
 
