@@ -2628,4 +2628,362 @@ mod tests {
             "create pane: this server cannot apply a sandbox"
         );
     }
+
+    fn frame_packet(frame: tilr_proto::Frame) -> Bytes {
+        tilr_proto::encode(&ServerMessage::from(server_message::Msg::Frame(frame)))
+    }
+
+    fn frame(rows: usize, last_input_seq: u64) -> tilr_proto::Frame {
+        tilr_proto::Frame {
+            pane_id: "p".into(),
+            seq: 7,
+            full: true,
+            cols: 80,
+            rows: rows as u32,
+            changed: (0..rows)
+                .map(|y| tilr_proto::Row {
+                    y: y as u32,
+                    runs: vec![tilr_proto::Run {
+                        text: format!("row {y} {}", "x".repeat(60)),
+                        ..Default::default()
+                    }],
+                })
+                .collect(),
+            last_input_seq,
+            ..Default::default()
+        }
+    }
+
+    fn decoded(chunk: &Bytes) -> pane::PaneOutput {
+        pane::PaneOutput::decode(chunk.as_ref()).unwrap()
+    }
+
+    #[test]
+    fn a_frame_goes_on_the_bus_as_the_pane_encoded_it() {
+        for rows in [1, 50] {
+            // Small: a plain packet; large: compressed by the pane process.
+            let original = frame(rows, 5);
+            let packet = frame_packet(original.clone());
+            assert_eq!(packet[0], u8::from(rows > 1), "flag of {rows} rows");
+            // A chunk is plain bytes: no content encoding to carry.
+            let chunks = output_chunks(&packet, None, MAX_CHUNK).unwrap();
+            assert_eq!(chunks.len(), 1);
+            // The bytes of the frame are the pane's: only the outer tag differs.
+            let plain = tilr_proto::decode::<ServerMessage>(&packet)
+                .unwrap()
+                .encode_to_vec();
+            assert_eq!(&chunks[0][1..], &plain[1..]);
+            let Some(pane::pane_output::Output::Frame(frame)) = decoded(&chunks[0]).output else {
+                panic!("a frame");
+            };
+            assert_eq!(frame.encode_to_vec(), original.encode_to_vec());
+        }
+    }
+
+    #[test]
+    fn a_frame_after_lag_carries_the_consumers_seq() {
+        let packet = frame_packet(frame(3, 9));
+        let chunks = output_chunks(&packet, Some(42), MAX_CHUNK).unwrap();
+        let Some(pane::pane_output::Output::Frame(frame)) = decoded(&chunks[0]).output else {
+            panic!("a frame");
+        };
+        assert_eq!((frame.last_input_seq, frame.seq), (42, 7));
+    }
+
+    #[test]
+    fn a_frame_over_max_frame_sends_its_images_first() {
+        let image = |id| tilr_proto::Image {
+            id,
+            generation: 1,
+            width: 1,
+            height: 1,
+            png: vec![id as u8; 6 << 20].into(),
+        };
+        let mut big = frame(2, 0);
+        // Three images of 6 MiB: two chunks of images, then the frame; one of
+        // 17 MiB is left out.
+        big.images = vec![image(1), image(2), image(3)];
+        big.images.push(tilr_proto::Image {
+            png: vec![0; 17 << 20].into(),
+            ..image(4)
+        });
+        let chunks = output_chunks(&frame_packet(big), None, MAX_CHUNK).unwrap();
+        let outputs: Vec<_> = chunks.iter().map(decoded).collect();
+        let ids: Vec<Vec<u32>> = outputs
+            .iter()
+            .map(|output| match &output.output {
+                Some(pane::pane_output::Output::Images(images)) => {
+                    images.images.iter().map(|image| image.id).collect()
+                }
+                Some(pane::pane_output::Output::Frame(frame)) => {
+                    assert!(frame.images.is_empty());
+                    Vec::new()
+                }
+                None => panic!("empty output"),
+            })
+            .collect();
+        assert_eq!(ids, [vec![1, 2], vec![3], vec![]]);
+        assert!(chunks.iter().all(|chunk| chunk.len() <= MAX_CHUNK));
+    }
+
+    #[test]
+    fn a_frame_is_split_to_the_streams_window() {
+        let image = |id| tilr_proto::Image {
+            id,
+            generation: 1,
+            width: 1,
+            height: 1,
+            png: vec![id as u8; 40 << 10].into(),
+        };
+        // A 64 KiB window: the images go in chunks of it, then the frame.
+        let window = 64 << 10;
+        let mut framed = frame(2, 0);
+        framed.images = vec![image(1), image(2), image(3)];
+        let chunks = output_chunks(&frame_packet(framed), None, window).unwrap();
+        assert_eq!(chunks.len(), 4);
+        assert!(chunks.iter().all(|chunk| chunk.len() <= window));
+        assert!(matches!(
+            decoded(&chunks[3]).output,
+            Some(pane::pane_output::Output::Frame(_))
+        ));
+        // A frame of text over the window cannot go: too_large, not skipped.
+        let err = output_chunks(&frame_packet(frame(50, 0)), None, 1 << 10).unwrap_err();
+        assert!(matches!(err, FrameError::TooLarge(_)), "{err:?}");
+    }
+
+    /// What a stream's task passes on of the frames in its queue, the queue
+    /// filled by [`Watcher::offer`] as the observer does: frame numbers sent.
+    fn drain(
+        pacing: &mut Pacing,
+        shared: &WatchShared,
+        frames: &mut mpsc::Receiver<FrameHeadPacket>,
+        sent: &mut Vec<(u64, bool)>,
+    ) {
+        pacing.take_missed(shared);
+        while let Ok((n, head, _)) = frames.try_recv() {
+            if let Admit::Send { .. } = pacing.admit(shared, n, head) {
+                sent.push((n, head.full));
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_frame_queued_before_a_missed_frame_does_not_end_the_lag() {
+        let conn = 1;
+        let shared = Arc::new(WatchShared::default());
+        let (feed, mut frames) = mpsc::channel(FEED);
+        let watcher = Watcher {
+            token: 0,
+            viewer: pane::Viewer::default(),
+            feed,
+            shared: Arc::clone(&shared),
+            conn,
+        };
+        let full = FrameHead {
+            full: true,
+            last_input_seq: 0,
+        };
+        let delta = FrameHead::default();
+        let packet = Bytes::new();
+        let mut pacing = Pacing::new(PaneId::nil(), conn);
+        let mut sent = Vec::new();
+        // The stream starts: its full frame 1, then a delta.
+        watcher.offer(full, &packet);
+        watcher.offer(delta, &packet);
+        drain(&mut pacing, &shared, &mut frames, &mut sent);
+        // The task waits for credit: its queue fills with full frame 3 and
+        // deltas 4..=18, delta 19 does not fit.
+        watcher.offer(full, &packet);
+        for _ in 4..=19 {
+            watcher.offer(delta, &packet);
+        }
+        drain(&mut pacing, &shared, &mut frames, &mut sent);
+        // Frame 3 went, yet it is older than the missed 19: still lagging, and
+        // a full frame is to be asked for.
+        assert!(pacing.lagging && !pacing.asked);
+        // Delta 20 does not go on the screen of 3; the full frame 21 asked for
+        // ends the lag.
+        watcher.offer(delta, &packet);
+        watcher.offer(full, &packet);
+        watcher.offer(delta, &packet);
+        drain(&mut pacing, &shared, &mut frames, &mut sent);
+        assert!(!pacing.lagging);
+        assert_eq!(
+            sent,
+            [(1, true), (2, false), (3, true), (21, true), (22, false)]
+        );
+        // Each delta sent follows the frame sent before it.
+        for pair in sent.windows(2) {
+            assert!(pair[1].1 || pair[1].0 == pair[0].0 + 1, "{sent:?}");
+        }
+    }
+
+    #[test]
+    fn a_text_reply_over_max_frame_as_json_is_too_large() {
+        // Control characters: a byte each in protobuf, six in JSON.
+        let text = pane::ReadReply {
+            lines: vec!["\u{1}".repeat(4 << 20)],
+            ..Default::default()
+        };
+        assert!(text.encoded_len() <= MAX_CHUNK);
+        assert!(fits(Reply::encode(&text)).is_ok());
+        let err = fits(Reply::new(text.to_json().to_string())).unwrap_err();
+        assert_eq!(
+            (err.code.as_str(), err.message.as_str()),
+            (
+                codes::TOO_LARGE,
+                "pane.read: the screen as text is over max_frame"
+            )
+        );
+    }
+
+    use crate::profile::test_support::{Scratch, write};
+    use std::path::Path;
+
+    /// A profiles directory in `tree` holding `files` (mode 0600).
+    fn dir_with(tree: &Scratch, files: &[(&str, &str)]) -> PathBuf {
+        let dir = tree.dir("profiles");
+        for (name, text) in files {
+            write(&dir, name, text, 0o600);
+        }
+        dir
+    }
+
+    fn request(profile: &str, command: &[&str], cwd: &str) -> CreateRequest {
+        CreateRequest {
+            profile: profile.into(),
+            command: command.iter().map(|s| (*s).to_owned()).collect(),
+            cwd: cwd.into(),
+            ..CreateRequest::default()
+        }
+    }
+
+    fn resolve(
+        tree: &Scratch,
+        dir: &Path,
+        request: &CreateRequest,
+    ) -> Result<Option<Resolved>, BusError> {
+        resolve_in(Some(dir), tree.home(), request, false)
+    }
+
+    fn err(tree: &Scratch, dir: &Path, request: &CreateRequest) -> String {
+        resolve(tree, dir, request).unwrap_err().message
+    }
+
+    #[test]
+    fn no_profile_is_left_to_pane_create() {
+        let tree = Scratch::new();
+        let dir = dir_with(&tree, &[]);
+        assert_eq!(resolve(&tree, &dir, &request("", &["x"], "")), Ok(None));
+    }
+
+    #[test]
+    fn a_bad_name_is_refused_before_any_file_is_touched() {
+        let tree = Scratch::new();
+        let dir = dir_with(&tree, &[]);
+        for name in ["../server", "/etc/passwd", ".hidden", "a/b"] {
+            assert_eq!(
+                err(&tree, &dir, &request(name, &[], "")),
+                format!("create pane: bad profile name: {name}")
+            );
+        }
+        // Even where there is no directory at all.
+        let gone = dir.join("absent");
+        assert_eq!(
+            err(&tree, &gone, &request("a/b", &[], "")),
+            "create pane: bad profile name: a/b"
+        );
+        assert_eq!(
+            err(&tree, &gone, &request("nope", &[], "")),
+            "create pane: no such profile: nope"
+        );
+    }
+
+    #[test]
+    fn an_unknown_or_invalid_profile_is_bad_request_with_its_file() {
+        let tree = Scratch::new();
+        let dir = dir_with(&tree, &[("bad.toml", "comand = []")]);
+        assert_eq!(
+            err(&tree, &dir, &request("nope", &[], "")),
+            "create pane: no such profile: nope"
+        );
+        let text = err(&tree, &dir, &request("bad", &[], ""));
+        assert!(text.starts_with("create pane: profile bad: "), "{text}");
+        assert!(
+            text.contains("bad.toml") && text.contains("comand"),
+            "{text}"
+        );
+        let error = resolve(&tree, &dir, &request("bad", &[], "")).unwrap_err();
+        assert_eq!(error.code, tilr_bus::codes::BAD_REQUEST);
+    }
+
+    #[test]
+    fn the_request_wins_and_the_profiles_environment_stays() {
+        let tree = Scratch::new();
+        let other = tree.dir("other");
+        let work = tree.dir("work");
+        let text = format!(
+            "command = [\"/bin/sh\"]\ncwd = \"{}\"\n[env]\nGREETING = \"hi\"",
+            work.display()
+        );
+        let dir = dir_with(&tree, &[("demo.toml", &text)]);
+        // Nothing in the request: the profile's.
+        let plain = resolve(&tree, &dir, &request("demo", &[], ""))
+            .unwrap()
+            .unwrap();
+        assert_eq!(plain.command, ["/bin/sh"]);
+        assert_eq!(plain.cwd.as_deref(), Some(work.as_path()));
+        assert_eq!(plain.env, [("GREETING".to_owned(), "hi".to_owned())]);
+        assert_eq!(plain.snapshot.name, "demo");
+        // The request's command and an existing directory win.
+        let given = resolve(
+            &tree,
+            &dir,
+            &request("demo", &["/bin/bash", "--norc"], other.to_str().unwrap()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(given.command, ["/bin/bash", "--norc"]);
+        assert_eq!(given.cwd.as_deref(), Some(other.as_path()));
+        assert_eq!(given.env, plain.env);
+        assert_eq!(given.snapshot, plain.snapshot);
+        // A directory that does not exist falls back to the profile's.
+        let missing = resolve(&tree, &dir, &request("demo", &[], "/no/such/directory"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(missing.cwd.as_deref(), Some(work.as_path()));
+    }
+
+    #[test]
+    fn a_profile_without_a_directory_falls_back_to_home() {
+        let tree = Scratch::new();
+        let dir = dir_with(&tree, &[("demo.toml", "cwd = \"/no/such/directory\"")]);
+        let resolved = resolve(&tree, &dir, &request("demo", &[], ""))
+            .unwrap()
+            .unwrap();
+        assert!(resolved.command.is_empty());
+        assert_eq!(resolved.cwd, None);
+    }
+
+    #[test]
+    fn prepare_create_refuses_a_sandbox_it_cannot_enforce() {
+        let tree = Scratch::new();
+        let dir = dir_with(
+            &tree,
+            &[(
+                "box.toml",
+                "command = [\"/bin/sh\"]\n[sandbox]\nread_write = [\"~/w\"]",
+            )],
+        );
+        let boxed = request("box", &["/bin/sh", "-c", "true"], "");
+        assert_eq!(
+            err(&tree, &dir, &boxed),
+            "create pane: profile box asks for a sandbox, which this server cannot enforce"
+        );
+        // A server that can enforce it resolves the profile, its sandbox kept.
+        let resolved = resolve_in(Some(&dir), tree.home(), &boxed, true)
+            .unwrap()
+            .unwrap();
+        assert!(resolved.snapshot.sandbox.is_some());
+    }
 }

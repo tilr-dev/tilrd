@@ -1486,12 +1486,11 @@ pub async fn eventually_within(what: &str, within: Duration, mut condition: impl
 }
 
 /// Whether a line of the server's log says that `count` panes resumed after a
-/// reload: the holder of `pane` says so once it serves them again, the pane
-/// provider (`tilrd panes`) as it takes them over, the core while it holds them.
+/// reload: the pane provider (`tilrd panes`) says so as it takes them over.
 pub fn says_panes_resumed(line: &str, count: usize) -> bool {
     line.contains(&format!(
         "pane provider took over {count} pane(s) after a reload"
-    )) || line.contains(&format!("resumed after reload with {count} pane(s)"))
+    ))
 }
 
 /// Ask the server to reload and connect again once it has.

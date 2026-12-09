@@ -328,7 +328,7 @@ fn v1_client_id(client_id: &str) -> &str {
         .map_or(client_id, |(own, _)| own)
 }
 
-/// For `/metrics` while another holds the panes (D8): the holder's pane processes
+/// For `/metrics` (D8): the holder's pane processes
 /// (from `pane.list`, without counters) and the `metrics.text` of every instance
 /// that provides it. What does not answer is left out.
 pub(crate) async fn metrics_of_instances(
@@ -360,7 +360,6 @@ pub(crate) async fn metrics_of_instances(
                 .map(|info| crate::metrics::PaneSnapshot {
                     id: info.pane_id,
                     pid: info.pid,
-                    counters: Default::default(),
                 })
                 .collect()
         })

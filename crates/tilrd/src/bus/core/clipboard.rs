@@ -49,8 +49,8 @@ struct Latest(Option<PaneCopy>);
 struct PaneCopy {
     transfer_id: u64,
     pane_id: String,
-    /// The pane's creator, for a copy the pane provider offered; `None` for a pane
-    /// of the core's.
+    /// The pane's creator, for a copy the pane provider offered; `None` for one of
+    /// the clipboard shims.
     creator: Option<String>,
     mime: String,
     data: Bytes,
@@ -316,42 +316,36 @@ fn forget_connection(s: &mut Supervisor, conn: u64) {
 async fn get(supervisor: SupervisorHandle, ctx: CallCtx, payload: Bytes, out: StreamOut) {
     let result = async {
         let request = json::decode::<GetRequest>(&ctx, &payload)?;
-        let caller = super::panes::Caller::of(&ctx);
         let principal = std::sync::Arc::clone(&ctx.principal);
         let credential = ctx.call_credential.clone();
         let (method, target) = (ctx.method.clone(), ctx.target.clone());
         let latest = queue(&supervisor, move |s| {
             let copy = s.bus.slot::<Latest>().0.clone()?;
-            // A copy of a pane the caller may not access is answered as none.
-            match &copy.creator {
-                Some(creator) => {
-                    // As `panes::may_access`: a test stands in for a refusing policy.
-                    #[cfg(feature = "failpoints")]
-                    if crate::fail::point("bus-pane-access").is_err() {
-                        return None;
-                    }
-                    let broker = s.bus.broker()?;
-                    broker
-                        .authorizer()
-                        .authorize(
-                            &principal,
-                            credential.as_deref(),
-                            &AuthzRequest::PaneAccess {
-                                pane_id: &copy.pane_id,
-                                creator,
-                                call: ForCall {
-                                    method: &method,
-                                    target: &target,
-                                },
-                            },
-                        )
-                        .ok()?;
-                }
-                None => {
-                    let pane_id = copy.pane_id.parse().ok()?;
-                    super::panes::may_access(s, &caller, pane_id).ok()?;
-                }
+            // A copy of a pane the caller may not access is answered as none. A
+            // copy of the clipboard shims names no creator: `owner`'s, as for a
+            // pane of `tilr.v1`.
+            let creator = copy.creator.as_deref().unwrap_or("owner");
+            // A test stands in for a refusing policy.
+            #[cfg(feature = "failpoints")]
+            if crate::fail::point("bus-pane-access").is_err() {
+                return None;
             }
+            let broker = s.bus.broker()?;
+            broker
+                .authorizer()
+                .authorize(
+                    &principal,
+                    credential.as_deref(),
+                    &AuthzRequest::PaneAccess {
+                        pane_id: &copy.pane_id,
+                        creator,
+                        call: ForCall {
+                            method: &method,
+                            target: &target,
+                        },
+                    },
+                )
+                .ok()?;
             Some(copy)
         })?;
         let copy = asked(latest)

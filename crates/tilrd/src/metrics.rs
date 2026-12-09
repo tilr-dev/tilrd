@@ -2,11 +2,11 @@
 //! exposition format (0.0.4), on the server's own port and behind the same
 //! access token as `/socks`.
 //!
-//! Counters per pane live in the supervisor's actor, as plain numbers it
-//! updates while routing; a scrape asks the actor for a [`Snapshot`]. The
-//! histograms are filled by the tasks that move packets, so they are shared
-//! ([`Shared`]) and atomic. CPU and memory of the processes are read only
-//! when scraped.
+//! A scrape asks the supervisor's actor for a [`Snapshot`]. The histograms
+//! are filled by the tasks that move packets, so they are shared ([`Shared`])
+//! and atomic. CPU and memory of the server and the pane processes are read
+//! only when scraped. The
+//! pane families are the pane provider's: its `metrics.text` is appended (D8).
 
 use std::fmt::{Display, Write as _};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -67,8 +67,6 @@ impl Histogram {
 pub struct Shared {
     /// A pane's packet: read from the pane process to written to a client.
     pub route: Histogram,
-    /// A client's input: read from the client to written to the pane process.
-    pub route_input: Histogram,
     /// How late the supervisor's actor takes its once-a-second tick.
     pub loop_lag: Histogram,
     /// Clients the server let go, by [`ClientDrop`].
@@ -117,29 +115,10 @@ impl Shared {
     }
 }
 
-/// What the supervisor counts for one pane while it routes.
-#[derive(Default, Clone, Copy, Debug, PartialEq)]
-pub struct PaneCounters {
-    /// Frames the pane process sent, and their bytes as routed (once per
-    /// frame, whatever the number of clients).
-    pub frames: u64,
-    pub frame_bytes: u64,
-    /// Frames handed to clients: one per frame and client.
-    pub frames_sent: u64,
-    /// Frames not sent to a client that lagged, which got a whole screen
-    /// later instead: one per frame and client.
-    pub frames_skipped: u64,
-    /// Input packets (key, mouse, paste, raw, scroll) passed to the pane,
-    /// and their bytes.
-    pub input: u64,
-    pub input_bytes: u64,
-}
-
+/// A pane process of the pane provider, for its CPU and memory.
 pub struct PaneSnapshot {
     pub id: String,
-    /// Of the pane process.
     pub pid: u32,
-    pub counters: PaneCounters,
 }
 
 /// What the actor knows, taken at a scrape.
@@ -147,14 +126,9 @@ pub struct Snapshot {
     pub version: String,
     pub server_id: String,
     pub clients: usize,
+    /// The pane processes of the holder of `pane` (from `pane.list`).
     pub panes: Vec<PaneSnapshot>,
-    /// Whether the core holds the panes and measures them: the pane families
-    /// (`tilrd_panes`, `tilrd_pane_*_total`, `tilrd_route_input_seconds`) are
-    /// its own. Else they come with the holder's `metrics.text` (D8), and
-    /// `panes` only names the pane processes.
-    pub pane_families: bool,
-    /// The bus, while another holds the panes: whose instances' `metrics.text`
-    /// is appended.
+    /// The bus: whose instances' `metrics.text` is appended.
     pub holder: Option<crate::bus::broker::BrokerHandle>,
     /// The `metrics.text` of the instances that provide it, appended as they are.
     pub instances: Vec<String>,
@@ -188,9 +162,6 @@ pub fn render(
     );
     out.family("tilrd_clients", "gauge", "Clients connected.");
     out.sample("tilrd_clients", &[], snapshot.clients);
-    if snapshot.pane_families {
-        pane_families(&mut out, snapshot);
-    }
 
     out.family(
         "tilrd_client_drops_total",
@@ -223,13 +194,6 @@ pub fn render(
         "From the supervisor reading a pane's packet to its WebSocket write to a client returning.",
         &shared.route,
     );
-    if snapshot.pane_families {
-        out.histogram(
-            "tilrd_route_input_seconds",
-            "From the supervisor reading a client's input packet to its write to the pane process returning.",
-            &shared.route_input,
-        );
-    }
     out.histogram(
         "tilrd_supervisor_loop_lag_seconds",
         "How late the supervisor's event loop handles its once-a-second tick.",
@@ -277,52 +241,6 @@ pub fn render(
         }
     }
     text
-}
-
-/// `tilrd_panes` and the per-pane counters, of the panes the core holds.
-fn pane_families(out: &mut Exposition, snapshot: &Snapshot) {
-    out.family("tilrd_panes", "gauge", "Panes running.");
-    out.sample("tilrd_panes", &[], snapshot.panes.len());
-
-    type Counter = fn(&PaneCounters) -> u64;
-    let per_pane: [(&str, &str, Counter); 6] = [
-        (
-            "tilrd_pane_frames_total",
-            "Frames the pane produced.",
-            |c| c.frames,
-        ),
-        (
-            "tilrd_pane_frame_bytes_total",
-            "Bytes of the frames the pane produced, as routed (once per frame).",
-            |c| c.frame_bytes,
-        ),
-        (
-            "tilrd_pane_frames_sent_total",
-            "Frames handed to clients, one per frame and client.",
-            |c| c.frames_sent,
-        ),
-        (
-            "tilrd_pane_frames_skipped_total",
-            "Frames not sent to a client that lagged (it got the whole screen later), one per frame and client.",
-            |c| c.frames_skipped,
-        ),
-        (
-            "tilrd_pane_input_total",
-            "Input packets (key, mouse, paste, raw, scroll) passed to the pane.",
-            |c| c.input,
-        ),
-        (
-            "tilrd_pane_input_bytes_total",
-            "Bytes of the input packets passed to the pane.",
-            |c| c.input_bytes,
-        ),
-    ];
-    for (name, help, value) in per_pane {
-        out.family(name, "counter", help);
-        for pane in &snapshot.panes {
-            out.sample(name, &[("pane", &pane.id)], value(&pane.counters));
-        }
-    }
 }
 
 /// Prometheus text exposition, written by hand.
@@ -571,16 +489,7 @@ mod tests {
             panes: vec![PaneSnapshot {
                 id: "p1".into(),
                 pid: 77,
-                counters: PaneCounters {
-                    frames: 3,
-                    frame_bytes: 300,
-                    frames_sent: 6,
-                    frames_skipped: 2,
-                    input: 4,
-                    input_bytes: 40,
-                },
             }],
-            pane_families: true,
             holder: None,
             instances: Vec::new(),
         }
@@ -600,19 +509,13 @@ mod tests {
         let shared = Shared::default();
         shared.count_drop(ClientDrop::Superseded);
         let text = rendered(&shared);
+        // The pane families are the pane provider's (its `metrics.text`).
+        assert!(!text.contains("tilrd_pane"), "{text}");
         for (name, kind) in [
             ("tilrd_info", "gauge"),
             ("tilrd_clients", "gauge"),
-            ("tilrd_panes", "gauge"),
-            ("tilrd_pane_frames_total", "counter"),
-            ("tilrd_pane_frame_bytes_total", "counter"),
-            ("tilrd_pane_frames_sent_total", "counter"),
-            ("tilrd_pane_frames_skipped_total", "counter"),
-            ("tilrd_pane_input_total", "counter"),
-            ("tilrd_pane_input_bytes_total", "counter"),
             ("tilrd_client_drops_total", "counter"),
             ("tilrd_route_seconds", "histogram"),
-            ("tilrd_route_input_seconds", "histogram"),
             ("tilrd_supervisor_loop_lag_seconds", "histogram"),
             ("tilrd_process_cpu_seconds_total", "counter"),
             ("tilrd_process_memory_bytes", "gauge"),
@@ -626,16 +529,9 @@ mod tests {
         for line in [
             "tilrd_info{version=\"0.1.0-abc \\\"x\\\"\",server_id=\"s1\"} 1",
             "tilrd_clients 2",
-            "tilrd_panes 1",
-            "tilrd_pane_frames_total{pane=\"p1\"} 3",
-            "tilrd_pane_frame_bytes_total{pane=\"p1\"} 300",
-            "tilrd_pane_frames_sent_total{pane=\"p1\"} 6",
-            "tilrd_pane_frames_skipped_total{pane=\"p1\"} 2",
             "tilrd_client_drops_total{reason=\"superseded\"} 1",
             "tilrd_client_drops_total{reason=\"no_pong\"} 0",
             "tilrd_client_drops_total{reason=\"no_hello\"} 0",
-            "tilrd_pane_input_total{pane=\"p1\"} 4",
-            "tilrd_pane_input_bytes_total{pane=\"p1\"} 40",
             "tilrd_process_cpu_seconds_total{role=\"supervisor\",pid=\"10\"} 5",
             "tilrd_process_cpu_seconds_total{role=\"pane\",pid=\"77\",pane=\"p1\"} 38.5",
             "tilrd_process_memory_bytes{role=\"pane\",pid=\"77\",pane=\"p1\"} 77000",
@@ -660,7 +556,6 @@ mod tests {
             "tilrd_route_seconds_bucket{le=\"+Inf\"} 5",
             "tilrd_route_seconds_sum 0.50313",
             "tilrd_route_seconds_count 5",
-            "tilrd_route_input_seconds_count 0",
         ] {
             assert!(text.lines().any(|l| l == line), "{line}:\n{text}");
         }

@@ -1,40 +1,34 @@
-//! Supervisor: runs one pane process per pane and routes packets between
-//! WebSocket clients and pane processes. The pty and the shell belong to the
-//! pane process, so a pane lives exactly as long as its process.
+//! Supervisor: serves the clients of `tilr.v1` and the bus. The panes are
+//! the pane provider's (the bus instance that holds `pane`): a `tilr.v1`
+//! client's pane messages are forwarded to it ([`bus::forward`]).
 //!
-//! All state lives in one actor task ([`Supervisor::run`]); connection and
-//! pane tasks only talk to it through [`Event`]s.
+//! All state lives in one actor task ([`Supervisor::run`]); connection tasks
+//! only talk to it through [`Event`]s.
 //!
 //! The supervisor can replace itself with the executable on disk and keep
-//! its panes; see [`crate::reload`].
+//! its listeners and bus instances; see [`crate::reload`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use tilr_proto::{
-    ClientMessage, ClipboardAck, ClipboardPut, ClipboardWrite, CreatePane, Error as ProtoError,
-    Frame, HelloAck, HostEvent, InstanceState, PROTOCOL_VERSION, PaneCreated, PaneExited, PaneInfo,
-    PaneList, PaneState, PaneStatus, Pong, ServerMessage, Subscribe, SupervisorState, Viewer,
+    ClientMessage, ClipboardAck, ClipboardPut, ClipboardWrite, Error as ProtoError, HelloAck,
+    HostEvent, InstanceState, PROTOCOL_VERSION, Pong, ServerMessage, SupervisorState,
     client_message::Msg, close, server_message,
 };
-use tokio::io::AsyncReadExt;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::unix::pipe;
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
-use tokio::process::Command;
-use tokio::sync::{Notify, mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Interval, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -42,14 +36,10 @@ use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use uuid::Uuid;
 
-use crate::link::FrameHead;
 use crate::metrics::{self, ClientDrop};
 use crate::outbox::{self, Outgoing, ToClient};
-use crate::pane::{DEFAULT_COLS, DEFAULT_ROWS};
-use crate::time::now_ms;
 use crate::{
-    agent, auth, clipboard, cloud, exec, files, host, identity, link, local, pty, reload, shell,
-    socks,
+    agent, auth, clipboard, cloud, exec, files, host, identity, local, pty, reload, shell, socks,
 };
 
 /// The bus broker (`tilr.bus.v1`), beside `tilr.v1` until `remove-tilr-v1`. A
@@ -58,54 +48,9 @@ use crate::{
 #[path = "bus/mod.rs"]
 pub(crate) mod bus;
 
-const INPUT_RETENTION: Duration = Duration::from_secs(60 * 60);
-
-/// Disconnect deadlines are deliberately local to this supervisor incarnation.
-#[derive(Default)]
-struct InputRetention {
-    disconnected: HashMap<String, Instant>,
-}
-
-impl InputRetention {
-    fn disconnect(&mut self, identity: String, now: Instant) {
-        if !identity.is_empty() {
-            self.disconnected.entry(identity).or_insert(now);
-        }
-    }
-
-    fn reconnect(&mut self, identity: &str) {
-        self.disconnected.remove(identity);
-    }
-
-    fn expire(&mut self, now: Instant, retention: Duration) -> Vec<String> {
-        let mut expired = Vec::new();
-        self.disconnected.retain(|identity, disconnected| {
-            if now.saturating_duration_since(*disconnected) >= retention {
-                expired.push(identity.clone());
-                false
-            } else {
-                true
-            }
-        });
-        expired
-    }
-}
-
-const READ_BUF: usize = 64 * 1024;
-/// How long a reload waits for a pane process to take the input already
-/// queued for it.
-const DETACH_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a pane may hold up Hello while reporting applied input.
-const HELLO_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bound both packet metadata and payload retained by a pending Hello.
 const HELLO_QUEUE_PACKETS: usize = 128;
 const HELLO_QUEUE_BYTES: usize = crate::link::MAX_PACKET;
-/// A reload asked for while a pane is starting is tried again this much
-/// later.
-const RELOAD_RETRY: Duration = Duration::from_millis(200);
-/// How long a stopping server waits for its pane processes, which take up
-/// to 2 s to end a program that ignores SIGHUP.
-const PANE_STOP: Duration = Duration::from_secs(3);
 /// Pings sent to a client within the time it may stay silent, so that one
 /// lost ping does not cost the connection.
 const PINGS_PER_TIMEOUT: u32 = 3;
@@ -152,10 +97,6 @@ const METRICS_TIMEOUT: Duration = Duration::from_secs(5);
 type ClientId = u64;
 /// Made up when the pane is created; on the wire in its text form.
 type PaneId = Uuid;
-/// A packet for a pane process; with a client's input, when the supervisor
-/// read it from the client (`tilrd_route_input_seconds`).
-type ToPane = (Bytes, Option<Instant>);
-
 enum Event {
     #[cfg(feature = "failpoints")]
     TestHelloExpired {
@@ -182,50 +123,6 @@ enum Event {
     ClientGone {
         id: ClientId,
         why: Option<ClientDrop>,
-    },
-    /// What was queued for the client is written out, as it asked
-    /// ([`ToClient::want_drained`]).
-    ClientDrained {
-        id: ClientId,
-    },
-    /// The pane process has its shell running.
-    PaneStarted {
-        pane_id: PaneId,
-    },
-    /// A packet from a pane process, relayed to subscribers untouched.
-    PaneOutput {
-        pane_id: PaneId,
-        packet: Bytes,
-        /// When the pane's reader took it off the pipe.
-        read_at: Instant,
-        /// What the packet is, if the pane process said (a frame).
-        head: Option<FrameHead>,
-    },
-    /// Title or working directory changed inside the pane.
-    PaneStatus {
-        pane_id: PaneId,
-        status: PaneStatus,
-    },
-    /// The program in the pane copied to the clipboard (OSC 52).
-    PaneCopy {
-        pane_id: PaneId,
-        copy: ClipboardWrite,
-    },
-    PaneInputAck {
-        pane_id: PaneId,
-        ack: tilr_proto::PaneInputAck,
-    },
-    PaneActivity {
-        pane_id: PaneId,
-        activity: tilr_proto::PaneActivity,
-    },
-    /// The pane process is gone, and the shell with it. `exit_code` is the
-    /// shell's, if the process got to report it; `error` is why the shell
-    /// could not be started.
-    PaneLinkClosed {
-        pane_id: PaneId,
-        exit_code: Option<i32>,
-        error: Option<String>,
     },
     /// The answer to a files request, worked out off the actor.
     Files(files::Output),
@@ -280,8 +177,6 @@ struct PendingHello {
     ack: HelloAck,
     /// Its forwarding (`bus::forward`) is not ready yet.
     forwarding: bool,
-    waiting: HashSet<PaneId>,
-    started: Instant,
     packets: Vec<ReceivedPacket>,
     queued_bytes: usize,
 }
@@ -292,7 +187,6 @@ struct Client {
     addr: Peer,
     /// Came in on the Unix socket.
     local: bool,
-    subscriptions: HashSet<PaneId>,
     /// When its WebSocket opened: one that has not said `Hello`
     /// [`HELLO_TIMEOUT`] later is closed.
     connected: Instant,
@@ -312,27 +206,11 @@ struct Client {
     client_id: String,
     name: String,
     token: String,
-    /// Panes awaiting a full frame after Subscribe or after this client
-    /// lagged; see [`Supervisor::on_pane_output`].
-    lagging: HashMap<PaneId, Lag>,
     /// Its pane messages go to the holder of `pane` (`bus::forward`).
     forward: Option<bus::forward::Forward>,
     /// The forwardings of the older connections it superseded, until its own
     /// bus connection supersedes theirs.
     superseded: Vec<bus::forward::Forward>,
-}
-
-/// What a client missed of a pane while its frames were skipped.
-#[derive(Default)]
-struct Lag {
-    /// The latest of the client's own input seqs among the skipped frames'
-    /// `last_input_seq`, 0 if none: the full frame that ends the lag carries
-    /// it, so every input still gets its echo.
-    own_seq: u64,
-    /// Set by `Subscribe`: the client waits for its first full frame, and
-    /// the frames skipped meanwhile are not lag (`frames_skipped`) unless its
-    /// queue lags too.
-    subscribed: bool,
 }
 
 /// How a connection is to end, as its writer is told.
@@ -351,60 +229,6 @@ enum Gone {
     /// Turned away (see [`Supervisor::refuse`]).
     Refused,
     Dropped(ClientDrop),
-}
-
-struct Pane {
-    command: Vec<String>,
-    title: String,
-    cwd: String,
-    created_at_ms: u64,
-    /// When a client last subscribed or sent input (`PaneInfo.used_at_ms`).
-    used_at_ms: u64,
-    cols: u16,
-    rows: u16,
-    subscribers: HashSet<ClientId>,
-    pid: u32,
-    to_pane: mpsc::UnboundedSender<ToPane>,
-    link: Link,
-    /// What `/metrics` reports for the pane.
-    counters: metrics::PaneCounters,
-    /// A full frame is asked for, for clients that lagged, and has not come
-    /// yet.
-    full_asked: bool,
-    /// A probe timeout has already signalled this process; await link closure.
-    probe_killed: bool,
-}
-
-/// The tasks moving packets to and from one pane process.
-struct Link {
-    /// Ends with the pipe once the `to_pane` sender is dropped and everything
-    /// queued is written; with `None` if the pane process stopped reading.
-    writer: JoinHandle<Option<pipe::Sender>>,
-    /// Ends with `None` when the pane process is gone, or with what it held
-    /// when asked to stop.
-    reader: JoinHandle<Option<Detached>>,
-    stop_reader: Arc<Notify>,
-    /// The pipes to and from the pane process, as a successor would be
-    /// handed them.
-    fds: (RawFd, RawFd),
-}
-
-/// What a stopped reader hands back: enough to start it again, here or in
-/// the supervisor that takes over.
-struct Detached {
-    process: pty::Process,
-    from_pane: pipe::Receiver,
-    /// Bytes read that do not yet make a whole packet.
-    unparsed: BytesMut,
-}
-
-/// A pane whose process has not yet reported that the shell is running.
-/// Clients do not see it until then.
-struct Starting {
-    pane: Pane,
-    /// Who asked for the pane and gets the `PaneCreated` or the error.
-    client_id: ClientId,
-    request_id: u64,
 }
 
 pub struct Options {
@@ -707,7 +531,7 @@ pub fn run(options: Options) -> Result<()> {
             };
             let mut registry = bus::core::registry(&core);
             let ready = registry.take_ready();
-            let (methods, observers) = registry.into_parts();
+            let methods = registry.into_methods();
             broker.install(methods);
             // The listeners take clients once the built-in instances said Hello (D9):
             // till then a connection waits in the backlog.
@@ -738,15 +562,11 @@ pub fn run(options: Options) -> Result<()> {
                 listener,
                 local,
                 clients: HashMap::new(),
-                input_retention: InputRetention::default(),
-                panes: HashMap::new(),
-                starting: HashMap::new(),
                 server_id,
                 update_channel: options.update_channel,
                 token,
                 tunnel,
                 clipboard,
-                pane_env,
                 files,
                 host_events: host_socket.is_some(),
                 agent,
@@ -756,23 +576,11 @@ pub fn run(options: Options) -> Result<()> {
                 next_client_id,
                 copies: HashMap::new(),
                 last_copy: state.as_ref().map_or(0, |state| state.last_copy_id),
-                bus: bus::core::CoreState::new(broker, observers),
+                bus: bus::core::CoreState::new(broker),
                 forwarding: bus::forward::Table::default(),
             };
             if let Some(state) = state {
                 supervisor.resume(state);
-            }
-            // What sandboxed panes of a server killed with them left (S8), while
-            // the panes are the core's: a pane provider cleans up for its own.
-            let core_panes = supervisor.bus.broker().is_some_and(|broker| {
-                broker.namespace_rule(tilr_bus::methods::PANE_CREATE.name)
-                    == bus::broker::NamespaceRule::Core
-            });
-            if core_panes {
-                crate::sandbox::at_server_start(&clipboard::runtime_dir(), |id| {
-                    id.parse::<PaneId>()
-                        .is_ok_and(|id| supervisor.panes.contains_key(&id))
-                });
             }
             bus::forward::start_watcher(&mut supervisor);
             crate::notify::ready();
@@ -1342,7 +1150,6 @@ async fn serve_websocket<S>(
     });
     // Ends when the connection is to close (see `Closing`), with whether the
     // close went out.
-    let drained = events.clone();
     let (mut window, acks) = outbox::BulkWindow::new();
     let mut writer = tokio::spawn(async move {
         #[cfg(feature = "failpoints")]
@@ -1402,9 +1209,7 @@ async fn serve_websocket<S>(
                 if let Some(read_at) = outgoing.read_at {
                     shared_metrics.route.observe(read_at.elapsed());
                 }
-                if outbox.written(outgoing) {
-                    let _ = drained.send(Event::ClientDrained { id });
-                }
+                outbox.written(outgoing);
             }
         };
         let close = async {
@@ -1734,7 +1539,7 @@ async fn serve_metrics(
         let status = StatusCode::SERVICE_UNAVAILABLE;
         return metrics::respond(&mut stream, status, &[], "server busy\n").await;
     };
-    // The panes another holds: their processes, and the instances' families (D8).
+    // The holder's pane processes, and the instances' families (D8).
     if let Some(broker) = snapshot.holder.take() {
         let asked = bus::forward::metrics_of_instances(&broker);
         if let Ok((panes, instances)) = tokio::time::timeout(METRICS_TIMEOUT, asked).await {
@@ -1793,9 +1598,6 @@ pub(crate) struct Supervisor {
     /// The Unix socket for local clients.
     local: Option<local::Local>,
     clients: HashMap<ClientId, Client>,
-    input_retention: InputRetention,
-    panes: HashMap<PaneId, Pane>,
-    starting: HashMap<PaneId, Starting>,
     server_id: Uuid,
     update_channel: crate::update::Channel,
     /// What a client must present in `Hello`. `None`: nothing.
@@ -1804,8 +1606,6 @@ pub(crate) struct Supervisor {
     tunnel: cloud::Tunnel,
     /// `None` when the clipboard is turned off.
     clipboard: Option<clipboard::Receiver>,
-    /// Environment added to every pane process, and so to its shell.
-    pane_env: Vec<(OsString, OsString)>,
     /// `None` when the files protocol is turned off.
     files: Option<files::Files>,
     /// Whether programs in the panes can reach the clients, see
@@ -1849,14 +1649,10 @@ impl Supervisor {
                 event => self.on_event(event).await,
             }
         }
-        // Closing the pipes to the pane processes makes them end what runs
-        // in their panes (SIGHUP, and SIGKILL 2 s later for what ignores
-        // it) and exit; the server waits for that, so nothing of a pane
-        // outlives it. One still there after PANE_STOP is killed with its
-        // handle.
-        tracing::info!("shutting down, closing {} pane(s)", self.panes.len());
+        // The instances stop first: the pane provider ends its panes and waits
+        // for them, so nothing of a pane outlives the server.
+        tracing::info!("shutting down");
         bus::runner::stop_for_exit(&self).await;
-        self.stop_panes().await;
         // Asked to exit, so it signs off at Cloudflare, and reaped.
         self.tunnel.hold().await;
         if let Some(agent) = &mut self.agent {
@@ -1866,24 +1662,6 @@ impl Supervisor {
             execs.stop_all(exec::End::Shutdown).await;
         }
         self.local.take()
-    }
-
-    /// Close the pipe to every pane process and wait, up to [`PANE_STOP`],
-    /// until each has exited.
-    async fn stop_panes(&mut self) {
-        let deadline = tokio::time::Instant::now() + PANE_STOP;
-        let mut readers = Vec::new();
-        for (_, pane) in self.panes.drain() {
-            drop(pane.to_pane);
-            // The writer hands back the pipe once its queue is written;
-            // dropping that closes it.
-            drop(tokio::time::timeout_at(deadline, pane.link.writer).await);
-            readers.push(pane.link.reader);
-        }
-        for reader in readers {
-            // The reader waits for its process once the pipe from it ends.
-            let _ = tokio::time::timeout_at(deadline, reader).await;
-        }
     }
 
     async fn on_event(&mut self, event: Event) {
@@ -1937,7 +1715,6 @@ impl Supervisor {
                         close,
                         addr,
                         local,
-                        subscriptions: HashSet::new(),
                         connected: Instant::now(),
                         greeted: false,
                         input_identity: String::new(),
@@ -1948,7 +1725,6 @@ impl Supervisor {
                         client_id: String::new(),
                         name: String::new(),
                         token: String::new(),
-                        lagging: HashMap::new(),
                         forward: None,
                         superseded: Vec::new(),
                     },
@@ -1962,54 +1738,6 @@ impl Supervisor {
             Event::ClientGone { id, why } => {
                 self.drop_client(id, why.map_or(Gone::Disconnected, Gone::Dropped));
             }
-            Event::ClientDrained { id } => self.on_client_drained(id),
-            Event::PaneStarted { pane_id } => self.on_pane_started(pane_id),
-            Event::PaneOutput {
-                pane_id,
-                packet,
-                read_at,
-                head,
-            } => self.on_pane_output(pane_id, packet, read_at, head).await,
-            Event::PaneStatus { pane_id, status } => {
-                if let Some(pane) = self.panes.get_mut(&pane_id) {
-                    pane.title = status.title;
-                    if !status.cwd.is_empty() {
-                        pane.cwd = status.cwd;
-                    }
-                    self.broadcast_pane_list();
-                    if self.bus.observing() {
-                        bus::core::pane_event(self, &bus::PaneEvent::Changed { pane: pane_id });
-                    }
-                }
-            }
-            Event::PaneInputAck { pane_id, ack } => self.on_input_ack(pane_id, ack).await,
-            Event::PaneActivity {
-                pane_id,
-                mut activity,
-            } => {
-                if self.panes.contains_key(&pane_id) {
-                    activity.pane_id = pane_id.to_string();
-                    if self.bus.observing() {
-                        bus::core::pane_event(
-                            self,
-                            &bus::PaneEvent::Activity {
-                                pane: pane_id,
-                                activity: activity.clone(),
-                            },
-                        );
-                    }
-                    self.broadcast_activity(activity);
-                }
-            }
-            Event::PaneLinkClosed {
-                pane_id,
-                exit_code,
-                error,
-            } => {
-                for (client_id, packets) in self.on_pane_link_closed(pane_id, exit_code, error) {
-                    self.replay_hello_packets(client_id, packets).await;
-                }
-            }
             Event::Files(output) => self.on_files_output(output),
             Event::Agent(output) => self.on_agent_output(output),
             Event::Exec(exec::Output::Ended { exec_id }) => {
@@ -2020,7 +1748,6 @@ impl Supervisor {
             // An exec's reply did not fit the client's lane: dropped, as for
             // a frame, rather than left waiting for it.
             Event::Exec(exec::Output::Stuck { client }) => self.drop_stuck(client),
-            Event::PaneCopy { pane_id, copy } => self.on_pane_copy(pane_id, copy),
             Event::Host { request, reply } if request.name == host::CLIPBOARD_WRITE => {
                 let _ = reply.send(self.on_shim_copy(&request.pane_id, request.copy_id));
             }
@@ -2029,10 +1756,7 @@ impl Supervisor {
             }
             Event::Tick(due) => {
                 self.metrics.loop_lag.observe(due.elapsed());
-                self.ask_lagging_for_full_frames();
-                self.close_unresponsive_hello_panes();
                 self.close_ungreeted();
-                self.expire_input(Instant::now());
             }
             Event::Metrics { reply } => {
                 let _ = reply.send(self.metrics_snapshot());
@@ -2044,80 +1768,28 @@ impl Supervisor {
         }
     }
 
-    /// Adopt the panes of the supervisor this one replaced, and have their
-    /// processes pick up the new executable too.
+    /// Carry on from the supervisor this one replaced. Its panes are the pane
+    /// provider's, which crossed the exec on its own; a state that names panes
+    /// of the core (an image that served them) has their pipes closed.
     fn resume(&mut self, state: SupervisorState) {
         for pane in state.panes {
-            let info = pane.info.unwrap_or_default();
-            let Ok(pane_id) = info.pane_id.parse::<PaneId>() else {
-                tracing::error!(pane = info.pane_id, "pane lost in reload: bad id");
-                continue;
-            };
+            let pane_id = pane.info.map(|info| info.pane_id).unwrap_or_default();
+            tracing::error!(
+                pane = pane_id,
+                "pane lost in reload: this server serves no panes"
+            );
             // SAFETY: the supervisor that exec'd this process left both
             // descriptors open for it and nothing else here owns them.
-            let (to_pane, from_pane) = unsafe {
+            drop(unsafe {
                 (
                     OwnedFd::from_raw_fd(pane.to_pane),
                     OwnedFd::from_raw_fd(pane.from_pane),
                 )
-            };
-            let pipes = pty::set_cloexec(to_pane.as_raw_fd(), true)
-                .and_then(|()| pty::set_cloexec(from_pane.as_raw_fd(), true))
-                .and_then(|()| {
-                    Ok((
-                        pipe::Sender::from_owned_fd(to_pane)?,
-                        pipe::Receiver::from_owned_fd(from_pane)?,
-                    ))
-                });
-            let (to_pane, from_pane) = match pipes {
-                Ok(pipes) => pipes,
-                Err(err) => {
-                    tracing::error!(pane = %pane_id, "pane lost in reload: {err}");
-                    continue;
-                }
-            };
-            let detached = Detached {
-                process: pty::Process::inherited(pane.pid),
-                from_pane,
-                unparsed: BytesMut::from(pane.unparsed.as_slice()),
-            };
-            // The shell has the socket's path from before; it is made again
-            // at the same place.
-            if let Some(agent) = &mut self.agent {
-                agent.listen_resumed(pane_id);
-            }
-            let (sender, link) = attach(
-                pane_id,
-                to_pane,
-                detached,
-                self.events.clone(),
-                Arc::clone(&self.metrics),
-            );
-            // An empty packet is the reload request.
-            let _ = sender.send((Bytes::new(), None));
-            self.panes.insert(
-                pane_id,
-                Pane {
-                    command: info.command,
-                    title: info.title,
-                    cwd: info.cwd,
-                    created_at_ms: info.created_at_ms,
-                    used_at_ms: info.used_at_ms.max(info.created_at_ms),
-                    cols: info.cols.clamp(1, u32::from(u16::MAX)) as u16,
-                    rows: info.rows.clamp(1, u32::from(u16::MAX)) as u16,
-                    subscribers: HashSet::new(),
-                    pid: pane.pid,
-                    to_pane: sender,
-                    link,
-                    counters: metrics::PaneCounters::default(),
-                    full_asked: false,
-                    probe_killed: false,
-                },
-            );
+            });
         }
         #[cfg(feature = "failpoints")]
         crate::fail::point("supervisor-resume-ready").expect("resume pause failed");
-        tracing::info!("resumed after reload with {} pane(s)", self.panes.len());
+        tracing::info!("resumed after reload with the listeners of the previous image");
     }
 
     /// Replace this process with the executable now on disk, which carries
@@ -2139,16 +1811,6 @@ impl Supervisor {
     }
 
     async fn reload_armed(&mut self, events: &mut mpsc::UnboundedReceiver<Event>) -> bool {
-        // A pane that is starting has not reported yet; wait for it rather
-        // than carry a half-started pane over.
-        if !self.starting.is_empty() {
-            let events = self.events.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(RELOAD_RETRY).await;
-                let _ = events.send(Event::Reload);
-            });
-            return false;
-        }
         let exe = crate::exe();
         let Some(formats) = self
             .while_serving(events, reload::check_executable(exe))
@@ -2176,13 +1838,7 @@ impl Supervisor {
 
         // The successor shows it can resume from the state as it would be
         // left now, before anything is stopped.
-        let panes = self
-            .panes
-            .iter()
-            .map(|(&pane_id, pane)| (pane_id, pane.link.fds, Vec::new()))
-            .collect::<Vec<_>>();
-        let state =
-            prost::Message::encode_to_vec(&self.handover_state(panes, hand_over_socket, &[]).0);
+        let state = prost::Message::encode_to_vec(&self.handover_state(hand_over_socket, &[]).0);
         let check = reload::check_successor(
             exe,
             std::env::args_os().skip(1).collect(),
@@ -2196,16 +1852,7 @@ impl Supervisor {
             tracing::error!("not reloading: the new executable could not resume: {err:#}");
             return false;
         }
-        // A pane that started meanwhile is waited for, and checked with.
-        if !self.starting.is_empty() {
-            let events = self.events.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(RELOAD_RETRY).await;
-                let _ = events.send(Event::Reload);
-            });
-            return false;
-        }
-        tracing::info!(exe = %exe.display(), panes = self.panes.len(), "reloading");
+        tracing::info!(exe = %exe.display(), "reloading");
 
         // Execs are not handed over: they end here, and their clients are
         // told so before the connections go.
@@ -2219,18 +1866,7 @@ impl Supervisor {
             self.flush_clients().await;
         }
 
-        // Stop reading from the pane processes, each between two packets.
-        for pane in self.panes.values() {
-            pane.link.stop_reader.notify_one();
-        }
-        let mut detached = HashMap::new();
-        for (&pane_id, pane) in &mut self.panes {
-            if let Ok(Some(reader)) = (&mut pane.link.reader).await {
-                detached.insert(pane_id, reader);
-            }
-        }
-        // Deal with what the readers and the clients sent before this point.
-        // It also drops the panes whose process turned out to be gone.
+        // Deal with what the clients sent before this point.
         while let Ok(event) = events.try_recv() {
             match event {
                 Event::Shutdown => return true,
@@ -2240,68 +1876,17 @@ impl Supervisor {
         // A test stops here, after the last read of the events.
         let _ = crate::fail::point("reload-after-drain");
 
-        // Let each pane process take the input queued for it, then stop
-        // writing. A process that does not take it is stuck and is given up.
-        let mut handed_over = Vec::new();
-        let mut hello_packets = Vec::new();
-        for (pane_id, reader) in detached {
-            let Some(pane) = self.panes.get_mut(&pane_id) else {
-                continue;
-            };
-            pane.to_pane = mpsc::unbounded_channel().0;
-            let writer = tokio::time::timeout(DETACH_TIMEOUT, &mut pane.link.writer).await;
-            match writer {
-                Ok(Ok(Some(to_pane))) => handed_over.push((pane_id, to_pane, reader)),
-                _ => {
-                    tracing::error!(pane = %pane_id, "pane process is stuck, closing it");
-                    pane.link.writer.abort();
-                    // SAFETY: kill has no memory-safety preconditions.
-                    unsafe {
-                        libc::kill(pane.pid as libc::pid_t, libc::SIGKILL);
-                    }
-                    // Waited for here if it goes at once: a child that
-                    // exits after the exec is a zombie nobody waits for.
-                    let mut process = reader.process;
-                    if tokio::time::timeout(DETACH_TIMEOUT, process.wait())
-                        .await
-                        .is_err()
-                    {
-                        tokio::spawn(async move { process.wait().await });
-                    }
-                    hello_packets.extend(self.on_pane_link_closed(pane_id, None, None));
-                }
-            }
-        }
-
         // It is not carried over: the successor starts its own. The bus instances that
         // are up are held for the successor to adopt (D2); the others are stopped.
         let ((), instances) =
             tokio::join!(self.tunnel.hold(), bus::runner::hand_over_for_exec(self));
         let err = match crate::fail::point("reload-before-exec") {
-            Ok(()) => self.exec_successor(&handed_over, hand_over_socket, &instances),
+            Ok(()) => self.exec_successor(hand_over_socket, &instances),
             Err(err) => err,
         };
         tracing::error!("reload failed: {err:#}");
         self.tunnel.release();
         bus::runner::resume_after_failed_exit(self);
-        // Carry on as before.
-        for (pane_id, to_pane, reader) in handed_over {
-            let (sender, link) = attach(
-                pane_id,
-                to_pane,
-                reader,
-                self.events.clone(),
-                Arc::clone(&self.metrics),
-            );
-            if let Some(pane) = self.panes.get_mut(&pane_id) {
-                pane.to_pane = sender;
-                pane.link = link;
-            }
-        }
-        // The pane writers are attached again, so queued requests can use them.
-        for (client_id, packets) in hello_packets {
-            self.replay_hello_packets(client_id, packets).await;
-        }
         false
     }
 
@@ -2327,12 +1912,10 @@ impl Supervisor {
         }
     }
 
-    /// What the successor is left: the listening sockets, the pipes to the
-    /// pane processes (`(pane, (to, from), unparsed)`) and a description of
-    /// the panes. Also the descriptors that must survive the exec.
+    /// What the successor is left: the listening sockets and the instances.
+    /// Also the descriptors that must survive the exec.
     fn handover_state(
         &self,
-        panes: Vec<(PaneId, (RawFd, RawFd), Vec<u8>)>,
         hand_over_socket: bool,
         instances: &[InstanceState],
     ) -> (SupervisorState, Vec<RawFd>) {
@@ -2367,44 +1950,15 @@ impl Supervisor {
             next_client_id: self.next_client_id.load(Ordering::Relaxed),
             last_copy_id: self.last_copy,
             instances: instances.to_vec(),
-            panes: panes
-                .into_iter()
-                .filter_map(|(pane_id, (to_pane, from_pane), unparsed)| {
-                    let pane = self.panes.get(&pane_id)?;
-                    inherited.extend([to_pane, from_pane]);
-                    Some(PaneState {
-                        info: Some(pane.info(pane_id)),
-                        pid: pane.pid,
-                        to_pane,
-                        from_pane,
-                        unparsed,
-                    })
-                })
-                .collect(),
+            panes: Vec::new(),
         };
         (state, inherited)
     }
 
-    /// Exec the executable on disk, leaving it the listening socket, the
-    /// pipes to the pane processes and a description of the panes. Returns
-    /// only on failure, with every descriptor as it was.
-    fn exec_successor(
-        &self,
-        panes: &[(PaneId, pipe::Sender, Detached)],
-        hand_over_socket: bool,
-        instances: &[InstanceState],
-    ) -> anyhow::Error {
-        let panes = panes
-            .iter()
-            .map(|(pane_id, to_pane, reader)| {
-                (
-                    *pane_id,
-                    (to_pane.as_raw_fd(), reader.from_pane.as_raw_fd()),
-                    reader.unparsed.to_vec(),
-                )
-            })
-            .collect();
-        let (state, inherited) = self.handover_state(panes, hand_over_socket, instances);
+    /// Exec the executable on disk, leaving it the listening socket and the
+    /// instances. Returns only on failure, with every descriptor as it was.
+    fn exec_successor(&self, hand_over_socket: bool, instances: &[InstanceState]) -> anyhow::Error {
+        let (state, inherited) = self.handover_state(hand_over_socket, instances);
         let file = match reload::write_state(&state) {
             Ok(file) => file,
             Err(err) => return err.context("write state file"),
@@ -2469,7 +2023,7 @@ impl Supervisor {
         if client
             .hello_pending
             .as_ref()
-            .is_some_and(|pending| pending.waiting.is_empty() && !pending.forwarding)
+            .is_some_and(|pending| !pending.forwarding)
         {
             let pending = client.hello_pending.take().expect("pending hello");
             client.greeted = true;
@@ -2513,46 +2067,6 @@ impl Supervisor {
         }
     }
 
-    async fn on_input_ack(&mut self, pane_id: PaneId, ack: tilr_proto::PaneInputAck) {
-        if let Some(pane) = self.panes.get_mut(&pane_id)
-            && (pane.cols != ack.cols as u16 || pane.rows != ack.rows as u16)
-        {
-            pane.cols = ack.cols as u16;
-            pane.rows = ack.rows as u16;
-            self.broadcast_pane_list();
-        }
-        let applied = tilr_proto::InputAck {
-            pane_id: pane_id.to_string(),
-            seq: ack.seq,
-        };
-        if let Some(client_id) = ack.probe.checked_sub(1) {
-            if let Some(client) = self.clients.get_mut(&client_id)
-                && client.input_identity == ack.identity
-                && let Some(pending) = &mut client.hello_pending
-                && pending.waiting.remove(&pane_id)
-            {
-                pending.ack.applied_input.push(applied);
-            }
-            let packets = self.finish_input_hello(client_id);
-            self.replay_hello_packets(client_id, packets).await;
-        } else if !ack.identity.is_empty() {
-            let clients: Vec<_> = self
-                .clients
-                .iter()
-                .filter_map(|(&id, client)| {
-                    (client.greeted && client.input_identity == ack.identity).then_some(id)
-                })
-                .collect();
-            for id in clients {
-                self.send(id, server_message::Msg::InputAck(applied.clone()));
-            }
-        }
-        // Hook of `bus-core-panes`: the replies of `pane.input`, `pane.applied`.
-        if self.bus.observing() {
-            bus::core::panes::input_ack(self, pane_id, &ack);
-        }
-    }
-
     async fn on_client_packet(&mut self, client_id: ClientId, packet: Bytes, received: Instant) {
         // A client the supervisor has dropped may still have packets on the
         // way. Acting on them would subscribe a client nobody will ever
@@ -2579,13 +2093,15 @@ impl Supervisor {
             return;
         }
         let greeted = client.greeted;
+        // The holder of `pane` stamps the client's input identity into what
+        // it passes to a pane process: a packet that would not fit then is
+        // refused here, as when the core passed it on.
         envelope.input_probe = 0;
         envelope.input_forget = false;
         envelope.input_identity = client.input_identity.clone();
         if prost::Message::encoded_len(&envelope) > tilr_proto::MAX_BODY {
             return self.send_error(client_id, "bad packet: stamped packet body exceeds limit");
         }
-        let packet = tilr_proto::encode(&envelope);
         let input_seq = envelope.input_seq;
         let Some(msg) = envelope.msg else {
             // A message type this server does not know; see tilr.proto.
@@ -2637,40 +2153,15 @@ impl Supervisor {
             };
             return bus::forward::route(self, client_id, message);
         }
-        if input_seq != 0
-            && self
-                .clients
-                .get(&client_id)
-                .is_some_and(|client| client.input_identity.is_empty())
-        {
-            return self.send_error(client_id, "numbered input requires a stable client_id");
-        }
-        if input_seq != 0
-            && let Some(named) = tilr_proto::input::pane(&msg)
-            && self.pane_mut(named).is_none()
-        {
-            // No future replay can apply input to this missing pane. Finish
-            // delivery without claiming application in any pane's counters.
-            self.send_no_pane(client_id, named);
-            self.send(
-                client_id,
-                server_message::Msg::InputAck(tilr_proto::InputAck {
-                    pane_id: named.to_owned(),
-                    seq: input_seq,
-                }),
-            );
-            return;
-        }
         match msg {
             Msg::Hello(hello) => {
-                self.expire_input(Instant::now());
                 self.supersede(client_id, &hello.client_id, &hello.token);
                 if let Some(client) = self.clients.get_mut(&client_id) {
                     client.greeted = false;
                     // Length-prefix each identity component before hashing: neither
                     // the token nor another transport's identity reaches a pane.
                     use sha2::{Digest, Sha256};
-                    let previous_identity = std::mem::take(&mut client.input_identity);
+                    client.input_identity.clear();
                     if !hello.client_id.is_empty() {
                         let mut digest = Sha256::new();
                         digest.update([u8::from(client.local)]);
@@ -2682,10 +2173,6 @@ impl Supervisor {
                             .iter()
                             .map(|byte| format!("{byte:02x}"))
                             .collect();
-                    }
-                    if previous_identity != client.input_identity {
-                        self.input_retention
-                            .disconnect(previous_identity, Instant::now());
                     }
                     client.host_events = hello.features.iter().any(|f| f == FEATURE_HOST_EVENTS);
                     client.agent = hello.features.iter().any(|f| f == FEATURE_AGENT);
@@ -2728,8 +2215,7 @@ impl Supervisor {
                     applied_input: Vec::new(),
                 };
                 let identity = self.clients[&client_id].input_identity.clone();
-                self.input_retention.reconnect(&identity);
-                if bus::forward::on(self) {
+                {
                     let client = &self.clients[&client_id];
                     let id = bus::forward::bus_client_id(&client.client_id, &identity);
                     let name = client.name.clone();
@@ -2743,126 +2229,27 @@ impl Supervisor {
                     client.hello_pending = Some(PendingHello {
                         ack,
                         forwarding: true,
-                        waiting: HashSet::new(),
-                        started: Instant::now(),
                         packets: Vec::new(),
                         queued_bytes: 0,
                     });
-                    return;
-                }
-                let waiting: HashSet<_> = if identity.is_empty() {
-                    HashSet::new()
-                } else {
-                    self.panes.keys().copied().collect()
-                };
-                if waiting.is_empty() {
-                    self.clients.get_mut(&client_id).expect("connected").greeted = true;
-                    self.send(client_id, server_message::Msg::HelloAck(ack));
-                    return;
-                }
-                for pane_id in &waiting {
-                    let query = ClientMessage {
-                        input_identity: identity.clone(),
-                        input_probe: client_id + 1,
-                        ..Default::default()
-                    };
-                    let _ = self.panes[pane_id]
-                        .to_pane
-                        .send((tilr_proto::encode(&query), None));
-                }
-                self.clients
-                    .get_mut(&client_id)
-                    .expect("connected")
-                    .hello_pending = Some(PendingHello {
-                    ack,
-                    forwarding: false,
-                    waiting,
-                    started: Instant::now(),
-                    packets: Vec::new(),
-                    queued_bytes: 0,
-                });
-            }
-            Msg::FinalizeInput(_) => {
-                let identity = std::mem::take(
-                    &mut self
-                        .clients
-                        .get_mut(&client_id)
-                        .expect("connected")
-                        .input_identity,
-                );
-                self.input_retention.reconnect(&identity);
-                self.forget_input(&identity);
-            }
-            Msg::CreatePane(create) => {
-                if let Err(err) = self.create_pane(client_id, &create, &[], None) {
-                    self.send_error(client_id, &format!("create pane: {err:#}"));
                 }
             }
-            Msg::ListPanes(list) => {
-                let reply = self.pane_list(list.request_id);
-                self.send(client_id, server_message::Msg::PaneList(reply));
-            }
-            // The pane process hangs up its shell and exits with it.
-            Msg::ClosePane(close) => self.forward(client_id, &close.pane_id, packet, None),
-            Msg::Subscribe(Subscribe { pane_id: named }) => {
-                let Some((pane_id, pane)) = self.pane_mut(&named) else {
-                    return self.send_no_pane(client_id, &named);
-                };
-                // reconnect-subscribe:<pane>: before registering the viewer or asking for full.
-                #[cfg(feature = "failpoints")]
-                crate::fail::point_async(format!("reconnect-subscribe:{pane_id}")).await;
-                pane.subscribers.insert(client_id);
-                pane.used_at_ms = now_ms();
-                // The pane answers with a full frame, which serves the
-                // clients that lag too.
-                let _ = pane.to_pane.send((packet, None));
-                pane.full_asked = true;
-                if let Some(client) = self.clients.get_mut(&client_id) {
-                    client.subscriptions.insert(pane_id);
-                    // A delta may already be in flight before the pane handles
-                    // Subscribe. Use full-frame recovery to skip it and retain
-                    // this client's own input echoes until the full frame.
-                    client.lagging.entry(pane_id).or_insert(Lag {
-                        own_seq: 0,
-                        subscribed: true,
-                    });
-                }
-                if let Some(agent) = &mut self.agent {
-                    agent.subscribed(pane_id, client_id);
-                }
-                self.broadcast_pane_list();
-            }
-            Msg::Unsubscribe(unsubscribe) => {
-                if let Some((pane_id, pane)) = self.pane_mut(&unsubscribe.pane_id) {
-                    pane.subscribers.remove(&client_id);
-                    if let Some(client) = self.clients.get_mut(&client_id) {
-                        client.subscriptions.remove(&pane_id);
-                        client.lagging.remove(&pane_id);
-                    }
-                    if let Some(agent) = &mut self.agent {
-                        agent.unsubscribed(pane_id, client_id);
-                    }
-                }
-                self.broadcast_pane_list();
-            }
-            Msg::Resize(resize) => {
-                let Some((_, pane)) = self.pane_mut(&resize.pane_id) else {
-                    return self.send_no_pane(client_id, &resize.pane_id);
-                };
-                if input_seq == 0 {
-                    pane.cols = resize.cols.clamp(1, u32::from(u16::MAX)) as u16;
-                    pane.rows = resize.rows.clamp(1, u32::from(u16::MAX)) as u16;
-                }
-                let _ = pane.to_pane.send((packet, None));
-                self.broadcast_pane_list();
-            }
-            Msg::Key(input) => self.forward(client_id, &input.pane_id, packet, Some(received)),
-            Msg::Mouse(input) => self.forward(client_id, &input.pane_id, packet, Some(received)),
-            Msg::Paste(input) => self.forward(client_id, &input.pane_id, packet, Some(received)),
-            Msg::Raw(input) => self.forward(client_id, &input.pane_id, packet, Some(received)),
-            Msg::Scroll(input) => self.forward(client_id, &input.pane_id, packet, Some(received)),
-            Msg::ClearPane(input) => {
-                self.forward(client_id, &input.pane_id, packet, Some(received))
+            // Pane messages go to the holder of `pane`, through the client's
+            // forwarding, which every greeted client has.
+            Msg::CreatePane(_)
+            | Msg::ClosePane(_)
+            | Msg::ListPanes(_)
+            | Msg::Subscribe(_)
+            | Msg::Unsubscribe(_)
+            | Msg::Resize(_)
+            | Msg::Key(_)
+            | Msg::Mouse(_)
+            | Msg::Paste(_)
+            | Msg::Raw(_)
+            | Msg::Scroll(_)
+            | Msg::ClearPane(_)
+            | Msg::FinalizeInput(_) => {
+                tracing::debug!(client = client_id, "a pane message without forwarding");
             }
             Msg::ClipboardPut(put) => self.on_clipboard_put(client_id, put),
             Msg::Ping(ping) => {
@@ -2998,7 +2385,7 @@ impl Supervisor {
             .pane_id
             .parse::<PaneId>()
             .ok()
-            .filter(|id| self.panes.contains_key(id) || self.forwarding.known.contains(id))
+            .filter(|id| self.forwarding.known.contains(id))
             .ok_or_else(|| format!("no such pane: {}", request.pane_id))?;
         let subscribers = self.watchers(pane_id);
         let packet = tilr_proto::encode(&ServerMessage::from(server_message::Msg::HostEvent(
@@ -3035,34 +2422,13 @@ impl Supervisor {
         Ok(delivered)
     }
 
-    /// A copy the program in a pane made by OSC 52: it becomes the clipboard
-    /// and goes to the clients watching the pane. Dropped while the
-    /// clipboard is off.
-    fn on_pane_copy(&mut self, pane_id: PaneId, copy: ClipboardWrite) {
-        let Some(clipboard) = &self.clipboard else {
-            return;
-        };
-        if copy.data.len() as u64 > clipboard.max_bytes() {
-            tracing::warn!(
-                pane = %pane_id,
-                size = copy.data.len(),
-                "clipboard: a copy over the limit was dropped"
-            );
-            return;
-        }
-        if let Err(err) = clipboard.publish(&copy.mime, &copy.data) {
-            tracing::warn!(pane = %pane_id, "clipboard: store a copy: {err}");
-        }
-        self.send_copy(pane_id, copy.mime, copy.data);
-    }
-
     /// The server's `xclip` or `wl-copy` in a pane put a copy in the store:
     /// it goes to the clients watching the pane. Returns how many those are.
     fn on_shim_copy(&mut self, named: &str, copy_id: Option<u64>) -> Result<usize, String> {
         let pane_id = named
             .parse::<PaneId>()
             .ok()
-            .filter(|id| self.panes.contains_key(id) || self.forwarding.known.contains(id));
+            .filter(|id| self.forwarding.known.contains(id));
         let Some(clipboard) = &self.clipboard else {
             return Err("the clipboard is turned off on this server".into());
         };
@@ -3084,7 +2450,7 @@ impl Supervisor {
     /// copies, in chunks on its bulk lane, ending a copy still being sent to
     /// it. Returns how many clients it goes to.
     fn send_copy(&mut self, pane_id: PaneId, mime: String, data: Bytes) -> usize {
-        if !self.panes.contains_key(&pane_id) && !self.forwarding.known.contains(&pane_id) {
+        if !self.forwarding.known.contains(&pane_id) {
             return 0;
         }
         self.last_copy += 1;
@@ -3094,14 +2460,9 @@ impl Supervisor {
         self.copy_to_watchers(pane_id, transfer_id, mime, data)
     }
 
-    /// The clients watching `pane_id`, the core's subscribers and those of the
-    /// `tilr.v1` forwarding.
+    /// The clients watching `pane_id`: those the `tilr.v1` forwarding knows.
     fn watchers(&self, pane_id: PaneId) -> Vec<ClientId> {
-        let mut watchers = self.forwarding.watchers(pane_id);
-        if let Some(pane) = self.panes.get(&pane_id) {
-            watchers.extend(pane.subscribers.iter().copied());
-        }
-        watchers
+        self.forwarding.watchers(pane_id)
     }
 
     /// Send copy `transfer_id` made in `pane_id` to the clients watching it
@@ -3182,281 +2543,6 @@ impl Supervisor {
         }
     }
 
-    /// The pane a client named, with its id.
-    fn pane_mut(&mut self, named: &str) -> Option<(PaneId, &mut Pane)> {
-        let pane_id = named.parse().ok()?;
-        Some((pane_id, self.panes.get_mut(&pane_id)?))
-    }
-
-    /// Pass a client packet to the pane process as-is. `input`: it is the
-    /// client's input, read at that instant, and counted as such.
-    fn forward(&mut self, client_id: ClientId, named: &str, packet: Bytes, input: Option<Instant>) {
-        match self.pane_mut(named) {
-            Some((_, pane)) => {
-                if input.is_some() {
-                    pane.counters.input += 1;
-                    pane.counters.input_bytes += packet.len() as u64;
-                    pane.used_at_ms = now_ms();
-                }
-                let _ = pane.to_pane.send((packet, input));
-            }
-            None => self.send_no_pane(client_id, named),
-        }
-    }
-
-    /// Start a pane process for the request, `extra_env` added to the
-    /// environment of every pane (a bus profile's), inside `sandbox` when it
-    /// is given (a sandboxed profile's: handed over in a file, the pane
-    /// process's arguments name it). The client hears back once the process
-    /// reports that the shell is running, or that it could not start. An error
-    /// of the handover starts with `sandbox: `.
-    fn create_pane(
-        &mut self,
-        client_id: ClientId,
-        create: &CreatePane,
-        extra_env: &[(OsString, OsString)],
-        sandbox: Option<&crate::sandbox::Handover>,
-    ) -> Result<()> {
-        let cols = create.cols.clamp(1, u32::from(u16::MAX)) as u16;
-        let rows = create.rows.clamp(1, u32::from(u16::MAX)) as u16;
-        let pane_id = PaneId::new_v4();
-        let sandbox_args = match sandbox {
-            Some(handover) => handover
-                .write(&pane_id.to_string())
-                .map_err(anyhow::Error::msg)?
-                .to_vec(),
-            None => Vec::new(),
-        };
-        let cwd = start_dir(&create.cwd);
-        let mut env = self.pane_env.clone();
-        env.extend_from_slice(extra_env);
-        if let Some(path) = self.agent.as_mut().and_then(|agent| agent.listen(pane_id)) {
-            env.push((OsString::from(agent::SOCK_ENV), path.into_os_string()));
-        }
-        let started = start_pane_process(
-            pane_id,
-            create,
-            &cwd,
-            cols,
-            rows,
-            &sandbox_args,
-            &env,
-            self.events.clone(),
-            Arc::clone(&self.metrics),
-        );
-        let (pid, to_pane, link) = match started {
-            Ok(started) => started,
-            Err(err) => {
-                if let Some(agent) = &mut self.agent {
-                    agent.close_pane(pane_id);
-                }
-                if let Some(handover) = sandbox {
-                    crate::sandbox::remove_pane_dir(&handover.dirs.runtime, &pane_id.to_string());
-                }
-                return Err(err);
-            }
-        };
-
-        let created_at_ms = now_ms();
-        let pane = Pane {
-            command: create.command.clone(),
-            title: String::new(),
-            cwd,
-            created_at_ms,
-            used_at_ms: created_at_ms,
-            cols,
-            rows,
-            subscribers: HashSet::new(),
-            pid,
-            to_pane,
-            link,
-            counters: metrics::PaneCounters::default(),
-            full_asked: false,
-            probe_killed: false,
-        };
-        self.starting.insert(
-            pane_id,
-            Starting {
-                pane,
-                client_id,
-                request_id: create.request_id,
-            },
-        );
-        Ok(())
-    }
-
-    fn on_pane_started(&mut self, pane_id: PaneId) {
-        let Some(Starting {
-            pane,
-            client_id,
-            request_id,
-        }) = self.starting.remove(&pane_id)
-        else {
-            return;
-        };
-        tracing::info!(
-            pane = %pane_id,
-            cols = pane.cols,
-            rows = pane.rows,
-            "pane created"
-        );
-        let info = pane.info(pane_id);
-        self.panes.insert(pane_id, pane);
-        self.send(
-            client_id,
-            server_message::Msg::PaneCreated(PaneCreated {
-                pane: Some(info),
-                request_id,
-            }),
-        );
-        self.broadcast_pane_list();
-        if self.bus.observing() {
-            bus::core::pane_event(self, &bus::PaneEvent::Created { pane: pane_id });
-        }
-    }
-
-    /// Pass a pane's packet on to its subscribers. A frame (`head`) is
-    /// skipped for a client that lags behind (see [`ToClient::lagging`]): it
-    /// gets no more frames of the pane until a full one, asked of the pane
-    /// once its queue is written out, brings it the screen as it is then.
-    /// Its own input echoed in the frames it missed is carried by that one.
-    async fn on_pane_output(
-        &mut self,
-        pane_id: PaneId,
-        packet: Bytes,
-        read_at: Instant,
-        head: Option<FrameHead>,
-    ) {
-        if self.bus.observing() && self.panes.contains_key(&pane_id) {
-            bus::core::pane_output(self, &pane_id, head, &packet);
-        }
-        let Some(pane) = self.panes.get_mut(&pane_id) else {
-            return;
-        };
-        // reconnect-unwatched-output:<pane>: frame received with no viewers, before forwarding.
-        #[cfg(feature = "failpoints")]
-        if head.is_some() && pane.subscribers.is_empty() {
-            crate::fail::point_async(format!("reconnect-unwatched-output:{pane_id}")).await;
-        }
-        // What a pane process relays is its frames.
-        pane.counters.frames += 1;
-        pane.counters.frame_bytes += packet.len() as u64;
-        if head.is_some_and(|head| head.full) {
-            pane.full_asked = false;
-        }
-        let mut stuck = Vec::new();
-        let mut ask_full = false;
-        for &client_id in &pane.subscribers {
-            let Some(client) = self.clients.get_mut(&client_id) else {
-                continue;
-            };
-            let mut packet = packet.clone();
-            if let Some(head) = head {
-                let own = (head.last_input_seq >> 32 == client_id).then_some(head.last_input_seq);
-                match client.lagging.get_mut(&pane_id) {
-                    Some(lag) if !head.full => {
-                        lag.own_seq = lag.own_seq.max(own.unwrap_or(0));
-                        if lag.subscribed && client.tx.lagging() {
-                            lag.subscribed = false;
-                            client.tx.want_drained();
-                        }
-                        if !lag.subscribed {
-                            pane.counters.frames_skipped += 1;
-                        }
-                        ask_full |= client.tx.drained();
-                        continue;
-                    }
-                    Some(_) => {
-                        let lag = client.lagging.remove(&pane_id).unwrap_or_default();
-                        let seq = lag.own_seq.max(own.unwrap_or(0));
-                        if lag.own_seq != 0 && seq != head.last_input_seq {
-                            packet = with_last_input_seq(&packet, seq).unwrap_or(packet);
-                        }
-                    }
-                    None if !head.full && client.tx.lagging() => {
-                        // reconnect-client-lagging:<pane>: lag detected, before skipping this frame.
-                        #[cfg(feature = "failpoints")]
-                        crate::fail::point_async(format!("reconnect-client-lagging:{pane_id}"))
-                            .await;
-                        tracing::debug!(client = client_id, pane = %pane_id, "client lags, skipping frames");
-                        client.lagging.insert(
-                            pane_id,
-                            Lag {
-                                own_seq: own.unwrap_or(0),
-                                subscribed: false,
-                            },
-                        );
-                        client.tx.want_drained();
-                        // The writer may have emptied the lane before the
-                        // ask: then no `ClientDrained` comes, so ask now.
-                        ask_full |= client.tx.drained();
-                        pane.counters.frames_skipped += 1;
-                        continue;
-                    }
-                    None => {}
-                }
-            }
-            // reconnect-full-frame:<pane>: before enqueueing a full frame for each viewer.
-            #[cfg(feature = "failpoints")]
-            if head.is_some_and(|head| head.full) {
-                crate::fail::point_async(format!("reconnect-full-frame:{pane_id}")).await;
-            }
-            let outgoing = Outgoing::new(packet, Some(read_at));
-            if client.tx.try_send(outgoing).is_ok() {
-                pane.counters.frames_sent += 1;
-            } else {
-                stuck.push(client_id);
-            }
-        }
-        if ask_full {
-            ask_full_frame(pane_id, pane);
-        }
-        // A client that lost a diff has a corrupt screen; disconnecting it is
-        // the honest outcome.
-        for client_id in stuck {
-            self.drop_stuck(client_id);
-        }
-    }
-
-    /// A client that lagged has written out its queue: ask the panes it
-    /// skipped for a full frame.
-    fn on_client_drained(&mut self, client_id: ClientId) {
-        let Some(client) = self.clients.get(&client_id) else {
-            return;
-        };
-        for pane_id in client.lagging.keys() {
-            if let Some(pane) = self.panes.get_mut(pane_id) {
-                ask_full_frame(*pane_id, pane);
-            }
-        }
-    }
-
-    /// A pane that cannot report its applied counters must exit before Hello
-    /// can omit it. Never invent counters for a live, unresponsive pane.
-    fn close_unresponsive_hello_panes(&mut self) {
-        let expired: HashSet<_> = self
-            .clients
-            .values()
-            .filter_map(|client| client.hello_pending.as_ref())
-            .filter(|pending| pending.started.elapsed() >= HELLO_PROBE_TIMEOUT)
-            .flat_map(|pending| pending.waiting.iter().copied())
-            .collect();
-        for pane_id in expired {
-            if let Some(pane) = self.panes.get_mut(&pane_id)
-                && !pane.probe_killed
-            {
-                pane.probe_killed = true;
-                tracing::error!(pane = %pane_id, "pane process did not answer Hello probe, closing it");
-                // The reader reaps it and reports PaneLinkClosed, which releases
-                // all waiting Hellos only after the pane is actually gone.
-                // SAFETY: kill has no memory-safety preconditions.
-                unsafe {
-                    libc::kill(pane.pid as libc::pid_t, libc::SIGKILL);
-                }
-            }
-        }
-    }
-
     /// Every tick: a connection that has not said `Hello` within
     /// [`HELLO_TIMEOUT`] of its WebSocket opening is closed, whatever the
     /// client timeout, so a connection without Hello is held at most that
@@ -3477,128 +2563,11 @@ impl Supervisor {
         }
     }
 
-    /// Every tick: a lagging client whose queue is written out gets the full
-    /// frames it waits for, even if its `ClientDrained` was missed and the
-    /// pane prints nothing more. Asking twice costs nothing (`full_asked`).
-    fn ask_lagging_for_full_frames(&mut self) {
-        for client in self.clients.values() {
-            if client.lagging.is_empty() || !client.tx.drained() {
-                continue;
-            }
-            for pane_id in client.lagging.keys() {
-                if let Some(pane) = self.panes.get_mut(pane_id) {
-                    ask_full_frame(*pane_id, pane);
-                }
-            }
-        }
-    }
-
-    fn on_pane_link_closed(
-        &mut self,
-        pane_id: PaneId,
-        exit_code: Option<i32>,
-        error: Option<String>,
-    ) -> Vec<(ClientId, Vec<ReceivedPacket>)> {
-        if let Some(agent) = &mut self.agent {
-            agent.close_pane(pane_id);
-        }
-        if let Some(starting) = self.starting.remove(&pane_id) {
-            let reason = error.unwrap_or_else(|| "pane process died during startup".into());
-            // Hook of `bus-core-panes`: the reply of `pane.create`.
-            if self.bus.observing() {
-                bus::core::panes::create_failed(self, pane_id, &reason);
-            }
-            self.send_error(starting.client_id, &format!("create pane: {reason}"));
-            return Vec::new();
-        }
-        if !self.panes.contains_key(&pane_id) {
-            return Vec::new();
-        }
-        let exit_code = exit_code.unwrap_or_else(|| {
-            tracing::error!(
-                pane = %pane_id,
-                "pane process died, taking its shell with it"
-            );
-            -1
-        });
-
-        self.panes.remove(&pane_id);
-        let waiting: Vec<_> = self
-            .clients
-            .iter_mut()
-            .filter_map(|(&id, client)| {
-                client
-                    .hello_pending
-                    .as_mut()
-                    .and_then(|pending| pending.waiting.remove(&pane_id).then_some(id))
-            })
-            .collect();
-        let replay = waiting
-            .into_iter()
-            .filter_map(|id| {
-                let packets = self.finish_input_hello(id);
-                (!packets.is_empty()).then_some((id, packets))
-            })
-            .collect();
-        tracing::info!(pane = %pane_id, exit_code, "pane exited");
-        let packet = tilr_proto::encode(&ServerMessage::from(server_message::Msg::PaneExited(
-            PaneExited {
-                pane_id: pane_id.to_string(),
-                exit_code,
-            },
-        )));
-        for client in self.clients.values_mut() {
-            client.subscriptions.remove(&pane_id);
-            client.lagging.remove(&pane_id);
-            let _ = client.tx.try_send(packet.clone().into());
-        }
-        self.broadcast_pane_list();
-        if self.bus.observing() {
-            bus::core::pane_event(
-                self,
-                &bus::PaneEvent::Exited {
-                    pane: pane_id,
-                    exit_code,
-                },
-            );
-        }
-        replay
-    }
-
-    fn forget_input(&self, identity: &str) {
-        if identity.is_empty() {
-            return;
-        }
-        let command = ClientMessage {
-            input_identity: identity.to_owned(),
-            input_forget: true,
-            ..Default::default()
-        };
-        let packet = tilr_proto::encode(&command);
-        for pane in self.panes.values() {
-            let _ = pane.to_pane.send((packet.clone(), None));
-        }
-    }
-
-    fn expire_input(&mut self, now: Instant) {
-        // Tests can expire disconnected identities without waiting an hour.
-        let retention = if crate::fail::point("input-retention").is_err() {
-            Duration::ZERO
-        } else {
-            INPUT_RETENTION
-        };
-        for identity in self.input_retention.expire(now, retention) {
-            self.forget_input(&identity);
-        }
-    }
-
     /// Forget a client and end its connection, saying why.
     fn drop_client(&mut self, client_id: ClientId, why: Gone) {
         let Some(client) = self.clients.remove(&client_id) else {
             return;
         };
-        self.input_retention
-            .disconnect(client.input_identity.clone(), Instant::now());
         let (id, addr) = (client.client_id.as_str(), client.addr);
         let closing = match why {
             Gone::Disconnected => {
@@ -3669,15 +2638,6 @@ impl Supervisor {
             execs.drop_client(client_id);
         }
         bus::forward::drop_client(self, client_id);
-        let had_subscriptions = !client.subscriptions.is_empty();
-        for pane_id in client.subscriptions {
-            if let Some(pane) = self.panes.get_mut(&pane_id) {
-                pane.subscribers.remove(&client_id);
-            }
-        }
-        if had_subscriptions {
-            self.broadcast_pane_list();
-        }
     }
 
     /// Drop a client whose queue took no more: too slow, unless its
@@ -3739,81 +2699,15 @@ impl Supervisor {
         }
     }
 
-    /// The counters `/metrics` reports, panes oldest first.
+    /// The counters `/metrics` reports; the pane families are the holder's.
     fn metrics_snapshot(&self) -> metrics::Snapshot {
-        let mut panes: Vec<_> = self.panes.iter().collect();
-        panes.sort_by_key(|(id, pane)| (pane.created_at_ms, **id));
         metrics::Snapshot {
             version: crate::VERSION.into(),
             server_id: self.server_id.to_string(),
             clients: self.clients.len(),
-            panes: panes
-                .into_iter()
-                .map(|(id, pane)| metrics::PaneSnapshot {
-                    id: id.to_string(),
-                    pid: pane.pid,
-                    counters: pane.counters,
-                })
-                .collect(),
-            pane_families: !bus::forward::on(self),
-            holder: bus::forward::on(self)
-                .then(|| self.bus.broker().cloned())
-                .flatten(),
+            panes: Vec::new(),
+            holder: self.bus.broker().cloned(),
             instances: Vec::new(),
-        }
-    }
-
-    fn pane_list(&self, request_id: u64) -> PaneList {
-        let mut panes: Vec<PaneInfo> = self
-            .panes
-            .iter()
-            .map(|(&id, pane)| {
-                let mut info = pane.info(id);
-                info.viewed_by = pane
-                    .subscribers
-                    .iter()
-                    .filter_map(|id| self.clients.get(id))
-                    .map(|client| Viewer {
-                        client_id: client.client_id.clone(),
-                        client_name: client.name.clone(),
-                        address: client.addr.to_string(),
-                    })
-                    .collect();
-                info
-            })
-            .collect();
-        // Oldest first; the id only settles panes made in the same millisecond.
-        panes.sort_by(|a, b| (a.created_at_ms, &a.pane_id).cmp(&(b.created_at_ms, &b.pane_id)));
-        PaneList { panes, request_id }
-    }
-
-    /// Tell every client what panes exist now, so pickers and tab bars stay
-    /// current without polling. A client that has not said hello yet is left
-    /// out: the first thing it hears is the answer to its hello.
-    fn broadcast_pane_list(&mut self) {
-        self.broadcast_to_greeted(server_message::Msg::PaneList(self.pane_list(0)));
-        // Hook of `bus-core-panes`: `pane.created`, `pane.changed`, `pane.title`.
-        if self.bus.observing() {
-            bus::core::panes::panes_changed(self);
-        }
-    }
-
-    fn broadcast_activity(&mut self, activity: tilr_proto::PaneActivity) {
-        self.broadcast_to_greeted(server_message::Msg::PaneActivity(activity));
-    }
-
-    fn broadcast_to_greeted(&mut self, msg: server_message::Msg) {
-        let packet = tilr_proto::encode(&ServerMessage::from(msg));
-        let stuck: Vec<ClientId> = self
-            .clients
-            .iter()
-            .filter(|(_, client)| {
-                client.greeted && client.tx.try_send(packet.clone().into()).is_err()
-            })
-            .map(|(&id, _)| id)
-            .collect();
-        for client_id in stuck {
-            self.drop_stuck(client_id);
         }
     }
 
@@ -3861,479 +2755,11 @@ impl Supervisor {
         // The writer sends what is queued, then closes.
         self.drop_client(client_id, Gone::Refused);
     }
-
-    fn send_no_pane(&mut self, client_id: ClientId, named: &str) {
-        self.send_error(client_id, &format!("no such pane: {named}"));
-    }
-}
-
-impl Pane {
-    fn info(&self, pane_id: PaneId) -> PaneInfo {
-        PaneInfo {
-            pane_id: pane_id.to_string(),
-            cols: u32::from(self.cols),
-            rows: u32::from(self.rows),
-            command: self.command.clone(),
-            title: self.title.clone(),
-            cwd: self.cwd.clone(),
-            viewers: self.subscribers.len() as u32,
-            created_at_ms: self.created_at_ms,
-            used_at_ms: self.used_at_ms,
-            pid: self.pid,
-            // Filled in by `Supervisor::pane_list`, which knows the clients.
-            viewed_by: Vec::new(),
-        }
-    }
-}
-
-/// Ask the pane for a full frame, for the clients that skipped its frames,
-/// unless one is asked for already. A subscribe is what makes a pane send one.
-fn ask_full_frame(pane_id: PaneId, pane: &mut Pane) {
-    if pane.full_asked {
-        return;
-    }
-    pane.full_asked = true;
-    let ask = ClientMessage::from(Msg::Subscribe(Subscribe {
-        pane_id: pane_id.to_string(),
-    }));
-    let _ = pane.to_pane.send((tilr_proto::encode(&ask), None));
-}
-
-/// A frame packet with `Frame.last_input_seq` set to `seq`; `None` if it is
-/// not a frame.
-fn with_last_input_seq(packet: &[u8], seq: u64) -> Option<Bytes> {
-    let mut msg = tilr_proto::decode::<ServerMessage>(packet).ok()?;
-    let Some(server_message::Msg::Frame(Frame { last_input_seq, .. })) = &mut msg.msg else {
-        return None;
-    };
-    *last_input_seq = seq;
-    Some(tilr_proto::encode(&msg))
-}
-
-/// The directory a new pane starts in: the one the client asked for, or the
-/// home directory when it asked for none or for one that is not on this
-/// machine (a client on another computer may send a path of its own).
-fn start_dir(requested: &str) -> String {
-    if !requested.is_empty() && std::path::Path::new(requested).is_dir() {
-        return requested.to_owned();
-    }
-    std::env::home_dir()
-        .map(|dir| dir.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
-/// Start the pane process, which opens the pty and runs the shell, and wire
-/// it to the event loop over its stdin and stdout. Returns its pid, the
-/// sender for packets going to it, and the tasks behind both directions.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "all of it describes the new pane"
-)]
-fn start_pane_process(
-    pane_id: PaneId,
-    create: &CreatePane,
-    cwd: &str,
-    cols: u16,
-    rows: u16,
-    sandbox_args: &[OsString],
-    env: &[(OsString, OsString)],
-    events: mpsc::UnboundedSender<Event>,
-    shared_metrics: Arc<metrics::Shared>,
-) -> Result<(u32, mpsc::UnboundedSender<ToPane>, Link)> {
-    let mut cmd = Command::new(crate::exe());
-    // What `ps` shows of a pane for as long as it lives: a reload execs the
-    // pane process with these same arguments.
-    cmd.arg("pane").args(["--id", &pane_id.to_string()]);
-    if cols != DEFAULT_COLS {
-        cmd.args(["--cols", &cols.to_string()]);
-    }
-    if rows != DEFAULT_ROWS {
-        cmd.args(["--rows", &rows.to_string()]);
-    }
-    if !cwd.is_empty() {
-        cmd.args(["--cwd", cwd]);
-    }
-    // A sandboxed pane's `--sandbox <file>`: the request is in the file.
-    cmd.args(sandbox_args);
-    if !create.command.is_empty() {
-        cmd.arg("--").args(&create.command);
-    }
-    cmd.envs(env.iter().map(|(name, value)| (name, value)))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true);
-    // A session of its own, away from the terminal the server may have been
-    // started from: what goes to that terminal's process group (SIGHUP when
-    // it hangs up, SIGINT on Ctrl-C) is not the pane's business. The
-    // supervisor ends the pane by closing its stdin.
-    // SAFETY: setsid is async-signal-safe.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut child = reload::spawn_unblocked(|| cmd.spawn()).context("spawn pane process")?;
-    let pid = child.id().context("pane process pid")?;
-    // Plain pipes rather than tokio's child handles: on a reload they are
-    // handed to the next supervisor as bare descriptors.
-    let to_pane = child.stdin.take().context("pane process stdin")?;
-    let from_pane = child.stdout.take().context("pane process stdout")?;
-    let to_pane =
-        pipe::Sender::from_owned_fd(to_pane.into_owned_fd()?).context("pane process stdin")?;
-    let from_pane =
-        pipe::Receiver::from_owned_fd(from_pane.into_owned_fd()?).context("pane process stdout")?;
-
-    let detached = Detached {
-        process: pty::Process::Spawned(child),
-        from_pane,
-        unparsed: BytesMut::new(),
-    };
-    let (sender, link) = attach(pane_id, to_pane, detached, events, shared_metrics);
-    Ok((pid, sender, link))
-}
-
-/// Start the tasks that move packets to and from a pane process.
-fn attach(
-    pane_id: PaneId,
-    to_pane: pipe::Sender,
-    reader: Detached,
-    events: mpsc::UnboundedSender<Event>,
-    shared_metrics: Arc<metrics::Shared>,
-) -> (mpsc::UnboundedSender<ToPane>, Link) {
-    let (sender, outgoing) = mpsc::unbounded_channel();
-    let stop_reader = Arc::new(Notify::new());
-    let fds = (to_pane.as_raw_fd(), reader.from_pane.as_raw_fd());
-    let link = Link {
-        fds,
-        writer: tokio::spawn(write_pane(to_pane, outgoing, shared_metrics)),
-        reader: tokio::spawn(read_pane(pane_id, reader, Arc::clone(&stop_reader), events)),
-        stop_reader,
-    };
-    (sender, link)
-}
-
-/// Write queued packets to the pane process until the queue's sender is
-/// dropped, then return the pipe. `None` if the process stopped reading.
-async fn write_pane(
-    mut to_pane: pipe::Sender,
-    mut outgoing: mpsc::UnboundedReceiver<ToPane>,
-    shared_metrics: Arc<metrics::Shared>,
-) -> Option<pipe::Sender> {
-    while let Some((packet, received)) = outgoing.recv().await {
-        link::write_packet(&mut to_pane, &packet).await.ok()?;
-        if let Some(received) = received {
-            shared_metrics.route_input.observe(received.elapsed());
-        }
-    }
-    Some(to_pane)
-}
-
-/// Turn what the pane process sends into events, until it exits (`None`) or
-/// `stop` is notified, which hands back everything needed to carry on.
-async fn read_pane(
-    pane_id: PaneId,
-    reader: Detached,
-    stop: Arc<Notify>,
-    events: mpsc::UnboundedSender<Event>,
-) -> Option<Detached> {
-    let Detached {
-        mut process,
-        mut from_pane,
-        mut unparsed,
-    } = reader;
-    let mut exit_code = None;
-    let mut error = None;
-    'read: loop {
-        loop {
-            let mut packet = match link::take_packet(&mut unparsed) {
-                Ok(Some(packet)) => packet,
-                Ok(None) => break,
-                Err(_) => break 'read,
-            };
-            if packet.is_empty() {
-                continue;
-            }
-            let kind = packet.split_to(1)[0];
-            let event = match kind {
-                link::kind::RELAY => Event::PaneOutput {
-                    pane_id,
-                    packet,
-                    read_at: Instant::now(),
-                    head: None,
-                },
-                link::kind::FRAME => match FrameHead::split(packet) {
-                    Some((head, packet)) => Event::PaneOutput {
-                        pane_id,
-                        packet,
-                        read_at: Instant::now(),
-                        head: Some(head),
-                    },
-                    None => continue,
-                },
-                link::kind::STATUS => match tilr_proto::decode::<PaneStatus>(&packet) {
-                    Ok(status) => Event::PaneStatus { pane_id, status },
-                    Err(_) => continue,
-                },
-                link::kind::CLIPBOARD => match tilr_proto::decode::<ClipboardWrite>(&packet) {
-                    Ok(copy) => Event::PaneCopy { pane_id, copy },
-                    Err(_) => continue,
-                },
-                link::kind::ACTIVITY => {
-                    match tilr_proto::decode::<tilr_proto::PaneActivity>(&packet) {
-                        Ok(activity) => Event::PaneActivity { pane_id, activity },
-                        Err(_) => continue,
-                    }
-                }
-                link::kind::INPUT_ACK => {
-                    match tilr_proto::decode::<tilr_proto::PaneInputAck>(&packet) {
-                        Ok(ack) => Event::PaneInputAck { pane_id, ack },
-                        Err(_) => continue,
-                    }
-                }
-                link::kind::STARTED => Event::PaneStarted { pane_id },
-                // Hook of `bus-core-panes`: the answer to `pane.read`.
-                link::kind::TEXT => Event::Core(bus::core::panes::text_reply(pane_id, packet)),
-                link::kind::EXITED => {
-                    exit_code = tilr_proto::decode::<PaneExited>(&packet)
-                        .ok()
-                        .map(|exited| exited.exit_code);
-                    continue;
-                }
-                link::kind::FAILED => {
-                    error = tilr_proto::decode::<ProtoError>(&packet)
-                        .ok()
-                        .map(|failed| failed.message);
-                    continue;
-                }
-                _ => continue,
-            };
-            if events.send(event).is_err() {
-                return None;
-            }
-        }
-        unparsed.reserve(READ_BUF);
-        tokio::select! {
-            biased;
-            () = stop.notified() => {
-                return Some(Detached { process, from_pane, unparsed });
-            }
-            // Reading into the buffer is cancel-safe: nothing is lost if the
-            // stop wins.
-            read = from_pane.read_buf(&mut unparsed) => match read {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
-    let _ = process.wait().await;
-    let _ = events.send(Event::PaneLinkClosed {
-        pane_id,
-        exit_code,
-        error,
-    });
-    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // @spec protocol/input-delivery-identities-have-a-bounded-lifetime
-    #[test]
-    fn input_retention_expires_at_one_hour_and_reconnect_cancels_it() {
-        let now = Instant::now();
-        let mut history = InputRetention::default();
-        history.disconnect("expired".into(), now);
-        history.disconnect("reconnected".into(), now);
-        assert!(
-            history
-                .expire(
-                    now + INPUT_RETENTION - Duration::from_nanos(1),
-                    INPUT_RETENTION
-                )
-                .is_empty()
-        );
-        history.reconnect("reconnected");
-        assert_eq!(
-            history.expire(now + INPUT_RETENTION, INPUT_RETENTION),
-            ["expired"]
-        );
-        assert!(
-            history
-                .expire(now + INPUT_RETENTION * 2, INPUT_RETENTION)
-                .is_empty()
-        );
-        history.disconnect("reconnected".into(), now + INPUT_RETENTION * 2);
-        assert!(
-            history
-                .expire(
-                    now + INPUT_RETENTION * 3 - Duration::from_nanos(1),
-                    INPUT_RETENTION
-                )
-                .is_empty()
-        );
-        assert_eq!(
-            history.expire(now + INPUT_RETENTION * 3, INPUT_RETENTION),
-            ["reconnected"]
-        );
-    }
-
-    /// The fake pane lets the test supply old delta after observing Subscribe.
-    #[tokio::test]
-    async fn a_subscriber_gets_full_before_delta_and_keeps_its_own_input_echo() {
-        let (events, _) = mpsc::unbounded_channel();
-        let mut supervisor = Supervisor {
-            events,
-            listener: None,
-            local: None,
-            clients: HashMap::new(),
-            input_retention: InputRetention::default(),
-            panes: HashMap::new(),
-            starting: HashMap::new(),
-            server_id: Uuid::new_v4(),
-            update_channel: crate::update::Channel::default(),
-            token: None,
-            tunnel: cloud::Tunnel::off(),
-            clipboard: None,
-            pane_env: Vec::new(),
-            files: None,
-            host_events: false,
-            agent: None,
-            execs: None,
-            exec: false,
-            metrics: Arc::default(),
-            next_client_id: Arc::new(AtomicU64::new(3)),
-            copies: HashMap::new(),
-            last_copy: 0,
-            bus: bus::core::CoreState::default(),
-            forwarding: bus::forward::Table::default(),
-        };
-        let pane_id = PaneId::new_v4();
-        let (to_pane, mut commands) = mpsc::unbounded_channel();
-        supervisor.panes.insert(
-            pane_id,
-            Pane {
-                command: Vec::new(),
-                title: String::new(),
-                cwd: String::new(),
-                created_at_ms: 0,
-                used_at_ms: 0,
-                cols: 80,
-                rows: 24,
-                subscribers: HashSet::new(),
-                pid: 0,
-                to_pane,
-                link: Link {
-                    writer: tokio::spawn(async { None }),
-                    reader: tokio::spawn(async { None }),
-                    stop_reader: Arc::new(Notify::new()),
-                    fds: (-1, -1),
-                },
-                counters: metrics::PaneCounters::default(),
-                full_asked: false,
-                probe_killed: false,
-            },
-        );
-        let mut viewers = Vec::new();
-        for id in [1, 2] {
-            let (tx, rx) = outbox::channel();
-            let (close, _) = mpsc::unbounded_channel();
-            supervisor
-                .on_event(Event::ClientConnected {
-                    id,
-                    addr: Peer::Unix(None),
-                    local: true,
-                    tx,
-                    close,
-                })
-                .await;
-            supervisor.clients.get_mut(&id).unwrap().greeted = true;
-            viewers.push(rx);
-        }
-        let subscribe = tilr_proto::encode(&ClientMessage::from(Msg::Subscribe(Subscribe {
-            pane_id: pane_id.to_string(),
-        })));
-        let frame = async |supervisor: &mut Supervisor, full, last_input_seq| {
-            let message = ServerMessage::from(server_message::Msg::Frame(Frame {
-                pane_id: pane_id.to_string(),
-                full,
-                last_input_seq,
-                ..Default::default()
-            }));
-            supervisor
-                .on_pane_output(
-                    pane_id,
-                    tilr_proto::encode(&message),
-                    Instant::now(),
-                    Some(FrameHead {
-                        full,
-                        last_input_seq,
-                    }),
-                )
-                .await;
-        };
-        // Reads the outbox as the connection's writer does, so it drains.
-        fn frames(outbox: &mut outbox::Outbox) -> Vec<Frame> {
-            let mut frames = Vec::new();
-            while let Some(outgoing) = outbox.try_recv() {
-                let msg = tilr_proto::decode::<ServerMessage>(&outgoing.packet)
-                    .unwrap()
-                    .msg;
-                outbox.written(outgoing);
-                if let Some(server_message::Msg::Frame(frame)) = msg {
-                    frames.push(frame);
-                }
-            }
-            frames
-        }
-        supervisor
-            .on_client_packet(1, subscribe.clone(), Instant::now())
-            .await;
-        assert_eq!(commands.try_recv().unwrap().0, subscribe);
-        frame(&mut supervisor, true, 0).await;
-        assert!(frames(&mut viewers[0])[0].full);
-        // Registration precedes the pane handling Subscribe. Existing viewers
-        // still receive the old delta; the new viewer must wait for full.
-        supervisor
-            .on_client_packet(2, subscribe.clone(), Instant::now())
-            .await;
-        assert_eq!(commands.try_recv().unwrap().0, subscribe);
-        frames(&mut viewers[1]);
-        let own_seq = seq_base(2) + 7;
-        frame(&mut supervisor, false, own_seq).await;
-        assert!(
-            frames(&mut viewers[1]).is_empty(),
-            "delta arrived before full"
-        );
-        // Waiting for the first full frame is not lag, and the full frame
-        // Subscribe asked for is not asked again.
-        assert_eq!(supervisor.panes[&pane_id].counters.frames_skipped, 0);
-        assert!(commands.try_recv().is_err(), "full frame asked twice");
-        assert_eq!(frames(&mut viewers[0])[0].last_input_seq, own_seq);
-        // A repeated Subscribe preserves the own input echo already saved.
-        supervisor
-            .on_client_packet(2, subscribe.clone(), Instant::now())
-            .await;
-        frame(&mut supervisor, false, seq_base(1) + 9).await;
-        assert!(frames(&mut viewers[1]).is_empty());
-        assert!(!frames(&mut viewers[0])[0].full);
-        frame(&mut supervisor, true, seq_base(1) + 10).await;
-        let initial = frames(&mut viewers[1]);
-        assert_eq!(initial.len(), 1);
-        assert!(initial[0].full);
-        assert_eq!(initial[0].last_input_seq, own_seq);
-        assert_eq!(frames(&mut viewers[0])[0].last_input_seq, seq_base(1) + 10);
-        frame(&mut supervisor, false, seq_base(1) + 11).await;
-        for viewer in &mut viewers {
-            let following = frames(viewer);
-            assert_eq!(following.len(), 1);
-            assert!(!following[0].full);
-            assert_eq!(following[0].last_input_seq, seq_base(1) + 11);
-        }
-    }
 
     #[test]
     fn a_client_is_judged_silent_or_deaf_by_what_it_sends_and_answers() {

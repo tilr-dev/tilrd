@@ -25,12 +25,12 @@
 //!   never `impl Supervisor { … }` blocks: methods of parallel lanes share one
 //!   namespace and would collide. Only `bus/core/mod.rs` (`on_core`) is an exception.
 //! - **Matches with a catch-all.** Outside the module that owns it, a `match` on
-//!   [`core::CoreCmd`], [`core::PaneEvent`] or [`authz::AuthzRequest`] ends with
+//!   [`core::CoreCmd`] or [`authz::AuthzRequest`] ends with
 //!   `_ => …`: another lane may append a variant.
 //! - **`broker.rs` and `transport.rs`** are edited after this change only by
 //!   `bus-streams-events`, then by `bus-reload`, strictly one after the other.
 //!   Every other lane uses their public API ([`BrokerHandle`], the [`authz::Authorizer`],
-//!   [`core::Registry`], [`core::BusObserver`]) and does not open them; a hook it
+//!   [`core::Registry`]) and does not open them; a hook it
 //!   misses is asked of the change that owns the file at that time.
 
 // Remove once the lanes use the extension points and `tilr.v1` is gone (change
@@ -82,7 +82,7 @@ mod names {
         Authorizer, AuthzConfig, AuthzRequest, Denied, HelloContext, default_authorizer,
     };
     pub use super::broker::{Attached, BrokerHandle, ConnId, ConnInfo, ConnState, Ended};
-    pub use super::core::{BusObserver, Core, CoreCmd, PaneEvent, Registry, SupervisorHandle};
+    pub use super::core::{Core, CoreCmd, Registry, SupervisorHandle};
     pub use super::identity::{
         CallCtx, CancelToken, Identity, Peer, Principal, Rights, Seat, Transport,
     };

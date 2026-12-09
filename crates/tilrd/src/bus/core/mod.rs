@@ -12,16 +12,13 @@
 //! `&mut Supervisor`. Since this module lives inside `supervisor` (see `bus/mod.rs`),
 //! the supervisor's private fields and paths (create, input with acknowledgement,
 //! resize, close, frames, files, exec, clipboard) are at hand. Its own state goes in a
-//! slot of [`CoreState`] ([`CoreState::slot`], [`CoreState::slot_ref`]). What the
-//! supervisor sees happen to panes reaches the bus through [`BusObserver`]s, added
-//! with [`Registry::observe`] and called with `&Supervisor` on its task; the call
-//! sites are in `supervisor.rs` ([`pane_output`], [`pane_event`]), built only while
-//! an observer listens.
+//! slot of [`CoreState`] ([`CoreState::slot`], [`CoreState::slot_ref`]). The panes
+//! are not the core's: the holder of `pane` serves them (`panes-out-of-core`).
 //!
 //! Rules for the lanes (also in `bus/mod.rs`):
 //! - helpers are free functions in the lane's file, `fn x(s: &mut Supervisor, …)`,
 //!   not `impl Supervisor` blocks (methods of parallel lanes would collide);
-//! - a `match` on [`CoreCmd`] or [`PaneEvent`] outside this file ends with `_ => …`;
+//! - a `match` on [`CoreCmd`] outside this file ends with `_ => …`;
 //!   a lane that needs a typed command appends a variant at the end of [`CoreCmd`]
 //!   and its arm in [`Supervisor::on_core`];
 //! - `broker.rs` and `transport.rs` are not edited by the lanes of this module.
@@ -42,28 +39,19 @@ pub mod fs;
 pub mod host;
 /// The JSON mapping of the core's payloads (`bus-core-panes`).
 pub mod json;
-/// The pane rights of T7 (`bus-pane-rights`).
-pub mod pane_rights;
-/// `pane.*` (`bus-core-panes`).
-pub mod panes;
-/// `pane.profiles`, `pane.create {profile}` (`pane-profiles`).
-pub mod profiles;
 /// `server.*` (`bus-core-services`).
 pub mod server;
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
 
-use bytes::Bytes;
 use tilr_bus::BusError;
 use tokio::sync::{mpsc, oneshot};
 
 use super::broker::{self, BrokerHandle};
 use super::streams::NativeMethod;
-use crate::link::FrameHead;
-use crate::supervisor::{Event, PaneId, Supervisor};
+use crate::supervisor::{Event, Supervisor};
 
 /// What a namespace's `register` is given.
 #[derive(Clone)]
@@ -89,11 +77,10 @@ pub struct Features {
     pub exec: bool,
 }
 
-/// The native participant's methods and the supervisor's observers.
+/// The native participant's methods and what the server waits for before it takes clients.
 #[derive(Default)]
 pub struct Registry {
     methods: Vec<NativeMethod>,
-    observers: Vec<Arc<dyn BusObserver>>,
     ready: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
@@ -110,11 +97,6 @@ impl Registry {
             self.methods.remove(i);
         }
         self.methods.push(method);
-    }
-
-    /// Have the supervisor tell `observer` what happens to panes.
-    pub fn observe(&mut self, observer: Arc<dyn BusObserver>) {
-        self.observers.push(observer);
     }
 
     /// What the server waits for before its listeners take clients.
@@ -136,8 +118,8 @@ impl Registry {
         self.methods.iter()
     }
 
-    pub fn into_parts(self) -> (Vec<NativeMethod>, Vec<Arc<dyn BusObserver>>) {
-        (self.methods, self.observers)
+    pub fn into_methods(self) -> Vec<NativeMethod> {
+        self.methods
     }
 }
 
@@ -148,9 +130,6 @@ pub fn registry(core: &Core) -> Registry {
     authorize::register(&mut registry, core);
     super::control::register(&mut registry, core);
     super::acl::register(&mut registry, core);
-    panes::register(&mut registry, core);
-    profiles::register(&mut registry, core);
-    pane_rights::register(&mut registry, core);
     server::register(&mut registry, core);
     fs::register(&mut registry, core);
     exec::register(&mut registry, core);
@@ -210,53 +189,16 @@ impl SupervisorHandle {
     }
 }
 
-/// What the supervisor saw happen to a pane, for the bus.
-#[derive(Clone, Debug)]
-pub enum PaneEvent {
-    /// The pane's shell runs; the pane is listed from now on.
-    Created { pane: PaneId },
-    /// Title or working directory changed.
-    Changed { pane: PaneId },
-    /// A bell or a finished command (`PaneActivity`).
-    Activity {
-        pane: PaneId,
-        activity: tilr_proto::PaneActivity,
-    },
-    /// The pane process is gone; `exit_code` -1 when it died without telling.
-    Exited { pane: PaneId, exit_code: i32 },
-}
-
-/// Told by the supervisor, on its task, what happens to panes. Keep it short: no
-/// blocking, no waiting; queue what takes longer.
-pub trait BusObserver: Send + Sync {
-    /// A frame of `pane` (the pane process's packet, encoded and compressed once,
-    /// as `tilr.v1` subscribers get it). `supervisor` is read as it is now.
-    fn pane_output(
-        &self,
-        _supervisor: &Supervisor,
-        _pane: &PaneId,
-        _head: FrameHead,
-        _packet: &Bytes,
-    ) {
-    }
-
-    /// Something happened to a pane; `supervisor` holds the pane's state after it
-    /// (gone for `Exited`).
-    fn pane_event(&self, _supervisor: &Supervisor, _event: &PaneEvent) {}
-}
-
 /// What the supervisor keeps for the bus (its field `bus`).
 #[derive(Default)]
 pub struct CoreState {
-    observers: Vec<Arc<dyn BusObserver>>,
     slots: HashMap<TypeId, Box<dyn Any + Send>>,
     broker: Option<BrokerHandle>,
 }
 
 impl CoreState {
-    pub fn new(broker: BrokerHandle, observers: Vec<Arc<dyn BusObserver>>) -> Self {
+    pub fn new(broker: BrokerHandle) -> Self {
         Self {
-            observers,
             slots: HashMap::new(),
             broker: Some(broker),
         }
@@ -276,36 +218,9 @@ impl CoreState {
             .expect("a slot holds its own type")
     }
 
-    /// A lane's slot, read-only (an observer's view); `None` before first use.
+    /// A lane's slot, read-only; `None` before first use.
     pub fn slot_ref<T: Send + 'static>(&self) -> Option<&T> {
         self.slots.get(&TypeId::of::<T>())?.downcast_ref::<T>()
-    }
-
-    /// Whether any observer listens: the call sites build nothing otherwise.
-    pub fn observing(&self) -> bool {
-        !self.observers.is_empty()
-    }
-}
-
-/// Hook: a frame of a pane (`Supervisor::on_pane_output`), for the observers.
-pub(crate) fn pane_output(
-    supervisor: &Supervisor,
-    pane: &PaneId,
-    head: Option<FrameHead>,
-    packet: &Bytes,
-) {
-    let Some(head) = head else {
-        return;
-    };
-    for observer in &supervisor.bus.observers {
-        observer.pane_output(supervisor, pane, head, packet);
-    }
-}
-
-/// Hook: something happened to a pane, for the observers.
-pub(crate) fn pane_event(supervisor: &Supervisor, event: &PaneEvent) {
-    for observer in &supervisor.bus.observers {
-        observer.pane_event(supervisor, event);
     }
 }
 
