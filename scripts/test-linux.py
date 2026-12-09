@@ -13,11 +13,11 @@ import tempfile
 def mock_docker(args):
     root = Path(os.environ["LINUX_TEST_STATE"])
     if args[0] == "build":
-        if os.environ.get("LINUX_TEST_BUILD_FAIL"):
-            return 17
-        if "--quiet" in args or "-q" in args:
-            print("sha256:fixture-image")
-        return 0
+        assert "--quiet" not in args and "-q" not in args, args
+        iidfile = Path(args[args.index("--iidfile") + 1])
+        print("Building fixture image")
+        iidfile.write_text("sha256:fixture-image\n")
+        return 17 if os.environ.get("LINUX_TEST_BUILD_FAIL") else 0
     assert args[0] == "run", args
     mounts = [args[i + 1].split(":") for i, x in enumerate(args) if x == "-v"]
     source = Path(next(a for a, b in mounts if b == "/src"))
@@ -136,7 +136,9 @@ done
                 assert [m for m in original["mounts"] if m[1].endswith("registry")] == [m for m in other["mounts"] if m[1].endswith("registry")]
                 alias = root / "alias"
                 alias.symlink_to(a, target_is_directory=True)
-                run(str(alias / "scripts/linux.sh"), env=env)
+                result = run(str(alias / "scripts/linux.sh"), env=env)
+                assert result.stdout == "", result.stdout
+                assert "Building fixture image" in result.stderr, result.stderr
                 assert invocation(a)["target"] == original["target"]
                 platform_env = dict(env, TILR_LINUX_PLATFORM="linux/amd64")
                 run(str(a / "scripts/linux.sh"), env=platform_env)
@@ -144,7 +146,7 @@ done
                 assert "--platform" in invocation(a)["args"]
                 before = (a / "invocation.json").read_text()
                 failed = subprocess.run([str(a / "scripts/linux.sh")], env=dict(env, LINUX_TEST_BUILD_FAIL="1"), capture_output=True)
-                assert failed.returncode != 0
+                assert failed.returncode == 17
                 assert (a / "invocation.json").read_text() == before
             run(str(a / "scripts/linux-build.sh"), env=env, timeout=180)
             for binary in ("tilrd", "tilr"):

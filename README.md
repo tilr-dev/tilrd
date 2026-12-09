@@ -2040,6 +2040,9 @@ scripts/linux-build.sh            # release binaries into dist/<platform>/
 TILR_LINUX_PLATFORM=linux/amd64 scripts/linux-build.sh
 ```
 
+Docker image build progress is written to standard error, leaving standard output
+for the command run in the container.
+
 Each physical worktree has its own persistent target cache, named
 `tilr-linux-target-<path hash><platform suffix>`. The hash is Git's hash-object of
 the physical absolute checkout path plus a newline; the platform suffix replaces

@@ -24,7 +24,17 @@ worktree=$(printf '%s\n' "$PWD" | git hash-object --stdin)
 target="tilr-linux-target-$worktree$suffix"
 
 # Use this build's immutable ID: another worktree may rebuild the shared tag.
-image_id=$(docker build --quiet ${platform:+--platform "$platform"} -t "$image$suffix" -f scripts/linux.Dockerfile scripts)
+image_id=$(
+    iidfile=$(mktemp "${TMPDIR:-/tmp}/tilr-linux-iid.XXXXXX")
+    trap 'rm -f "$iidfile"' EXIT
+    trap 'exit 1' HUP INT TERM
+    docker build --iidfile "$iidfile" ${platform:+--platform "$platform"} -t "$image$suffix" -f scripts/linux.Dockerfile scripts >&2
+    if [ ! -s "$iidfile" ]; then
+        echo "Docker build did not report an image ID" >&2
+        exit 1
+    fi
+    cat "$iidfile"
+)
 
 if [ "$#" -eq 0 ]; then
     set -- cargo nextest run --workspace --features tilrd/failpoints --locked
