@@ -94,11 +94,9 @@ pub fn register(registry: &mut Registry, core: &Core) {
                 {
                     return out.fail(err);
                 }
-                let args = ["update".to_owned()];
                 let program = Program {
-                    argv: [exe()].into_iter().chain(args.clone()).collect(),
-                    server_config: update_config(&args, core.config_path.as_deref())
-                        .map(Path::to_path_buf),
+                    argv: vec![exe(), "update".into()],
+                    server_config: core.config_path.clone(),
                     ..Program::default()
                 };
                 super::exec::stream_exec(core, ctx, program, out).await;
