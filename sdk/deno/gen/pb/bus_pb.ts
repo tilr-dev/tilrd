@@ -41,7 +41,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file bus.proto.
  */
 export const file_bus: GenFile = /*@__PURE__*/
-  fileDesc("CglidXMucHJvdG8SC3RpbHIuYnVzLnYxIuIECghFbnZlbG9wZRIjCgVoZWxsbxgBIAEoCzISLnRpbHIuYnVzLnYxLkhlbGxvSAASKgoJaGVsbG9fYWNrGAIgASgLMhUudGlsci5idXMudjEuSGVsbG9BY2tIABIhCgRjYWxsGAMgASgLMhEudGlsci5idXMudjEuQ2FsbEgAEiMKBXJlcGx5GAQgASgLMhIudGlsci5idXMudjEuUmVwbHlIABIlCgZjYW5jZWwYBSABKAsyEy50aWxyLmJ1cy52MS5DYW5jZWxIABIjCgVldmVudBgGIAEoCzISLnRpbHIuYnVzLnYxLkV2ZW50SAASKwoJc3Vic2NyaWJlGAcgASgLMhYudGlsci5idXMudjEuU3Vic2NyaWJlSAASLwoLdW5zdWJzY3JpYmUYCCABKAsyGC50aWxyLmJ1cy52MS5VbnN1YnNjcmliZUgAEiMKBWNodW5rGAkgASgLMhIudGlsci5idXMudjEuQ2h1bmtIABIfCgNlbmQYCiABKAsyEC50aWxyLmJ1cy52MS5FbmRIABIlCgZjcmVkaXQYCyABKAsyEy50aWxyLmJ1cy52MS5DcmVkaXRIABI6ChFjcmVkZW50aWFsX3VwZGF0ZRgMIAEoCzIdLnRpbHIuYnVzLnYxLkNyZWRlbnRpYWxVcGRhdGVIABIpCghhY3RpdmF0ZRgNIAEoCzIVLnRpbHIuYnVzLnYxLkFjdGl2YXRlSAASOAoQY29ubmVjdGlvbl9lcnJvchgOIAEoCzIcLnRpbHIuYnVzLnYxLkNvbm5lY3Rpb25FcnJvckgAQgUKA21zZyK2AQoFSGVsbG8SGAoQcHJvdG9jb2xfdmVyc2lvbhgBIAEoDRITCgtjbGllbnRfbmFtZRgCIAEoCRIRCgljbGllbnRfaWQYAyABKAkSFAoMYWNjZXNzX3Rva2VuGAQgASgJEhIKCmNyZWRlbnRpYWwYBSABKAwSFgoOaW5zdGFuY2VfdG9rZW4YBiABKAkSKQoIcHJvdmlkZXMYByADKAsyFy50aWxyLmJ1cy52MS5NZXRob2RTcGVjIoMBCgpNZXRob2RTcGVjEg4KBm1ldGhvZBgBIAEoCRIfCgRraW5kGAIgASgOMhEudGlsci5idXMudjEuS2luZBIfCgRsYW5lGAMgASgOMhEudGlsci5idXMudjEuTGFuZRIjCgZzZWxlY3QYBCABKA4yEy50aWxyLmJ1cy52MS5TZWxlY3Qi0AEKCEhlbGxvQWNrEhgKEHByb3RvY29sX3ZlcnNpb24YASABKA0SEAoIaWRlbnRpdHkYAiABKAkSFQoNY29ubmVjdGlvbl9pZBgDIAEoBBIRCgltYXhfZnJhbWUYBCABKA0SFQoNbWF4X2luX2ZsaWdodBgFIAEoDRIVCg1zdHJlYW1fd2luZG93GAYgASgNEhkKEWNvbm5lY3Rpb25fd2luZG93GAcgASgNEhIKCmNyZWRlbnRpYWwYCCABKAwSEQoJc2VydmVyX2lkGAkgASgJIrEBCgRDYWxsEgoKAmlkGAEgASgEEg4KBnRhcmdldBgCIAEoCRIOCgZtZXRob2QYAyABKAkSDwoHcGF5bG9hZBgEIAEoDBIMCgRmcm9tGAUgASgJEhAKCHRyYWNlX2lkGAYgASgJEhIKCnRpbWVvdXRfbXMYByABKA0SFAoMY29udGVudF90eXBlGAggASgJEhIKCmNyZWRlbnRpYWwYCSABKAwSDgoGd2luZG93GAogASgNImsKBVJlcGx5EgoKAmlkGAEgASgEEhEKB3BheWxvYWQYAiABKAxIABIjCgVlcnJvchgDIAEoCzISLnRpbHIuYnVzLnYxLkVycm9ySAASFAoMY29udGVudF90eXBlGAQgASgJQggKBnJlc3VsdCI+CgVDaHVuaxIKCgJpZBgBIAEoBBIPCgdwYXlsb2FkGAIgASgMEhgKEGNvbnRlbnRfZW5jb2RpbmcYAyABKAkiIgoDRW5kEgoKAmlkGAEgASgEEg8KB3BheWxvYWQYAiABKAwiIwoGQ3JlZGl0EgoKAmlkGAEgASgEEg0KBWJ5dGVzGAIgASgNIiQKBkNhbmNlbBIKCgJpZBgBIAEoBBIOCgZyZWFzb24YAiABKAkicQoFRXZlbnQSDwoHc3ViamVjdBgBIAEoCRIPCgdwYXlsb2FkGAIgASgMEhQKDGNvbnRlbnRfdHlwZRgDIAEoCRIMCgRmcm9tGAQgASgJEg0KBXNjb3BlGAUgASgJEhMKC3Njb3BlX293bmVyGAYgASgJIigKCVN1YnNjcmliZRIKCgJpZBgBIAEoBBIPCgdwYXR0ZXJuGAIgASgJIhkKC1Vuc3Vic2NyaWJlEgoKAmlkGAEgASgEIiYKEENyZWRlbnRpYWxVcGRhdGUSEgoKY3JlZGVudGlhbBgBIAEoDCIKCghBY3RpdmF0ZSIwCg9Db25uZWN0aW9uRXJyb3ISDAoEY29kZRgBIAEoCRIPCgdtZXNzYWdlGAIgASgJIiYKBUVycm9yEgwKBGNvZGUYASABKAkSDwoHbWVzc2FnZRgCIAEoCSodCgRLaW5kEgkKBVVOQVJZEAASCgoGU1RSRUFNEAEqIQoETGFuZRIPCgtJTlRFUkFDVElWRRAAEggKBEJVTEsQASoqCgZTZWxlY3QSDwoLUk9VTkRfUk9CSU4QABIPCgtMQVNUX0FDVElWRRABYgZwcm90bzM");
+  fileDesc("CglidXMucHJvdG8SC3RpbHIuYnVzLnYxIuIECghFbnZlbG9wZRIjCgVoZWxsbxgBIAEoCzISLnRpbHIuYnVzLnYxLkhlbGxvSAASKgoJaGVsbG9fYWNrGAIgASgLMhUudGlsci5idXMudjEuSGVsbG9BY2tIABIhCgRjYWxsGAMgASgLMhEudGlsci5idXMudjEuQ2FsbEgAEiMKBXJlcGx5GAQgASgLMhIudGlsci5idXMudjEuUmVwbHlIABIlCgZjYW5jZWwYBSABKAsyEy50aWxyLmJ1cy52MS5DYW5jZWxIABIjCgVldmVudBgGIAEoCzISLnRpbHIuYnVzLnYxLkV2ZW50SAASKwoJc3Vic2NyaWJlGAcgASgLMhYudGlsci5idXMudjEuU3Vic2NyaWJlSAASLwoLdW5zdWJzY3JpYmUYCCABKAsyGC50aWxyLmJ1cy52MS5VbnN1YnNjcmliZUgAEiMKBWNodW5rGAkgASgLMhIudGlsci5idXMudjEuQ2h1bmtIABIfCgNlbmQYCiABKAsyEC50aWxyLmJ1cy52MS5FbmRIABIlCgZjcmVkaXQYCyABKAsyEy50aWxyLmJ1cy52MS5DcmVkaXRIABI6ChFjcmVkZW50aWFsX3VwZGF0ZRgMIAEoCzIdLnRpbHIuYnVzLnYxLkNyZWRlbnRpYWxVcGRhdGVIABIpCghhY3RpdmF0ZRgNIAEoCzIVLnRpbHIuYnVzLnYxLkFjdGl2YXRlSAASOAoQY29ubmVjdGlvbl9lcnJvchgOIAEoCzIcLnRpbHIuYnVzLnYxLkNvbm5lY3Rpb25FcnJvckgAQgUKA21zZyK2AQoFSGVsbG8SGAoQcHJvdG9jb2xfdmVyc2lvbhgBIAEoDRITCgtjbGllbnRfbmFtZRgCIAEoCRIRCgljbGllbnRfaWQYAyABKAkSFAoMYWNjZXNzX3Rva2VuGAQgASgJEhIKCmNyZWRlbnRpYWwYBSABKAwSFgoOaW5zdGFuY2VfdG9rZW4YBiABKAkSKQoIcHJvdmlkZXMYByADKAsyFy50aWxyLmJ1cy52MS5NZXRob2RTcGVjIoMBCgpNZXRob2RTcGVjEg4KBm1ldGhvZBgBIAEoCRIfCgRraW5kGAIgASgOMhEudGlsci5idXMudjEuS2luZBIfCgRsYW5lGAMgASgOMhEudGlsci5idXMudjEuTGFuZRIjCgZzZWxlY3QYBCABKA4yEy50aWxyLmJ1cy52MS5TZWxlY3Qi0AEKCEhlbGxvQWNrEhgKEHByb3RvY29sX3ZlcnNpb24YASABKA0SEAoIaWRlbnRpdHkYAiABKAkSFQoNY29ubmVjdGlvbl9pZBgDIAEoBBIRCgltYXhfZnJhbWUYBCABKA0SFQoNbWF4X2luX2ZsaWdodBgFIAEoDRIVCg1zdHJlYW1fd2luZG93GAYgASgNEhkKEWNvbm5lY3Rpb25fd2luZG93GAcgASgNEhIKCmNyZWRlbnRpYWwYCCABKAwSEQoJc2VydmVyX2lkGAkgASgJItoBCgRDYWxsEgoKAmlkGAEgASgEEg4KBnRhcmdldBgCIAEoCRIOCgZtZXRob2QYAyABKAkSDwoHcGF5bG9hZBgEIAEoDBIMCgRmcm9tGAUgASgJEhAKCHRyYWNlX2lkGAYgASgJEhIKCnRpbWVvdXRfbXMYByABKA0SFAoMY29udGVudF90eXBlGAggASgJEhIKCmNyZWRlbnRpYWwYCSABKAwSDgoGd2luZG93GAogASgNEicKBmNhbGxlchgLIAEoCzIXLnRpbHIuYnVzLnYxLkNhbGxlckluZm8iXgoKQ2FsbGVySW5mbxIVCg1jb25uZWN0aW9uX2lkGAEgASgEEhEKCWNsaWVudF9pZBgCIAEoCRITCgtjbGllbnRfbmFtZRgDIAEoCRIRCgl0cmFuc3BvcnQYBCABKAkiawoFUmVwbHkSCgoCaWQYASABKAQSEQoHcGF5bG9hZBgCIAEoDEgAEiMKBWVycm9yGAMgASgLMhIudGlsci5idXMudjEuRXJyb3JIABIUCgxjb250ZW50X3R5cGUYBCABKAlCCAoGcmVzdWx0Ij4KBUNodW5rEgoKAmlkGAEgASgEEg8KB3BheWxvYWQYAiABKAwSGAoQY29udGVudF9lbmNvZGluZxgDIAEoCSIiCgNFbmQSCgoCaWQYASABKAQSDwoHcGF5bG9hZBgCIAEoDCIjCgZDcmVkaXQSCgoCaWQYASABKAQSDQoFYnl0ZXMYAiABKA0iJAoGQ2FuY2VsEgoKAmlkGAEgASgEEg4KBnJlYXNvbhgCIAEoCSJxCgVFdmVudBIPCgdzdWJqZWN0GAEgASgJEg8KB3BheWxvYWQYAiABKAwSFAoMY29udGVudF90eXBlGAMgASgJEgwKBGZyb20YBCABKAkSDQoFc2NvcGUYBSABKAkSEwoLc2NvcGVfb3duZXIYBiABKAkiKAoJU3Vic2NyaWJlEgoKAmlkGAEgASgEEg8KB3BhdHRlcm4YAiABKAkiGQoLVW5zdWJzY3JpYmUSCgoCaWQYASABKAQiJgoQQ3JlZGVudGlhbFVwZGF0ZRISCgpjcmVkZW50aWFsGAEgASgMIgoKCEFjdGl2YXRlIjAKD0Nvbm5lY3Rpb25FcnJvchIMCgRjb2RlGAEgASgJEg8KB21lc3NhZ2UYAiABKAkiJgoFRXJyb3ISDAoEY29kZRgBIAEoCRIPCgdtZXNzYWdlGAIgASgJKh0KBEtpbmQSCQoFVU5BUlkQABIKCgZTVFJFQU0QASohCgRMYW5lEg8KC0lOVEVSQUNUSVZFEAASCAoEQlVMSxABKioKBlNlbGVjdBIPCgtST1VORF9ST0JJThAAEg8KC0xBU1RfQUNUSVZFEAFiBnByb3RvMw");
 
 /**
  * @generated from message tilr.bus.v1.Envelope
@@ -392,6 +392,15 @@ export type Call = Message<"tilr.bus.v1.Call"> & {
    * @generated from field: uint32 window = 10;
    */
   window: number;
+
+  /**
+   * Set by the broker on a call routed to the holder of the call's namespace
+   * (bus.toml [namespaces]): who calls, as the holder needs it to serve the call.
+   * Unset on any other call; whatever a sender writes is overwritten.
+   *
+   * @generated from field: tilr.bus.v1.CallerInfo caller = 11;
+   */
+  caller?: CallerInfo | undefined;
 };
 
 /**
@@ -400,6 +409,46 @@ export type Call = Message<"tilr.bus.v1.Call"> & {
  */
 export const CallSchema: GenMessage<Call> = /*@__PURE__*/
   messageDesc(file_bus, 4);
+
+/**
+ * The caller of a call to the holder of a namespace (Call.caller).
+ *
+ * @generated from message tilr.bus.v1.CallerInfo
+ */
+export type CallerInfo = Message<"tilr.bus.v1.CallerInfo"> & {
+  /**
+   * The caller's HelloAck.connection_id: its seqs are `connection_id << 32` and up.
+   *
+   * @generated from field: uint64 connection_id = 1;
+   */
+  connectionId: bigint;
+
+  /**
+   * The caller's Hello.client_id and client_name.
+   *
+   * @generated from field: string client_id = 2;
+   */
+  clientId: string;
+
+  /**
+   * @generated from field: string client_name = 3;
+   */
+  clientName: string;
+
+  /**
+   * How the caller is connected: "unix", "tcp" or "instance".
+   *
+   * @generated from field: string transport = 4;
+   */
+  transport: string;
+};
+
+/**
+ * Describes the message tilr.bus.v1.CallerInfo.
+ * Use `create(CallerInfoSchema)` to create a new message.
+ */
+export const CallerInfoSchema: GenMessage<CallerInfo> = /*@__PURE__*/
+  messageDesc(file_bus, 5);
 
 /**
  * @generated from message tilr.bus.v1.Reply
@@ -438,7 +487,7 @@ export type Reply = Message<"tilr.bus.v1.Reply"> & {
  * Use `create(ReplySchema)` to create a new message.
  */
 export const ReplySchema: GenMessage<Reply> = /*@__PURE__*/
-  messageDesc(file_bus, 5);
+  messageDesc(file_bus, 6);
 
 /**
  * One part of a stream's answer, with the call's id.
@@ -470,7 +519,7 @@ export type Chunk = Message<"tilr.bus.v1.Chunk"> & {
  * Use `create(ChunkSchema)` to create a new message.
  */
 export const ChunkSchema: GenMessage<Chunk> = /*@__PURE__*/
-  messageDesc(file_bus, 6);
+  messageDesc(file_bus, 7);
 
 /**
  * The end of a stream, with an optional final payload.
@@ -494,7 +543,7 @@ export type End = Message<"tilr.bus.v1.End"> & {
  * Use `create(EndSchema)` to create a new message.
  */
 export const EndSchema: GenMessage<End> = /*@__PURE__*/
-  messageDesc(file_bus, 7);
+  messageDesc(file_bus, 8);
 
 /**
  * More credit for a stream, in payload bytes, from its reader.
@@ -518,7 +567,7 @@ export type Credit = Message<"tilr.bus.v1.Credit"> & {
  * Use `create(CreditSchema)` to create a new message.
  */
 export const CreditSchema: GenMessage<Credit> = /*@__PURE__*/
-  messageDesc(file_bus, 8);
+  messageDesc(file_bus, 9);
 
 /**
  * The caller no longer wants the call or stream `id` (from the caller), or the
@@ -543,7 +592,7 @@ export type Cancel = Message<"tilr.bus.v1.Cancel"> & {
  * Use `create(CancelSchema)` to create a new message.
  */
 export const CancelSchema: GenMessage<Cancel> = /*@__PURE__*/
-  messageDesc(file_bus, 9);
+  messageDesc(file_bus, 10);
 
 /**
  * @generated from message tilr.bus.v1.Event
@@ -597,7 +646,7 @@ export type Event = Message<"tilr.bus.v1.Event"> & {
  * Use `create(EventSchema)` to create a new message.
  */
 export const EventSchema: GenMessage<Event> = /*@__PURE__*/
-  messageDesc(file_bus, 10);
+  messageDesc(file_bus, 11);
 
 /**
  * Answered with an empty Reply{id}, or an error Reply.
@@ -623,7 +672,7 @@ export type Subscribe = Message<"tilr.bus.v1.Subscribe"> & {
  * Use `create(SubscribeSchema)` to create a new message.
  */
 export const SubscribeSchema: GenMessage<Subscribe> = /*@__PURE__*/
-  messageDesc(file_bus, 11);
+  messageDesc(file_bus, 12);
 
 /**
  * @generated from message tilr.bus.v1.Unsubscribe
@@ -640,7 +689,7 @@ export type Unsubscribe = Message<"tilr.bus.v1.Unsubscribe"> & {
  * Use `create(UnsubscribeSchema)` to create a new message.
  */
 export const UnsubscribeSchema: GenMessage<Unsubscribe> = /*@__PURE__*/
-  messageDesc(file_bus, 12);
+  messageDesc(file_bus, 13);
 
 /**
  * A new token for this connection: from the broker (an instance's renewal or a
@@ -660,7 +709,7 @@ export type CredentialUpdate = Message<"tilr.bus.v1.CredentialUpdate"> & {
  * Use `create(CredentialUpdateSchema)` to create a new message.
  */
 export const CredentialUpdateSchema: GenMessage<CredentialUpdate> = /*@__PURE__*/
-  messageDesc(file_bus, 13);
+  messageDesc(file_bus, 14);
 
 /**
  * This provider is now the user's active one for its LAST_ACTIVE methods.
@@ -675,7 +724,7 @@ export type Activate = Message<"tilr.bus.v1.Activate"> & {
  * Use `create(ActivateSchema)` to create a new message.
  */
 export const ActivateSchema: GenMessage<Activate> = /*@__PURE__*/
-  messageDesc(file_bus, 14);
+  messageDesc(file_bus, 15);
 
 /**
  * The connection is refused or broken at the protocol level: expected_hello,
@@ -703,7 +752,7 @@ export type ConnectionError = Message<"tilr.bus.v1.ConnectionError"> & {
  * Use `create(ConnectionErrorSchema)` to create a new message.
  */
 export const ConnectionErrorSchema: GenMessage<ConnectionError> = /*@__PURE__*/
-  messageDesc(file_bus, 15);
+  messageDesc(file_bus, 16);
 
 /**
  * @generated from message tilr.bus.v1.Error
@@ -727,7 +776,7 @@ export type Error = Message<"tilr.bus.v1.Error"> & {
  * Use `create(ErrorSchema)` to create a new message.
  */
 export const ErrorSchema: GenMessage<Error> = /*@__PURE__*/
-  messageDesc(file_bus, 16);
+  messageDesc(file_bus, 17);
 
 /**
  * @generated from enum tilr.bus.v1.Kind

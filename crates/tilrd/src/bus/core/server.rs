@@ -14,7 +14,7 @@ use tilr_bus::server::{
 };
 use tilr_bus::{BusError, methods};
 
-use super::common::{asked, json_message, queue, unary};
+use super::common::{asked, queue, unary};
 use super::json;
 use super::{Core, Registry};
 use crate::bus::authz::{AuthzRequest, ForCall};
@@ -25,26 +25,6 @@ use crate::supervisor::{
     Event, FEATURE_AGENT, FEATURE_CLIPBOARD, FEATURE_EXEC, FEATURE_FILES, FEATURE_HOST_EVENTS,
     Supervisor,
 };
-
-json_message!(InfoRequest {});
-json_message!(InfoReply {
-    server_version: string "serverVersion",
-    features: strings "features",
-    clipboard_max_bytes: u64 "clipboardMaxBytes",
-    server_id: string "serverId",
-    fs_max_bytes: u64 "fsMaxBytes",
-    update_channel: string "updateChannel",
-});
-json_message!(ReloadRequest {});
-json_message!(ReloadReply {});
-json_message!(UpdateRequest {});
-json_message!(CommandRequest {
-    argv: strings "argv",
-    cwd: string "cwd",
-    env: strings "env",
-    stdin: bool "stdin",
-    timeout_ms: u32 "timeoutMs",
-});
 
 // ---------------------------------------------------------------------------
 // server.*

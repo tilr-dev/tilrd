@@ -15,6 +15,8 @@ syntax = "proto3";
 //   bus.revoke         RevokeRequest        -> RevokeReply         control "revoke"
 //   bus.rotate_key     RotateKeyRequest     -> RotateKeyReply      control "rotate_key"
 //   bus.authorize      AuthorizeRequest     -> AuthorizeReply      the holder of a namespace
+//
+// Event: bus.connection_ended  ConnectionEnded  a connection to the broker ended
 
 package tilr.bus.v1;
 
@@ -210,3 +212,9 @@ message PaneAccessCheck {
 
 // Allowed.
 message AuthorizeReply {}
+
+// The event bus.connection_ended: the connection `connection_id` ended. The holder
+// of a namespace forgets what it kept for that caller (Call.caller).
+message ConnectionEnded {
+  uint64 connection_id = 1;
+}

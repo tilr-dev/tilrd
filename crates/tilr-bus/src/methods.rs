@@ -136,6 +136,8 @@ pub mod events {
     pub const PANE_COMMAND_FINISHED: &str = "pane.command_finished";
     pub const PANE_COPIED: &str = "pane.copied";
     pub const PANE_EXITED: &str = "pane.exited";
+    /// A connection to the broker ended (`tilr.bus.v1.ConnectionEnded`); no scope.
+    pub const BUS_CONNECTION_ENDED: &str = "bus.connection_ended";
     /// Prefix of `fs.changed.<watch_id>`.
     pub const FS_CHANGED_PREFIX: &str = "fs.changed.";
 

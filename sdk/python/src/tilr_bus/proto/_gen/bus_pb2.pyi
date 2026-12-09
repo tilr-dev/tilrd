@@ -113,7 +113,7 @@ class HelloAck(_message.Message):
     def __init__(self, protocol_version: _Optional[int] = ..., identity: _Optional[str] = ..., connection_id: _Optional[int] = ..., max_frame: _Optional[int] = ..., max_in_flight: _Optional[int] = ..., stream_window: _Optional[int] = ..., connection_window: _Optional[int] = ..., credential: _Optional[bytes] = ..., server_id: _Optional[str] = ...) -> None: ...
 
 class Call(_message.Message):
-    __slots__ = ("id", "target", "method", "payload", "trace_id", "timeout_ms", "content_type", "credential", "window")
+    __slots__ = ("id", "target", "method", "payload", "trace_id", "timeout_ms", "content_type", "credential", "window", "caller")
     ID_FIELD_NUMBER: _ClassVar[int]
     TARGET_FIELD_NUMBER: _ClassVar[int]
     METHOD_FIELD_NUMBER: _ClassVar[int]
@@ -124,6 +124,7 @@ class Call(_message.Message):
     CONTENT_TYPE_FIELD_NUMBER: _ClassVar[int]
     CREDENTIAL_FIELD_NUMBER: _ClassVar[int]
     WINDOW_FIELD_NUMBER: _ClassVar[int]
+    CALLER_FIELD_NUMBER: _ClassVar[int]
     id: int
     target: str
     method: str
@@ -133,7 +134,20 @@ class Call(_message.Message):
     content_type: str
     credential: bytes
     window: int
-    def __init__(self, id: _Optional[int] = ..., target: _Optional[str] = ..., method: _Optional[str] = ..., payload: _Optional[bytes] = ..., trace_id: _Optional[str] = ..., timeout_ms: _Optional[int] = ..., content_type: _Optional[str] = ..., credential: _Optional[bytes] = ..., window: _Optional[int] = ..., **kwargs) -> None: ...
+    caller: CallerInfo
+    def __init__(self, id: _Optional[int] = ..., target: _Optional[str] = ..., method: _Optional[str] = ..., payload: _Optional[bytes] = ..., trace_id: _Optional[str] = ..., timeout_ms: _Optional[int] = ..., content_type: _Optional[str] = ..., credential: _Optional[bytes] = ..., window: _Optional[int] = ..., caller: _Optional[_Union[CallerInfo, _Mapping]] = ..., **kwargs) -> None: ...
+
+class CallerInfo(_message.Message):
+    __slots__ = ("connection_id", "client_id", "client_name", "transport")
+    CONNECTION_ID_FIELD_NUMBER: _ClassVar[int]
+    CLIENT_ID_FIELD_NUMBER: _ClassVar[int]
+    CLIENT_NAME_FIELD_NUMBER: _ClassVar[int]
+    TRANSPORT_FIELD_NUMBER: _ClassVar[int]
+    connection_id: int
+    client_id: str
+    client_name: str
+    transport: str
+    def __init__(self, connection_id: _Optional[int] = ..., client_id: _Optional[str] = ..., client_name: _Optional[str] = ..., transport: _Optional[str] = ...) -> None: ...
 
 class Reply(_message.Message):
     __slots__ = ("id", "payload", "error", "content_type")

@@ -2031,8 +2031,12 @@ name = "tilrd-common"
 version = "0.2.1"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
+ "bytes",
  "libc",
  "prost",
+ "serde_json",
+ "tilr-bus",
  "tilr-proto",
  "tokio",
  "tracing",

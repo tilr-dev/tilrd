@@ -224,6 +224,12 @@ mod tests {
                 content_type: "application/octet-stream".into(),
                 credential: Bytes::from_static(b"c"),
                 window: 65536,
+                caller: Some(crate::bus::CallerInfo {
+                    connection_id: 7,
+                    client_id: "c".into(),
+                    client_name: "n".into(),
+                    transport: "unix".into(),
+                }),
             })),
             env(Msg::Reply(Reply {
                 id: 1,

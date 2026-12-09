@@ -254,3 +254,9 @@ class PaneAccessCheck(_message.Message):
 class AuthorizeReply(_message.Message):
     __slots__ = ()
     def __init__(self) -> None: ...
+
+class ConnectionEnded(_message.Message):
+    __slots__ = ("connection_id",)
+    CONNECTION_ID_FIELD_NUMBER: _ClassVar[int]
+    connection_id: int
+    def __init__(self, connection_id: _Optional[int] = ...) -> None: ...

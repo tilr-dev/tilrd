@@ -526,6 +526,9 @@ pub struct Request {
     pub credential: Bytes,
     /// For a stream: the caller's initial window.
     pub window: u32,
+    /// Who calls, as the broker tells the holder of the call's namespace
+    /// (`Call.caller`); `None` on any other call.
+    pub caller: Option<wire::CallerInfo>,
     bus: Bus,
     close_after_reply: Arc<AtomicBool>,
 }
@@ -645,6 +648,26 @@ impl StreamWriter {
     /// Payload bytes this provider may send now.
     pub fn credit(&self) -> u64 {
         self.gate.available()
+    }
+
+    /// Wait until the reader's credit is at least `bytes` (a latest-wins provider that
+    /// skipped a chunk waits for room for it); `cancelled` once the stream ended.
+    pub async fn wait_credit(&self, bytes: u64) -> Result<(), BusError> {
+        loop {
+            let notified = self.gate.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let state = lock(&self.gate.state);
+                if state.1 {
+                    return Err(BusError::new(codes::CANCELLED, "the stream has ended"));
+                }
+                if state.0 >= bytes {
+                    return Ok(());
+                }
+            }
+            notified.await;
+        }
     }
 
     /// Send a chunk once the reader's credit allows it.
@@ -1160,7 +1183,31 @@ pub struct ConnectOptions {
     /// Told `reloading`, say `Hello` again on the same connection and subscribe again
     /// (an instance of `bus.toml` across a reload of the server).
     pub resume_on_reload: bool,
+    /// Run when told `reloading`, before `Hello` is said again (with
+    /// [`resume_on_reload`](Self::resume_on_reload)): a participant that replaces its
+    /// own process there (an exec) never returns from it.
+    pub on_reloading: Option<ReloadingHook>,
     provides: Vec<(MethodSpec, Handler)>,
+}
+
+/// What [`ConnectOptions::on_reloading`] runs.
+#[derive(Clone)]
+pub struct ReloadingHook(Arc<dyn Fn() -> BoxFuture<()> + Send + Sync>);
+
+impl ReloadingHook {
+    pub fn new<F, Fut>(hook: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        Self(Arc::new(move || Box::pin(hook())))
+    }
+}
+
+impl std::fmt::Debug for ReloadingHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReloadingHook")
+    }
 }
 
 impl Default for ConnectOptions {
@@ -1176,6 +1223,7 @@ impl ConnectOptions {
             client_id: String::new(),
             handshake_timeout: HANDSHAKE_TIMEOUT,
             resume_on_reload: false,
+            on_reloading: None,
             provides: Vec::new(),
         }
     }
@@ -1187,6 +1235,12 @@ impl ConnectOptions {
     /// keeps across its exec; anything else is closed by a reload all the same.
     pub fn resume_on_reload(mut self, resume: bool) -> Self {
         self.resume_on_reload = resume;
+        self
+    }
+
+    /// Run `hook` when told `reloading`, before `Hello` is said again.
+    pub fn on_reloading(mut self, hook: ReloadingHook) -> Self {
+        self.on_reloading = Some(hook);
         self
     }
 
@@ -1233,6 +1287,8 @@ impl Drop for Handle {
 
 enum Outgoing {
     Frame(Bytes, Option<OwnedSemaphorePermit>),
+    /// Answered once everything queued before it is written.
+    Flush(oneshot::Sender<()>),
     Close,
 }
 
@@ -1285,6 +1341,7 @@ struct Inner {
     closed: watch::Sender<Option<CloseInfo>>,
     /// The `Hello` said again after `reloading` (`ConnectOptions::resume_on_reload`).
     resume: Option<wire::Hello>,
+    on_reloading: Option<ReloadingHook>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1351,7 +1408,7 @@ impl Inner {
 
     /// Told `reloading`: fail the calls in flight with `error`, stop the handlers
     /// running, and say `Hello` again; [`resumed`](Self::resumed) finishes it.
-    fn resume_after_reload(&self, error: BusError) {
+    fn resume_after_reload(self: &Arc<Self>, error: BusError) {
         let Some(hello) = self.resume.clone() else {
             return;
         };
@@ -1380,7 +1437,16 @@ impl Inner {
         }
         // Queued behind what was sent before, which the server skips: everything
         // after it reaches the server greeted again.
-        self.send_now(Msg::Hello(hello));
+        match self.on_reloading.clone() {
+            None => self.send_now(Msg::Hello(hello)),
+            Some(ReloadingHook(hook)) => {
+                let inner = Arc::clone(self);
+                tokio::spawn(async move {
+                    hook().await;
+                    inner.send_now(Msg::Hello(hello));
+                });
+            }
+        }
     }
 
     /// The `HelloAck` of a `Hello` said again: subscribe again (the replies, to ids
@@ -1495,6 +1561,7 @@ impl Bus {
             credential: Mutex::new(credential),
             closed: watch::channel(None).0,
             resume: options.resume_on_reload.then_some(hello),
+            on_reloading: options.on_reloading,
         });
         tokio::spawn(write_loop(writer, out_rx, Arc::downgrade(&inner)));
         // The reader starts once the handle exists: a Call that came in the same
@@ -1680,6 +1747,7 @@ impl Bus {
                     .map(|credential| credential.0)
                     .unwrap_or_default(),
                 window: 0,
+                caller: None,
             }))
             .await;
         if let Err(error) = sent {
@@ -1785,6 +1853,7 @@ impl Bus {
                     .map(|credential| credential.0)
                     .unwrap_or_default(),
                 window,
+                caller: None,
             }))
             .await;
         if let Err(error) = sent {
@@ -1794,6 +1863,17 @@ impl Bus {
             return Err(error);
         }
         Ok(stream)
+    }
+
+    /// Wait until everything sent on this connection so far is written to its socket
+    /// (a participant about to hand its descriptor to another process).
+    pub async fn flush(&self) -> Result<(), BusError> {
+        let (done, written) = oneshot::channel();
+        self.inner()
+            .out
+            .send(Outgoing::Flush(done))
+            .map_err(|_| self.inner().closed_error())?;
+        written.await.map_err(|_| self.inner().closed_error())
     }
 
     /// Emit an event (at most once, to the subscribers connected now).
@@ -2132,6 +2212,9 @@ async fn write_loop(
                     return;
                 }
             }
+            Outgoing::Flush(done) => {
+                let _ = done.send(());
+            }
             Outgoing::Close => break,
         }
     }
@@ -2326,6 +2409,7 @@ fn on_call(inner: &Arc<Inner>, handle: &Weak<Handle>, call: wire::Call) {
             .then(|| Instant::now() + Duration::from_millis(u64::from(call.timeout_ms))),
         credential: call.credential,
         window,
+        caller: call.caller,
         bus: bus.clone(),
         close_after_reply: Arc::new(AtomicBool::new(false)),
     };
@@ -2346,44 +2430,60 @@ fn on_call(inner: &Arc<Inner>, handle: &Weak<Handle>, call: wire::Call) {
         );
     }
     let task_bus = bus.clone();
+    // The handler's synchronous part runs here, in the order the calls arrived, so a
+    // provider that queues work there keeps the order of a connection's calls (B5);
+    // its future runs as a task of its own.
+    let run: Pin<Box<dyn Future<Output = Msg> + Send>> = match handler {
+        Handler::Unary(handler) => {
+            match std::panic::catch_unwind(AssertUnwindSafe(|| handler(request))) {
+                Ok(future) => Box::pin(async move {
+                    match AssertUnwindSafe(future).catch_unwind().await {
+                        Ok(Ok(reply)) => Msg::Reply(wire::Reply {
+                            id,
+                            result: Some(wire::reply::Result::Payload(reply.payload)),
+                            content_type: reply.content_type,
+                        }),
+                        Ok(Err(error)) => error_reply(id, error),
+                        Err(panic) => {
+                            error_reply(id, BusError::handler_error(panic_message(panic)))
+                        }
+                    }
+                }),
+                Err(panic) => {
+                    let reply = error_reply(id, BusError::handler_error(panic_message(panic)));
+                    Box::pin(async move { reply })
+                }
+            }
+        }
+        Handler::Stream(handler) => {
+            let writer = StreamWriter {
+                bus: task_bus.clone(),
+                id,
+                gate: gate.expect("a stream has a gate"),
+                window,
+            };
+            match std::panic::catch_unwind(AssertUnwindSafe(|| handler(request, writer))) {
+                Ok(future) => Box::pin(async move {
+                    match AssertUnwindSafe(future).catch_unwind().await {
+                        Ok(Ok(end)) => Msg::End(wire::End {
+                            id,
+                            payload: end.unwrap_or_default(),
+                        }),
+                        Ok(Err(error)) => error_reply(id, error),
+                        Err(panic) => {
+                            error_reply(id, BusError::handler_error(panic_message(panic)))
+                        }
+                    }
+                }),
+                Err(panic) => {
+                    let reply = error_reply(id, BusError::handler_error(panic_message(panic)));
+                    Box::pin(async move { reply })
+                }
+            }
+        }
+    };
     let task = tokio::spawn(async move {
-        let outcome = match handler {
-            Handler::Unary(handler) => {
-                // The whole call, so a handler that panics before returning its
-                // future is caught too.
-                match AssertUnwindSafe(async move { handler(request).await })
-                    .catch_unwind()
-                    .await
-                {
-                    Ok(Ok(reply)) => Msg::Reply(wire::Reply {
-                        id,
-                        result: Some(wire::reply::Result::Payload(reply.payload)),
-                        content_type: reply.content_type,
-                    }),
-                    Ok(Err(error)) => error_reply(id, error),
-                    Err(panic) => error_reply(id, BusError::handler_error(panic_message(panic))),
-                }
-            }
-            Handler::Stream(handler) => {
-                let writer = StreamWriter {
-                    bus: task_bus.clone(),
-                    id,
-                    gate: gate.expect("a stream has a gate"),
-                    window,
-                };
-                match AssertUnwindSafe(async move { handler(request, writer).await })
-                    .catch_unwind()
-                    .await
-                {
-                    Ok(Ok(end)) => Msg::End(wire::End {
-                        id,
-                        payload: end.unwrap_or_default(),
-                    }),
-                    Ok(Err(error)) => error_reply(id, error),
-                    Err(panic) => error_reply(id, BusError::handler_error(panic_message(panic))),
-                }
-            }
-        };
+        let outcome = run.await;
         let inner = task_bus.inner();
         // A call cancelled meanwhile gets no answer.
         let answer = lock(&inner.state).served.remove(&id).is_some();

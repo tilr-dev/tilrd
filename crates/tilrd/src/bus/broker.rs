@@ -816,6 +816,21 @@ fn wire_to_result(reply: WireReply) -> Result<Reply, BusError> {
     }
 }
 
+/// What the holder of a namespace is told of a call's caller (`Call.caller`).
+fn caller_info(principal: &Principal) -> tilr_bus::bus::CallerInfo {
+    tilr_bus::bus::CallerInfo {
+        connection_id: principal.connection_id,
+        client_id: principal.client_id.clone(),
+        client_name: principal.client_name.clone(),
+        transport: match principal.transport {
+            Transport::UnixSocket => "unix",
+            Transport::Tcp => "tcp",
+            Transport::InstanceFd | Transport::InstanceSocket => "instance",
+        }
+        .into(),
+    }
+}
+
 fn kind_of(spec: &MethodSpec) -> Kind {
     Kind::try_from(spec.kind).unwrap_or(Kind::Unary)
 }
@@ -1298,6 +1313,14 @@ impl BrokerHandle {
             out.send(msg, Lane::Interactive);
         }
         ConnState::end(&state, "disconnected", None);
+        // The holder of a namespace forgets what it kept for this caller.
+        self.emit(
+            Identity::Tilrd,
+            tilr_bus::methods::events::BUS_CONNECTION_ENDED,
+            prost::Message::encode_to_vec(&tilr_bus::bus::ConnectionEnded { connection_id: id })
+                .into(),
+            None,
+        );
         Some(out)
     }
 
@@ -1869,6 +1892,9 @@ impl BrokerHandle {
                 );
                 let callee_out = callee_conn.out.clone();
                 let callee_identity = callee_conn.identity.clone();
+                // The holder of the call's namespace is told who calls (D5).
+                let caller = (st.holder(&call.method) == Some(callee_identity.as_str()))
+                    .then(|| caller_info(principal));
                 if let Some((key, _)) = timer {
                     self.arm(key);
                 }
@@ -1883,6 +1909,7 @@ impl BrokerHandle {
                         timeout_ms: timeout_ms.unwrap_or(0),
                         window: forwarded_window
                             .map_or(call.window, |window| u32::try_from(window).unwrap_or(0)),
+                        caller,
                         ..call
                     },
                 })
@@ -3014,6 +3041,7 @@ impl BrokerHandle {
                     content_type: options.content_type.unwrap_or_default(),
                     credential: Bytes::new(),
                     window: 0,
+                    caller: None,
                 },
             )
         };

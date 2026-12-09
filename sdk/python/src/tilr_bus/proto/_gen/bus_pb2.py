@@ -24,19 +24,19 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\tbus.proto\x12\x0btilr.bus.v1\"\xe2\x04\n\x08\x45nvelope\x12#\n\x05hello\x18\x01 \x01(\x0b\x32\x12.tilr.bus.v1.HelloH\x00\x12*\n\thello_ack\x18\x02 \x01(\x0b\x32\x15.tilr.bus.v1.HelloAckH\x00\x12!\n\x04\x63\x61ll\x18\x03 \x01(\x0b\x32\x11.tilr.bus.v1.CallH\x00\x12#\n\x05reply\x18\x04 \x01(\x0b\x32\x12.tilr.bus.v1.ReplyH\x00\x12%\n\x06\x63\x61ncel\x18\x05 \x01(\x0b\x32\x13.tilr.bus.v1.CancelH\x00\x12#\n\x05\x65vent\x18\x06 \x01(\x0b\x32\x12.tilr.bus.v1.EventH\x00\x12+\n\tsubscribe\x18\x07 \x01(\x0b\x32\x16.tilr.bus.v1.SubscribeH\x00\x12/\n\x0bunsubscribe\x18\x08 \x01(\x0b\x32\x18.tilr.bus.v1.UnsubscribeH\x00\x12#\n\x05\x63hunk\x18\t \x01(\x0b\x32\x12.tilr.bus.v1.ChunkH\x00\x12\x1f\n\x03\x65nd\x18\n \x01(\x0b\x32\x10.tilr.bus.v1.EndH\x00\x12%\n\x06\x63redit\x18\x0b \x01(\x0b\x32\x13.tilr.bus.v1.CreditH\x00\x12:\n\x11\x63redential_update\x18\x0c \x01(\x0b\x32\x1d.tilr.bus.v1.CredentialUpdateH\x00\x12)\n\x08\x61\x63tivate\x18\r \x01(\x0b\x32\x15.tilr.bus.v1.ActivateH\x00\x12\x38\n\x10\x63onnection_error\x18\x0e \x01(\x0b\x32\x1c.tilr.bus.v1.ConnectionErrorH\x00\x42\x05\n\x03msg\"\xb6\x01\n\x05Hello\x12\x18\n\x10protocol_version\x18\x01 \x01(\r\x12\x13\n\x0b\x63lient_name\x18\x02 \x01(\t\x12\x11\n\tclient_id\x18\x03 \x01(\t\x12\x14\n\x0c\x61\x63\x63\x65ss_token\x18\x04 \x01(\t\x12\x12\n\ncredential\x18\x05 \x01(\x0c\x12\x16\n\x0einstance_token\x18\x06 \x01(\t\x12)\n\x08provides\x18\x07 \x03(\x0b\x32\x17.tilr.bus.v1.MethodSpec\"\x83\x01\n\nMethodSpec\x12\x0e\n\x06method\x18\x01 \x01(\t\x12\x1f\n\x04kind\x18\x02 \x01(\x0e\x32\x11.tilr.bus.v1.Kind\x12\x1f\n\x04lane\x18\x03 \x01(\x0e\x32\x11.tilr.bus.v1.Lane\x12#\n\x06select\x18\x04 \x01(\x0e\x32\x13.tilr.bus.v1.Select\"\xd0\x01\n\x08HelloAck\x12\x18\n\x10protocol_version\x18\x01 \x01(\r\x12\x10\n\x08identity\x18\x02 \x01(\t\x12\x15\n\rconnection_id\x18\x03 \x01(\x04\x12\x11\n\tmax_frame\x18\x04 \x01(\r\x12\x15\n\rmax_in_flight\x18\x05 \x01(\r\x12\x15\n\rstream_window\x18\x06 \x01(\r\x12\x19\n\x11\x63onnection_window\x18\x07 \x01(\r\x12\x12\n\ncredential\x18\x08 \x01(\x0c\x12\x11\n\tserver_id\x18\t \x01(\t\"\xb1\x01\n\x04\x43\x61ll\x12\n\n\x02id\x18\x01 \x01(\x04\x12\x0e\n\x06target\x18\x02 \x01(\t\x12\x0e\n\x06method\x18\x03 \x01(\t\x12\x0f\n\x07payload\x18\x04 \x01(\x0c\x12\x0c\n\x04\x66rom\x18\x05 \x01(\t\x12\x10\n\x08trace_id\x18\x06 \x01(\t\x12\x12\n\ntimeout_ms\x18\x07 \x01(\r\x12\x14\n\x0c\x63ontent_type\x18\x08 \x01(\t\x12\x12\n\ncredential\x18\t \x01(\x0c\x12\x0e\n\x06window\x18\n \x01(\r\"k\n\x05Reply\x12\n\n\x02id\x18\x01 \x01(\x04\x12\x11\n\x07payload\x18\x02 \x01(\x0cH\x00\x12#\n\x05\x65rror\x18\x03 \x01(\x0b\x32\x12.tilr.bus.v1.ErrorH\x00\x12\x14\n\x0c\x63ontent_type\x18\x04 \x01(\tB\x08\n\x06result\">\n\x05\x43hunk\x12\n\n\x02id\x18\x01 \x01(\x04\x12\x0f\n\x07payload\x18\x02 \x01(\x0c\x12\x18\n\x10\x63ontent_encoding\x18\x03 \x01(\t\"\"\n\x03\x45nd\x12\n\n\x02id\x18\x01 \x01(\x04\x12\x0f\n\x07payload\x18\x02 \x01(\x0c\"#\n\x06\x43redit\x12\n\n\x02id\x18\x01 \x01(\x04\x12\r\n\x05\x62ytes\x18\x02 \x01(\r\"$\n\x06\x43\x61ncel\x12\n\n\x02id\x18\x01 \x01(\x04\x12\x0e\n\x06reason\x18\x02 \x01(\t\"q\n\x05\x45vent\x12\x0f\n\x07subject\x18\x01 \x01(\t\x12\x0f\n\x07payload\x18\x02 \x01(\x0c\x12\x14\n\x0c\x63ontent_type\x18\x03 \x01(\t\x12\x0c\n\x04\x66rom\x18\x04 \x01(\t\x12\r\n\x05scope\x18\x05 \x01(\t\x12\x13\n\x0bscope_owner\x18\x06 \x01(\t\"(\n\tSubscribe\x12\n\n\x02id\x18\x01 \x01(\x04\x12\x0f\n\x07pattern\x18\x02 \x01(\t\"\x19\n\x0bUnsubscribe\x12\n\n\x02id\x18\x01 \x01(\x04\"&\n\x10\x43redentialUpdate\x12\x12\n\ncredential\x18\x01 \x01(\x0c\"\n\n\x08\x41\x63tivate\"0\n\x0f\x43onnectionError\x12\x0c\n\x04\x63ode\x18\x01 \x01(\t\x12\x0f\n\x07message\x18\x02 \x01(\t\"&\n\x05\x45rror\x12\x0c\n\x04\x63ode\x18\x01 \x01(\t\x12\x0f\n\x07message\x18\x02 \x01(\t*\x1d\n\x04Kind\x12\t\n\x05UNARY\x10\x00\x12\n\n\x06STREAM\x10\x01*!\n\x04Lane\x12\x0f\n\x0bINTERACTIVE\x10\x00\x12\x08\n\x04\x42ULK\x10\x01**\n\x06Select\x12\x0f\n\x0bROUND_ROBIN\x10\x00\x12\x0f\n\x0bLAST_ACTIVE\x10\x01\x62\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\tbus.proto\x12\x0btilr.bus.v1\"\xe2\x04\n\x08\x45nvelope\x12#\n\x05hello\x18\x01 \x01(\x0b\x32\x12.tilr.bus.v1.HelloH\x00\x12*\n\thello_ack\x18\x02 \x01(\x0b\x32\x15.tilr.bus.v1.HelloAckH\x00\x12!\n\x04\x63\x61ll\x18\x03 \x01(\x0b\x32\x11.tilr.bus.v1.CallH\x00\x12#\n\x05reply\x18\x04 \x01(\x0b\x32\x12.tilr.bus.v1.ReplyH\x00\x12%\n\x06\x63\x61ncel\x18\x05 \x01(\x0b\x32\x13.tilr.bus.v1.CancelH\x00\x12#\n\x05\x65vent\x18\x06 \x01(\x0b\x32\x12.tilr.bus.v1.EventH\x00\x12+\n\tsubscribe\x18\x07 \x01(\x0b\x32\x16.tilr.bus.v1.SubscribeH\x00\x12/\n\x0bunsubscribe\x18\x08 \x01(\x0b\x32\x18.tilr.bus.v1.UnsubscribeH\x00\x12#\n\x05\x63hunk\x18\t \x01(\x0b\x32\x12.tilr.bus.v1.ChunkH\x00\x12\x1f\n\x03\x65nd\x18\n \x01(\x0b\x32\x10.tilr.bus.v1.EndH\x00\x12%\n\x06\x63redit\x18\x0b \x01(\x0b\x32\x13.tilr.bus.v1.CreditH\x00\x12:\n\x11\x63redential_update\x18\x0c \x01(\x0b\x32\x1d.tilr.bus.v1.CredentialUpdateH\x00\x12)\n\x08\x61\x63tivate\x18\r \x01(\x0b\x32\x15.tilr.bus.v1.ActivateH\x00\x12\x38\n\x10\x63onnection_error\x18\x0e \x01(\x0b\x32\x1c.tilr.bus.v1.ConnectionErrorH\x00\x42\x05\n\x03msg\"\xb6\x01\n\x05Hello\x12\x18\n\x10protocol_version\x18\x01 \x01(\r\x12\x13\n\x0b\x63lient_name\x18\x02 \x01(\t\x12\x11\n\tclient_id\x18\x03 \x01(\t\x12\x14\n\x0c\x61\x63\x63\x65ss_token\x18\x04 \x01(\t\x12\x12\n\ncredential\x18\x05 \x01(\x0c\x12\x16\n\x0einstance_token\x18\x06 \x01(\t\x12)\n\x08provides\x18\x07 \x03(\x0b\x32\x17.tilr.bus.v1.MethodSpec\"\x83\x01\n\nMethodSpec\x12\x0e\n\x06method\x18\x01 \x01(\t\x12\x1f\n\x04kind\x18\x02 \x01(\x0e\x32\x11.tilr.bus.v1.Kind\x12\x1f\n\x04lane\x18\x03 \x01(\x0e\x32\x11.tilr.bus.v1.Lane\x12#\n\x06select\x18\x04 \x01(\x0e\x32\x13.tilr.bus.v1.Select\"\xd0\x01\n\x08HelloAck\x12\x18\n\x10protocol_version\x18\x01 \x01(\r\x12\x10\n\x08identity\x18\x02 \x01(\t\x12\x15\n\rconnection_id\x18\x03 \x01(\x04\x12\x11\n\tmax_frame\x18\x04 \x01(\r\x12\x15\n\rmax_in_flight\x18\x05 \x01(\r\x12\x15\n\rstream_window\x18\x06 \x01(\r\x12\x19\n\x11\x63onnection_window\x18\x07 \x01(\r\x12\x12\n\ncredential\x18\x08 \x01(\x0c\x12\x11\n\tserver_id\x18\t \x01(\t\"\xda\x01\n\x04\x43\x61ll\x12\n\n\x02id\x18\x01 \x01(\x04\x12\x0e\n\x06target\x18\x02 \x01(\t\x12\x0e\n\x06method\x18\x03 \x01(\t\x12\x0f\n\x07payload\x18\x04 \x01(\x0c\x12\x0c\n\x04\x66rom\x18\x05 \x01(\t\x12\x10\n\x08trace_id\x18\x06 \x01(\t\x12\x12\n\ntimeout_ms\x18\x07 \x01(\r\x12\x14\n\x0c\x63ontent_type\x18\x08 \x01(\t\x12\x12\n\ncredential\x18\t \x01(\x0c\x12\x0e\n\x06window\x18\n \x01(\r\x12\'\n\x06\x63\x61ller\x18\x0b \x01(\x0b\x32\x17.tilr.bus.v1.CallerInfo\"^\n\nCallerInfo\x12\x15\n\rconnection_id\x18\x01 \x01(\x04\x12\x11\n\tclient_id\x18\x02 \x01(\t\x12\x13\n\x0b\x63lient_name\x18\x03 \x01(\t\x12\x11\n\ttransport\x18\x04 \x01(\t\"k\n\x05Reply\x12\n\n\x02id\x18\x01 \x01(\x04\x12\x11\n\x07payload\x18\x02 \x01(\x0cH\x00\x12#\n\x05\x65rror\x18\x03 \x01(\x0b\x32\x12.tilr.bus.v1.ErrorH\x00\x12\x14\n\x0c\x63ontent_type\x18\x04 \x01(\tB\x08\n\x06result\">\n\x05\x43hunk\x12\n\n\x02id\x18\x01 \x01(\x04\x12\x0f\n\x07payload\x18\x02 \x01(\x0c\x12\x18\n\x10\x63ontent_encoding\x18\x03 \x01(\t\"\"\n\x03\x45nd\x12\n\n\x02id\x18\x01 \x01(\x04\x12\x0f\n\x07payload\x18\x02 \x01(\x0c\"#\n\x06\x43redit\x12\n\n\x02id\x18\x01 \x01(\x04\x12\r\n\x05\x62ytes\x18\x02 \x01(\r\"$\n\x06\x43\x61ncel\x12\n\n\x02id\x18\x01 \x01(\x04\x12\x0e\n\x06reason\x18\x02 \x01(\t\"q\n\x05\x45vent\x12\x0f\n\x07subject\x18\x01 \x01(\t\x12\x0f\n\x07payload\x18\x02 \x01(\x0c\x12\x14\n\x0c\x63ontent_type\x18\x03 \x01(\t\x12\x0c\n\x04\x66rom\x18\x04 \x01(\t\x12\r\n\x05scope\x18\x05 \x01(\t\x12\x13\n\x0bscope_owner\x18\x06 \x01(\t\"(\n\tSubscribe\x12\n\n\x02id\x18\x01 \x01(\x04\x12\x0f\n\x07pattern\x18\x02 \x01(\t\"\x19\n\x0bUnsubscribe\x12\n\n\x02id\x18\x01 \x01(\x04\"&\n\x10\x43redentialUpdate\x12\x12\n\ncredential\x18\x01 \x01(\x0c\"\n\n\x08\x41\x63tivate\"0\n\x0f\x43onnectionError\x12\x0c\n\x04\x63ode\x18\x01 \x01(\t\x12\x0f\n\x07message\x18\x02 \x01(\t\"&\n\x05\x45rror\x12\x0c\n\x04\x63ode\x18\x01 \x01(\t\x12\x0f\n\x07message\x18\x02 \x01(\t*\x1d\n\x04Kind\x12\t\n\x05UNARY\x10\x00\x12\n\n\x06STREAM\x10\x01*!\n\x04Lane\x12\x0f\n\x0bINTERACTIVE\x10\x00\x12\x08\n\x04\x42ULK\x10\x01**\n\x06Select\x12\x0f\n\x0bROUND_ROBIN\x10\x00\x12\x0f\n\x0bLAST_ACTIVE\x10\x01\x62\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
 _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'bus_pb2', _globals)
 if not _descriptor._USE_C_DESCRIPTORS:
   DESCRIPTOR._loaded_options = None
-  _globals['_KIND']._serialized_start=1959
-  _globals['_KIND']._serialized_end=1988
-  _globals['_LANE']._serialized_start=1990
-  _globals['_LANE']._serialized_end=2023
-  _globals['_SELECT']._serialized_start=2025
-  _globals['_SELECT']._serialized_end=2067
+  _globals['_KIND']._serialized_start=2096
+  _globals['_KIND']._serialized_end=2125
+  _globals['_LANE']._serialized_start=2127
+  _globals['_LANE']._serialized_end=2160
+  _globals['_SELECT']._serialized_start=2162
+  _globals['_SELECT']._serialized_end=2204
   _globals['_ENVELOPE']._serialized_start=27
   _globals['_ENVELOPE']._serialized_end=637
   _globals['_HELLO']._serialized_start=640
@@ -46,29 +46,31 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['_HELLOACK']._serialized_start=959
   _globals['_HELLOACK']._serialized_end=1167
   _globals['_CALL']._serialized_start=1170
-  _globals['_CALL']._serialized_end=1347
-  _globals['_REPLY']._serialized_start=1349
-  _globals['_REPLY']._serialized_end=1456
-  _globals['_CHUNK']._serialized_start=1458
-  _globals['_CHUNK']._serialized_end=1520
-  _globals['_END']._serialized_start=1522
-  _globals['_END']._serialized_end=1556
-  _globals['_CREDIT']._serialized_start=1558
-  _globals['_CREDIT']._serialized_end=1593
-  _globals['_CANCEL']._serialized_start=1595
-  _globals['_CANCEL']._serialized_end=1631
-  _globals['_EVENT']._serialized_start=1633
-  _globals['_EVENT']._serialized_end=1746
-  _globals['_SUBSCRIBE']._serialized_start=1748
-  _globals['_SUBSCRIBE']._serialized_end=1788
-  _globals['_UNSUBSCRIBE']._serialized_start=1790
-  _globals['_UNSUBSCRIBE']._serialized_end=1815
-  _globals['_CREDENTIALUPDATE']._serialized_start=1817
-  _globals['_CREDENTIALUPDATE']._serialized_end=1855
-  _globals['_ACTIVATE']._serialized_start=1857
-  _globals['_ACTIVATE']._serialized_end=1867
-  _globals['_CONNECTIONERROR']._serialized_start=1869
-  _globals['_CONNECTIONERROR']._serialized_end=1917
-  _globals['_ERROR']._serialized_start=1919
-  _globals['_ERROR']._serialized_end=1957
+  _globals['_CALL']._serialized_end=1388
+  _globals['_CALLERINFO']._serialized_start=1390
+  _globals['_CALLERINFO']._serialized_end=1484
+  _globals['_REPLY']._serialized_start=1486
+  _globals['_REPLY']._serialized_end=1593
+  _globals['_CHUNK']._serialized_start=1595
+  _globals['_CHUNK']._serialized_end=1657
+  _globals['_END']._serialized_start=1659
+  _globals['_END']._serialized_end=1693
+  _globals['_CREDIT']._serialized_start=1695
+  _globals['_CREDIT']._serialized_end=1730
+  _globals['_CANCEL']._serialized_start=1732
+  _globals['_CANCEL']._serialized_end=1768
+  _globals['_EVENT']._serialized_start=1770
+  _globals['_EVENT']._serialized_end=1883
+  _globals['_SUBSCRIBE']._serialized_start=1885
+  _globals['_SUBSCRIBE']._serialized_end=1925
+  _globals['_UNSUBSCRIBE']._serialized_start=1927
+  _globals['_UNSUBSCRIBE']._serialized_end=1952
+  _globals['_CREDENTIALUPDATE']._serialized_start=1954
+  _globals['_CREDENTIALUPDATE']._serialized_end=1992
+  _globals['_ACTIVATE']._serialized_start=1994
+  _globals['_ACTIVATE']._serialized_end=2004
+  _globals['_CONNECTIONERROR']._serialized_start=2006
+  _globals['_CONNECTIONERROR']._serialized_end=2054
+  _globals['_ERROR']._serialized_start=2056
+  _globals['_ERROR']._serialized_end=2094
 # @@protoc_insertion_point(module_scope)

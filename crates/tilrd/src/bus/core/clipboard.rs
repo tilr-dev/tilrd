@@ -21,29 +21,13 @@ use tilr_bus::clipboard::{ClipboardData, GetRequest, PutReply, PutRequest};
 use tilr_bus::pane::Copied;
 use tilr_bus::{BusError, codes, methods};
 
-use super::common::{
-    asked, conn_of, json_message, on_connection_end, queue, refused, room, split, unary,
-};
+use super::common::{asked, conn_of, on_connection_end, queue, refused, room, split, unary};
 use super::json;
 use super::{Core, Registry, SupervisorHandle};
 use crate::bus::identity::{CallCtx, Identity};
 use crate::bus::streams::{Chunk, NativeMethod, StreamOut};
 use crate::clipboard::{Put, Taken};
 use crate::supervisor::{PaneId, Supervisor};
-
-json_message!(PutRequest {
-    transfer_id: u64 "transferId",
-    mime: string "mime",
-    total_size: u64 "totalSize",
-    data: bytes "data",
-    last: bool "last",
-});
-json_message!(PutReply {
-    transfer_id: u64 "transferId",
-});
-json_message!(GetRequest {
-    transfer_id: u64 "transferId",
-});
 
 /// The event of a copy made in a pane.
 pub const PANE_COPIED: &str = "pane.copied";

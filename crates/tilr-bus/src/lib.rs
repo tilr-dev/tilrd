@@ -40,7 +40,7 @@ pub mod names;
 
 pub use client::{
     Bus, BusError, CallOptions, Chunk, ChunkStream, CloseInfo, ConnectOptions, Credential, Event,
-    Handler, Reply, Request, StreamOptions, StreamWriter, Subscription, Transport,
+    Handler, ReloadingHook, Reply, Request, StreamOptions, StreamWriter, Subscription, Transport,
 };
 
 /// Generated code, laid out as the protobuf packages.

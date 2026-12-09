@@ -144,6 +144,21 @@ message Call {
   // A stream's initial credit in payload bytes; 0 = HelloAck.stream_window; at most
   // 16 MiB.
   uint32 window = 10;
+  // Set by the broker on a call routed to the holder of the call's namespace
+  // (bus.toml [namespaces]): who calls, as the holder needs it to serve the call.
+  // Unset on any other call; whatever a sender writes is overwritten.
+  CallerInfo caller = 11;
+}
+
+// The caller of a call to the holder of a namespace (Call.caller).
+message CallerInfo {
+  // The caller's HelloAck.connection_id: its seqs are `connection_id << 32` and up.
+  uint64 connection_id = 1;
+  // The caller's Hello.client_id and client_name.
+  string client_id = 2;
+  string client_name = 3;
+  // How the caller is connected: "unix", "tcp" or "instance".
+  string transport = 4;
 }
 
 message Reply {
