@@ -854,7 +854,8 @@ Rules:
 
 The server picks up a new executable without ending any shell only when explicitly
 requested with `SIGUSR1`. The internal `tilrd reload` command signals only this
-user's supervisors from its own installation and starts nothing if none is running.
+user's supervisors from its own installation and starts nothing if none is running; it never
+signals a pane provider or a pane process (the supervisor tells the pane provider itself).
 `tilr update` and the installer request reload after atomically
 installing the release. Replacing the executable alone leaves the running server alone.
 The server checks the executable at its installation path and execs that path; a
@@ -1314,7 +1315,9 @@ autostart = false            # no panes on this server
 ```
 
 While `pane` is held by `panes` (the default), the instance `panes` is there without being
-written: module `tilr-panes` (this executable as `tilrd panes`), `connect = "fd"`, and the
+written: module `tilr-panes` (this executable as `tilrd panes`, or `tilrd --config <file> panes`
+when the server was given a configuration file with `--config` or `TILR_CONFIG`, so the
+provider reads the same profiles), `connect = "fd"`, and the
 rights it needs (provide `pane.*` and `metrics.text`, emit `pane.*`, call `bus.authorize` and
 `clipboard.offer`, subscribe to `bus.connection_ended`). An `[instances.panes]` entry without
 a `module` sets its `autostart`, `env` and `rights`; `[modules.tilr-panes]` replaces its

@@ -23,3 +23,23 @@ Every family name SHALL start with `tilrd_`. There SHALL be `# HELP` and `# TYPE
 #### Scenario: After some traffic
 - **WHEN** a client typed into a pane and saw output, and a second has passed
 - **THEN** `tilrd_route_seconds_count`, `tilrd_route_input_seconds_count` and `tilrd_supervisor_loop_lag_seconds_count` are each at least 1
+
+### Requirement: Per-pane frame counters
+**ID**: metrics-per-pane-frame-counters
+For each running pane (label `pane` = its id) the pane provider SHALL count `tilrd_pane_frames_total` (frames the pane produced), `tilrd_pane_frame_bytes_total` (their bytes as routed, once per frame whatever the number of readers), `tilrd_pane_frames_sent_total` (one per frame and `pane.output` reader it was handed to; a `tilr.v1` client's subscription to the pane is one reader) and `tilrd_pane_frames_skipped_total` (one per frame and lagging reader it was not sent to).
+
+**Verified by**: `metrics::metrics_count_frames_input_and_routing` and itests `UC-049` (`uc_049.py::a_slow_client_under_heavy_output_gets_the_latest_screens_without_slowing_the_others`).
+
+#### Scenario: After typing a command
+- **WHEN** a client typed a command into a pane and saw its output
+- **THEN** that pane's frames, frame bytes and frames sent are each at least 1
+
+### Requirement: Per-pane input counters
+**ID**: metrics-per-pane-input-counters
+`tilrd_pane_input_total{pane}` and `tilrd_pane_input_bytes_total{pane}` SHALL count the key, mouse, paste, raw and scroll packets passed to the pane and their bytes (`Resize` is not counted). All per-pane counters SHALL be the pane provider's and SHALL start from zero when the pane provider starts, its reload with the server's included, and a pane's series SHALL go when the pane does.
+
+**Verified by**: `metrics::metrics_count_frames_input_and_routing`.
+
+#### Scenario: Typed input
+- **WHEN** a client typed a command into a pane
+- **THEN** that pane's input and input bytes are each at least 1

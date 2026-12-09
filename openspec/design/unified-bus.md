@@ -418,8 +418,9 @@ autostart = false            # a server without panes
   to `server.toml` which is read only at start: systemd keeps units apart from `system.conf`
   the same way. A bad file at start: logged, the rest ignored, only the built-in `panes`
   with its defaults, so panes are served; on reload: `bad_config`, nothing changed.
-- The built-in instance `panes` (module `tilr-panes`, this executable as `tilrd panes`,
-  `connect = "fd"`) exists while `pane` is held by `panes`, without being written; an
+- The built-in instance `panes` (module `tilr-panes`, this executable as `tilrd panes`, or
+  `tilrd --config <file> panes` when the server was given a configuration file with
+  `--config` or `TILR_CONFIG`, `connect = "fd"`) exists while `pane` is held by `panes`, without being written; an
   `[instances.panes]` entry without a module sets its `autostart`, `env` and `rights`
   (default: provide `pane.*` and `metrics.text`, emit `pane.*`, call `bus.authorize` and
   `clipboard.offer`, subscribe `bus.connection_ended`). The server starts it before its
