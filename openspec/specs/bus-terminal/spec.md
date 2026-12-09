@@ -404,3 +404,21 @@ While `tilr.v1` is served, the server SHALL answer its pane messages (create, cl
 #### Scenario: Created over tilr.v1
 - **WHEN** a `tilr.v1` client creates a pane, subscribes and types `echo hi`
 - **THEN** its frames show `hi`, and the owner's `pane.list` on the bus lists the pane with `created_by` `owner`
+
+### Requirement: A tilr.v1 Hello waits only for a pane provider on its way
+**ID**: bus-terminal-a-tilr-v1-hello-waits-only-for-a-pane-provider-on-its-way
+A `tilr.v1` client's `HelloAck` SHALL wait for the holder of `pane` (at most 30 s) only while that holder is an instance meant to run: starting, restarting, reloading or held across a reload. Otherwise it SHALL go at once, without panes; the client's pane messages SHALL get `Error` with the `unavailable` refusal until a holder provides `pane.create`, and then SHALL be forwarded on the same connection.
+
+**Verified by**: `bus_terminal::a_v1_hello_is_answered_at_once_when_no_pane_provider_is_on_its_way`, `bus_terminal::a_v1_client_greeted_before_the_holder_of_pane_connects_is_served_once_it_does`, `reload::a_v1_hello_waits_for_the_pane_provider_on_its_way_back`.
+
+#### Scenario: No provider on its way
+- **WHEN** `bus.toml` says `[instances.panes] autostart = false` and a `tilr.v1` client says `Hello`, then `ListPanes`
+- **THEN** `HelloAck` comes at once without applied counters, and `ListPanes` gets `Error` starting with `unavailable`
+
+#### Scenario: The holder connects later
+- **WHEN** `pane` is held by `token:late-panes`, a `tilr.v1` client is greeted before that participant connects, and it connects
+- **THEN** the client's next `ListPanes` is answered from it, on the same connection
+
+#### Scenario: The provider is on its way back
+- **WHEN** the pane provider was exec'd by its own reload and has not said `Hello` yet, and a `tilr.v1` client says `Hello`
+- **THEN** `HelloAck` waits for the provider and lists the provider's panes in `applied_input`

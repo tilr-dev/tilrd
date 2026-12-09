@@ -119,6 +119,11 @@ async fn serve() -> Result<()> {
     let mut terminate = signal(SignalKind::terminate()).context("SIGTERM handler")?;
     let mut interrupt = signal(SignalKind::interrupt()).context("SIGINT handler")?;
     let actor = tokio::spawn(host.run(rx));
+    // panes-hello-after-reload: exec'd by its predecessor, not yet back on the bus.
+    #[cfg(feature = "failpoints")]
+    if resumed.is_some() {
+        tilrd_common::fail::point_async("panes-hello-after-reload".into()).await;
+    }
     let connected = async {
         let transport = Transport::from_env()?;
         Bus::connect(transport, options).await

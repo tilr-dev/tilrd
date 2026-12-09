@@ -3528,3 +3528,113 @@ async fn another_participant_provides_the_panes() {
     );
     drop(provider);
 }
+
+/// The answer of a `tilr.v1` client's `ListPanes`: its panes or the error.
+async fn v1_list_or_error(client: &mut Client) -> Result<Vec<tilr_proto::PaneInfo>, String> {
+    use tilr_proto::{ListPanes, client_message::Msg as V1, server_message};
+    client
+        .send(V1::ListPanes(ListPanes { request_id: 9 }))
+        .await;
+    client
+        .wait_for(|msg| match msg {
+            server_message::Msg::PaneList(list) if list.request_id == 9 => {
+                Some(Ok(list.panes.clone()))
+            }
+            server_message::Msg::Error(error) => Some(Err(error.message.clone())),
+            _ => None,
+        })
+        .await
+}
+
+/// `[instances.panes] autostart = false`: nothing holds `pane` or is on its
+/// way, so a `tilr.v1` client's `Hello` is answered at once (the harness waits
+/// 20 s, the forwarding waited 30 s), without panes; its pane messages are
+/// refused `unavailable` and the rest is served.
+#[tokio::test]
+async fn a_v1_hello_is_answered_at_once_when_no_pane_provider_is_on_its_way() {
+    let server = BusServer::start(BusOptions {
+        bus_toml: Some(
+            "[namespaces]\npane = \"panes\"\n[instances.panes]\nautostart = false\n".into(),
+        ),
+        ..Default::default()
+    });
+    let mut client = Client::connect_silent(&server).await;
+    client.client_id = "without-provider".into();
+    let hello = client.hello().await;
+    assert!(hello.applied_input.is_empty());
+    assert!(server.logged("the holder of pane is not up nor on its way"));
+    let refused = v1_list_or_error(&mut client).await.unwrap_err();
+    assert!(refused.starts_with("unavailable"), "{refused}");
+    client.ping(5).await;
+    client
+        .wait_for(|msg| match msg {
+            tilr_proto::server_message::Msg::Pong(pong) if pong.nonce == 5 => Some(()),
+            _ => None,
+        })
+        .await;
+}
+
+/// `pane` given to a token whose participant is not connected: the `Hello` is
+/// answered at once. Once the participant connects, the client's pane messages
+/// go to it, on the same connection.
+#[tokio::test]
+async fn a_v1_client_greeted_before_the_holder_of_pane_connects_is_served_once_it_does() {
+    use common::bus_rights::{Rights, connect, mint};
+    use tilr_bus::bus::MethodSpec;
+    use tilr_bus::pane::ListReply;
+    use tilr_bus::{Handler, Request};
+    let server = BusServer::start(BusOptions {
+        bus_toml: Some("[namespaces]\npane = \"token:late-panes\"\n".into()),
+        ..Default::default()
+    });
+    let owner = server.owner().await;
+    let mut client = Client::connect_silent(&server).await;
+    client.client_id = "early".into();
+    let hello = client.hello().await;
+    assert!(hello.applied_input.is_empty());
+    assert!(server.logged("the holder of pane is not up nor on its way"));
+    let refused = v1_list_or_error(&mut client).await.unwrap_err();
+    assert!(refused.starts_with("unavailable"), "{refused}");
+
+    let (token, _) = mint(&owner, "late-panes", Rights::default().provide(&["pane.*"])).await;
+    let mine = PaneInfo {
+        pane_id: "late".into(),
+        ..Default::default()
+    };
+    let reply = Bytes::from(
+        ListReply {
+            panes: vec![mine.clone()],
+        }
+        .encode_to_vec(),
+    );
+    let listed = reply.clone();
+    let provider = within(connect(
+        &server,
+        &token,
+        ConnectOptions::new("late-panes")
+            .provide(
+                MethodSpec::unary("pane.list"),
+                Handler::unary(move |_: Request| {
+                    let listed = listed.clone();
+                    async move { Ok(listed) }
+                }),
+            )
+            .provide(
+                MethodSpec::unary("pane.create"),
+                Handler::unary(|_: Request| async {
+                    Err::<Bytes, _>(BusError::unavailable("not in this test"))
+                }),
+            ),
+    ))
+    .await
+    .expect("the holder connects");
+    let panes = v1_list_or_error(&mut client).await.expect("served now");
+    assert_eq!(
+        panes
+            .iter()
+            .map(|pane| pane.pane_id.as_str())
+            .collect::<Vec<_>>(),
+        ["late"]
+    );
+    drop(provider);
+}

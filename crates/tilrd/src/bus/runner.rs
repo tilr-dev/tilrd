@@ -211,6 +211,9 @@ struct Shared {
     /// The file of the panes' environment, given to the holder of `pane` in
     /// `TILR_PANES_ENV` (panes-out-of-core D7), once written.
     pane_env: Mutex<Option<PathBuf>>,
+    /// Bumped whenever the table is taken: whoever waits on [`Runner::expects`]
+    /// looks again (once the taker lets go).
+    changed: watch::Sender<u64>,
 }
 
 #[derive(Default)]
@@ -324,7 +327,30 @@ impl Runner {
             exit: watch::Sender::new(false),
             parked: Mutex::new(Vec::new()),
             pane_env: Mutex::new(None),
+            changed: watch::Sender::new(0),
         }))
+    }
+
+    /// Whether the participant `identity` is an instance meant to run, so it is
+    /// up or will be shortly: starting, restarting after a crash, being reloaded
+    /// or held across a reload of the server. Not an instance that is stopped
+    /// (`autostart = false`, `bus.stop`), not in `bus.toml`, nor another
+    /// participant.
+    pub fn expects(&self, identity: &str) -> bool {
+        let Some(name) = identity.strip_prefix("instance:") else {
+            return false;
+        };
+        // Not `table`: its bump would wake the caller's own wait at once.
+        lock(&self.0.table)
+            .instances
+            .get(name)
+            .is_some_and(|entry| entry.wanted && entry.life.is_some())
+    }
+
+    /// Changes as [`Runner::expects`] waits for them: the receiver wakes after
+    /// the table was taken again (spuriously too).
+    pub fn changes(&self) -> watch::Receiver<u64> {
+        self.0.changed.subscribe()
     }
 
     /// Write the panes' environment (`NAME=VALUE` entries separated by NUL bytes,
@@ -377,7 +403,12 @@ impl Runner {
     }
 
     fn table(&self) -> MutexGuard<'_, Table> {
-        self.0.table.lock().unwrap_or_else(|err| err.into_inner())
+        let table = self.0.table.lock().unwrap_or_else(|err| err.into_inner());
+        // A waiter woken now reads the table after this taker lets go of it.
+        self.0
+            .changed
+            .send_modify(|changes| *changes = changes.wrapping_add(1));
+        table
     }
 
     /// `bus.toml` of the configuration directory; without a directory, no instances.
@@ -1079,7 +1110,7 @@ pub fn start(core: &Core) -> Runner {
     runner
 }
 
-fn runner_of(supervisor: &Supervisor) -> Option<Runner> {
+pub(crate) fn runner_of(supervisor: &Supervisor) -> Option<Runner> {
     supervisor
         .bus
         .slot_ref::<RunnerSlot>()

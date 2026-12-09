@@ -916,6 +916,42 @@ async fn a_client_keeps_its_frames_when_the_pane_provider_reloads_on_its_own() {
     assert!(server.logged("tilr.v1 forwarding: pane.output opened again"));
 }
 
+/// The pane provider is on its way back (exec'd on its own after a reload the
+/// server gave up, before its `Hello`): a `tilr.v1` client's `Hello` waits for
+/// it and gets what the provider applied of its input in every pane.
+#[cfg(feature = "failpoints")]
+#[tokio::test]
+async fn a_v1_hello_waits_for_the_pane_provider_on_its_way_back() {
+    let (server, _) = failing_server("reload-before-exec=error;panes-hello-after-reload=pause");
+    let pauses = PauseController::bind(&server.dir);
+    let mut first = Client::connect(&server).await;
+    let pane_id = first.open_pane().await;
+
+    server.signal("-USR1");
+    let paused = pauses.wait("panes-hello-after-reload").await;
+    let mut client = Client::connect_silent(&server).await;
+    client.client_id = "on-its-way".into();
+    client.hello_as(PROTOCOL_VERSION).await;
+    server
+        .wait_logged("tilr.v1 forwarding: waiting for the holder of pane")
+        .await;
+    paused.release().await;
+    let hello = client
+        .wait_for(|msg| match msg {
+            tilr_proto::server_message::Msg::HelloAck(ack) => Some(ack.clone()),
+            _ => None,
+        })
+        .await;
+    assert!(
+        hello
+            .applied_input
+            .iter()
+            .any(|ack| ack.pane_id == pane_id.to_string()),
+        "{hello:?}"
+    );
+    assert!(!server.logged("the holder of pane is not up nor on its way"));
+}
+
 /// A pane printing all the time (`yes`) while the server reloads again and again:
 /// the pane provider's connection is held as its output streams in, part of an
 /// envelope read already, which the successor reads on from. The provider is kept

@@ -7,8 +7,11 @@
 //! `pane.output` stream (T2 read backwards); the answers come back as `tilr.v1`
 //! messages, and the frames of the stream are re-tagged as `ServerMessage.frame`,
 //! not re-encoded. A client's `HelloAck` waits until the holder provides
-//! `pane.create` (and, with a `client_id`, for `pane.applied`), so the messages
-//! it sends meanwhile wait in its pending Hello, bounded as before.
+//! `pane.create` (and, with a `client_id`, for `pane.applied`) while the holder
+//! is on its way (an instance starting, restarting or reloading), so the
+//! messages it sends meanwhile wait in its pending Hello, bounded as before.
+//! Without a holder on its way it goes at once; the client's pane messages are
+//! refused `unavailable` until a holder comes, then forwarded.
 //!
 //! One more connection of the core ([`start_watcher`]) follows `pane.*` events:
 //! the SSH agent's sockets of the panes (D7), the `PaneList`, `PaneActivity` and
@@ -38,8 +41,9 @@ use super::broker::{BrokerHandle, NamespaceRule};
 use crate::outbox::{Outgoing, ToClient};
 use crate::supervisor::{ClientId, Event, PaneId, Supervisor};
 
-/// How long a `tilr.v1` client's `Hello` waits for the holder of `pane` to come
-/// up before it is answered without the panes.
+/// How long a `tilr.v1` client's `Hello` (or a forwarded call) waits for the
+/// holder of `pane` to come up, while it is on its way ([`Holder::up`]), before
+/// it goes without it.
 const PROVIDER_WAIT: Duration = Duration::from_secs(30);
 /// The forwarding's frames leave the client's interactive lane this many
 /// packets short of full, for what the supervisor sends it.
@@ -194,27 +198,28 @@ pub(crate) fn start(
     let keep = std::sync::Arc::clone(&kept);
     let forward_broker = broker.clone();
     let listed = Listed(s.forwarding.listed.subscribe());
+    let holder = Holder::new(broker.clone(), super::runner::runner_of(s));
     let task = tokio::spawn(async move {
-        let deadline = tokio::time::Instant::now() + PROVIDER_WAIT;
-        let up = broker
-            .wait_for_provider(methods::PANE_CREATE.name, deadline)
-            .await;
-        let bus = match up {
-            true => connect(&broker, &client_id, &name, &address)
+        let mut rx = rx;
+        let made_now = || async {
+            connect(&broker, &client_id, &name, &address)
                 .await
                 .map(|(bus, id)| {
                     made.store(id, std::sync::atomic::Ordering::SeqCst);
                     *keep.lock().unwrap_or_else(|err| err.into_inner()) = Some(bus.clone());
                     bus
-                }),
+                })
+        };
+        let bus = match holder.up(methods::PANE_CREATE.name).await {
+            true => made_now().await,
             false => Err(BusError::unavailable(
                 "the holder of the namespace pane is not up",
             )),
         };
         // Its bus connection superseded theirs (or there is none): they end.
         drop(superseded);
-        let bus = match bus {
-            Ok(bus) => bus,
+        let (bus, greeted) = match bus {
+            Ok(bus) => (bus, false),
             Err(err) => {
                 tracing::warn!(client, "tilr.v1 forwarding: {err}");
                 let _ = events.send(Event::Forwarded(Ready {
@@ -222,21 +227,37 @@ pub(crate) fn start(
                     seq_base: None,
                     applied: Vec::new(),
                 }));
-                return refuse_all(rx, to_client, err).await;
+                // Refused until a holder comes; then served on a connection made
+                // then (its seq base is not the client's: no latency marks).
+                if !refuse_until_up(&mut rx, &to_client, &broker, &err).await {
+                    return;
+                }
+                match made_now().await {
+                    Ok(bus) => {
+                        tracing::info!(
+                            client,
+                            "tilr.v1 forwarding: the holder of pane came, forwarding now"
+                        );
+                        (bus, true)
+                    }
+                    Err(err) => return refuse_all(rx, to_client, err).await,
+                }
             }
         };
         let panes = running_panes(&bus).await.unwrap_or_default();
-        let applied = if client_id.is_empty() {
-            Vec::new()
-        } else {
-            applied_everywhere(&bus, &panes).await.unwrap_or_default()
-        };
-        let _ = events.send(Event::Forwarded(Ready {
-            client,
-            seq_base: Some(bus.seq_base()),
-            applied,
-        }));
-        serve(bus, broker, rx, to_client, events, client, panes, listed).await;
+        if !greeted {
+            let applied = if client_id.is_empty() {
+                Vec::new()
+            } else {
+                applied_everywhere(&bus, &panes).await.unwrap_or_default()
+            };
+            let _ = events.send(Event::Forwarded(Ready {
+                client,
+                seq_base: Some(bus.seq_base()),
+                applied,
+            }));
+        }
+        serve(bus, holder, rx, to_client, events, client, panes, listed).await;
     });
     Forward {
         tx,
@@ -427,6 +448,43 @@ async fn connect(
     Ok((bus, attached.connection_id))
 }
 
+/// Without a holder up: the pane messages are answered with the refusal until a
+/// participant provides `pane.create` (true) or the client is gone (false).
+async fn refuse_until_up(
+    rx: &mut mpsc::UnboundedReceiver<ClientMessage>,
+    to_client: &ToClient,
+    broker: &BrokerHandle,
+    err: &BusError,
+) -> bool {
+    let forever = tokio::time::Instant::now() + Duration::from_secs(365 * 24 * 3600);
+    let up = broker.wait_for_provider(methods::PANE_CREATE.name, forever);
+    tokio::pin!(up);
+    loop {
+        tokio::select! {
+            // First: a message that comes once the holder is up goes to it.
+            biased;
+            up = &mut up => return up,
+            message = rx.recv() => {
+                let Some(message) = message else { return false };
+                if let Some(reply) = refusal(message, err)
+                    && send(to_client, reply).await.is_err()
+                {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+/// The answer to a pane message without a holder: `None` for `Unsubscribe`.
+fn refusal(message: ClientMessage, err: &BusError) -> Option<server_message::Msg> {
+    Some(match message.msg? {
+        Msg::Unsubscribe(_) => return None,
+        Msg::Ping(ping) => pong(ping.nonce),
+        _ => error(format!("{}: {}", err.code, err.message)),
+    })
+}
+
 /// Without a holder up: every pane message is answered with the refusal.
 async fn refuse_all(
     mut rx: mpsc::UnboundedReceiver<ClientMessage>,
@@ -434,11 +492,8 @@ async fn refuse_all(
     err: BusError,
 ) {
     while let Some(message) = rx.recv().await {
-        let Some(msg) = message.msg else { continue };
-        let reply = match msg {
-            Msg::Unsubscribe(_) => continue,
-            Msg::Ping(ping) => pong(ping.nonce),
-            _ => error(format!("{}: {}", err.code, err.message)),
+        let Some(reply) = refusal(message, &err) else {
+            continue;
         };
         if send(&to_client, reply).await.is_err() {
             return;
@@ -639,7 +694,7 @@ impl Answers {
 #[allow(clippy::too_many_arguments)] // one task's state, handed over once
 async fn serve(
     bus: Bus,
-    broker: BrokerHandle,
+    holder: Holder,
     mut rx: mpsc::UnboundedReceiver<ClientMessage>,
     to_client: ToClient,
     events: mpsc::UnboundedSender<Event>,
@@ -647,7 +702,6 @@ async fn serve(
     running: Vec<String>,
     listed: Listed,
 ) {
-    let holder = Holder::new(broker);
     let mut pending: FuturesUnordered<Pending> = FuturesUnordered::new();
     let mut answers = Answers::default();
     answers.running(running);
@@ -931,14 +985,62 @@ const REOPENS: u32 = 3;
 #[derive(Clone)]
 struct Holder {
     broker: BrokerHandle,
+    /// Who knows whether the holder, an instance, is on its way.
+    runner: Option<super::runner::Runner>,
     turn: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Holder {
-    fn new(broker: BrokerHandle) -> Self {
+    fn new(broker: BrokerHandle, runner: Option<super::runner::Runner>) -> Self {
         Self {
             broker,
+            runner,
             turn: Default::default(),
+        }
+    }
+
+    /// Whether the holder of `pane` is an instance on its way: starting,
+    /// restarting, reloading or held across a reload of the server.
+    fn on_its_way(&self) -> bool {
+        let NamespaceRule::Held(holder) = self.broker.namespace_rule(methods::PANE_CREATE.name)
+        else {
+            return false;
+        };
+        self.runner
+            .as_ref()
+            .is_some_and(|runner| runner.expects(&holder))
+    }
+
+    /// Whether a participant provides `method`, waiting for it (at most
+    /// [`PROVIDER_WAIT`]) only while the holder is on its way.
+    async fn up(&self, method: &str) -> bool {
+        let deadline = tokio::time::Instant::now() + PROVIDER_WAIT;
+        let mut said = false;
+        loop {
+            // Before looking: a change after the look wakes the wait below.
+            let changes = self.runner.as_ref().map(super::runner::Runner::changes);
+            let now = tokio::time::Instant::now();
+            if self.broker.wait_for_provider(method, now).await {
+                return true;
+            }
+            let Some(mut changes) = changes.filter(|_| self.on_its_way()) else {
+                tracing::info!(
+                    "tilr.v1 forwarding: the holder of pane is not up nor on its way: going without it"
+                );
+                return false;
+            };
+            if !said {
+                tracing::info!("tilr.v1 forwarding: waiting for the holder of pane, on its way");
+                said = true;
+            }
+            tokio::select! {
+                up = self.broker.wait_for_provider(method, deadline) => return up,
+                changed = changes.changed() => {
+                    if changed.is_err() || tokio::time::Instant::now() >= deadline {
+                        return self.broker.wait_for_provider(method, deadline).await;
+                    }
+                }
+            }
         }
     }
 
@@ -967,8 +1069,7 @@ impl Holder {
         };
         let _turn = self.turn.lock().await;
         for _ in 0..REOPENS {
-            let deadline = tokio::time::Instant::now() + PROVIDER_WAIT;
-            if !self.broker.wait_for_provider(method, deadline).await {
+            if !self.up(method).await {
                 break;
             }
             match ask().await {
@@ -1074,12 +1175,7 @@ async fn watch(
                 Some(Ok(chunk)) => chunk,
                 Some(Err(err)) if err.code == codes::UNAVAILABLE && reopens < REOPENS => {
                     reopens += 1;
-                    let deadline = tokio::time::Instant::now() + PROVIDER_WAIT;
-                    let up = or_stop!(
-                        holder
-                            .broker
-                            .wait_for_provider(methods::PANE_OUTPUT.name, deadline)
-                    );
+                    let up = or_stop!(holder.up(methods::PANE_OUTPUT.name));
                     let reopened = match up {
                         true => or_stop!(holder.output(&bus, &pane_id)),
                         false => Err(err),

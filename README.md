@@ -1149,9 +1149,13 @@ for each `tilr.v1` client (as `owner`, with the client's `client_id` and address
 translates the client's pane messages into `pane.*` calls and `pane.output` streams to the
 pane provider, the answers back into `tilr.v1` messages, in the order the client sent them.
 A pane made by either protocol is seen, typed into and closed by both. A `tilr.v1` client's
-`HelloAck` waits for the pane provider (at most 30 s), so the pane messages it sends meanwhile
-wait as before; once the server knows the provider is not starting, they are answered with an
-`Error` carrying the bus refusal. When the pane provider reloads, a call that meets it gone is
+`HelloAck` waits for the pane provider (at most 30 s) while it is on its way (an instance meant
+to run that is starting, restarting, reloading or held across a reload), so the pane messages it
+sends meanwhile wait as before. Without a provider on its way (`autostart = false`, stopped, a
+`token:` holder not connected, a build without `panes`) `HelloAck` goes at once and the pane
+messages are answered with an `Error` carrying the bus refusal (`unavailable: …`) until a holder
+provides `pane.create`; from then on they are forwarded on the same connection (without latency
+marks: `Frame.last_input_seq` stays 0 for that connection). When the pane provider reloads, a call that meets it gone is
 made again once it is back, and a client's frames go on: its `pane.output` stream is opened
 again and starts with a full frame.
 
@@ -1577,8 +1581,8 @@ default `stable`), and is the first message the client gets: nothing else is sen
 before.
 
 Clients may send requests immediately after a valid `Hello`, including a repeated
-`Hello` on the same connection. While waiting for the pane provider (at most 30 s, while it
-starts or reloads) and the pane probes, the server queues known messages up to 128
+`Hello` on the same connection. While waiting for the pane provider (at most 30 s, only while it
+starts, restarts or reloads) and the pane probes, the server queues known messages up to 128
 packets and 64 MiB per connection. It sends `HelloAck` before
 processing those packets in arrival order. If either limit is exceeded, the
 server sends `Error { message: "too much data before HelloAck" }` and closes the
