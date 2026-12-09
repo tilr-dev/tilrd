@@ -50,5 +50,5 @@ existing pane tests stay green at each step.
 
 ## 7. Checks and archive
 
-- [ ] 7.1 The full check of `AGENTS.md` (Linux, `scripts/linux.sh`); macOS: `cargo nextest` with the SDK settings of `AGENTS.md` (the pane provider and Seatbelt panes on macOS)
+- [x] 7.1 The full check of `AGENTS.md` (Linux, `scripts/linux.sh`); macOS: `cargo nextest` with the SDK settings of `AGENTS.md` (the pane provider and Seatbelt panes on macOS)
 - [x] 7.2 `openspec validate --all --strict`; archive the change
