@@ -176,7 +176,10 @@ come from `--cdn URL`, `TILR_CDN`, or `https://cdn.tilr.dev`; `--archive FILE` u
 local `tilr-<version>-<platform>.tar.gz` with its `.sha256` alongside it. Supported
 hosts are Linux x86_64/aarch64 and macOS arm64 (macOS requires a local archive).
 An existing server reloads into the new release and keeps its panes. Failures before
-installation and startup complete restore the previous remote files. If the subsequent
+installation and startup complete restore the previous remote files, stop a daemon
+started by the failed service installation, and preserve other files in shared
+directories. A later deploy clears abandoned staging directories. If another deploy
+is active, the new attempt exits before changing the installation. If the subsequent
 reload request fails, deploy keeps both new programs, exits non-zero with an explicit
 request error and prints no connection instructions or token.
 
@@ -206,9 +209,11 @@ after the loss, then after waits from 0.1 s doubling to 2 s; the bottom row says
 `disconnected …, reconnecting…` meanwhile. Input stays queued until the pane acknowledges
 application to its PTY and is replayed after reconnect without applying duplicates. The
 queue holds at most 4 MiB or 4096 messages; a full queue rejects new input with a visible
-`input buffer full` error. An attempt that connects but loses the connection (or gets no answer) before the pane
-is listed and subscribed is a failed attempt like a refused one, and Ctrl+] d detaches at
-once also while an attempt waits. It pings every 5 s, on the Unix socket as over TCP, and
+`input buffer full` error. An attempt that connects but loses the connection (or gets no
+answer) before the server sends the first frame of the pane on it (the answer to the
+subscription) is a failed attempt like a refused one: the wait keeps doubling and the attempt
+number keeps counting, and only that first frame resets them. Ctrl+] d detaches at once also
+while an attempt waits. It pings every 5 s, on the Unix socket as over TCP, and
 takes 15 s of silence as a dropped connection. A pane gone after the reconnect, or a local
 server that stopped (socket gone, lock free), ends the attach (`[tilrd stopped]`). A
 connection closed as superseded (close code 4000: another connection said `Hello` with this
@@ -1472,6 +1477,13 @@ a message of a type the server does not know is ignored. `HelloAck` carries the
 version of the server and `update_channel` (`stable` or `beta`, from `server.toml`,
 default `stable`), and is the first message the client gets: nothing else is sent to it
 before.
+
+Clients may send requests immediately after a valid `Hello`, including a repeated
+`Hello` on the same connection. While waiting for the pane probes, the server
+queues known messages up to 128 packets and 64 MiB per connection. It sends `HelloAck` before
+processing those packets in arrival order. If either limit is exceeded, the
+server sends `Error { message: "too much data before HelloAck" }` and closes the
+connection.
 
 The server sends a WebSocket ping every third of `--client-timeout`. Browsers and WebSocket
 libraries answer on their own. A client is dropped, and its panes stop counting it as a

@@ -31,7 +31,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::time::{activity_instant, measurement_instant, now_ms};
+use crate::time::{activity_instant, measurement_instant, now_ms, shared_clock_us};
 use crate::{link, pty, reload};
 
 /// Minimum spacing between frames. Output arriving faster is coalesced.
@@ -297,6 +297,12 @@ async fn serve(
         last_input_seq = handover.last_input_seq;
         let now = Instant::now();
         let measurement_now = measurement_instant();
+        // The ages were taken before the successor check and the exec: the
+        // time since counts too.
+        let held = Duration::from_micros(match handover.ages_taken_us {
+            0 => 0,
+            taken => shared_clock_us().saturating_sub(taken),
+        });
         inputs = handover
             .pending_inputs
             .iter()
@@ -304,7 +310,7 @@ async fn serve(
                 seq: mark.seq,
                 end: mark.end,
                 received: measurement_now
-                    .checked_sub(Duration::from_micros(mark.age_us))
+                    .checked_sub(Duration::from_micros(mark.age_us).saturating_add(held))
                     .unwrap_or(measurement_now),
             })
             .collect();
@@ -785,8 +791,13 @@ impl Pane {
                 u32::try_from(left).unwrap_or(u32::MAX).max(1)
             }),
             kill_pgids: self.hung_up.iter().map(|&group| group as u32).collect(),
+            ages_taken_us: shared_clock_us(),
         };
         let handover = handover.encode_to_vec();
+        // Between the snapshot and the successor taking over.
+        if let Err(err) = crate::fail::point("pane-reload-after-snapshot") {
+            return err;
+        }
         // The successor shows it can resume before this process is gone.
         let checked = reload::check_successor(
             exe,
