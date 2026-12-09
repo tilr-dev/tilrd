@@ -496,7 +496,7 @@ When the server closes an attached `tilr`'s connection with close code 4000 (`su
 **ID**: tilr-cli-tilr-deploy-installs-and-starts-tilrd-over-ssh
 `tilr deploy [--service] [--archive FILE] [--cdn URL] <dest>` SHALL use SSH to install a locally checked platform release in remote `~/.local/bin`, optionally install its service, start tilrd, and print attach/forward commands and token. Failures SHALL exit non-zero and restore remote files, except reload request failure after installation: retain both new programs, report installation succeeded but reload could not be requested, and omit success output.
 
-**Verified by**: `client::deploy_requests_reload_without_a_default_server_and_keeps_a_refused_installation`, itests `UC-07C` (`uc_07c.py::deploy_installs_and_starts_tilrd_on_a_host_reached_over_ssh`, `uc_07c.py::a_failed_deploy_leaves_the_remote_as_it_was`) and `client::deploy_names_a_platform_without_a_release`, `client::deploy_through_a_stub_ssh_installs_both_and_prints_how_to_connect`, `client::deploy_rolls_back_both_programs_when_remote_start_or_service_fails`, `client::deploy_gets_the_token_before_replacing_an_old_protocol_client`, `client::deploy_restores_service_configuration_when_the_manager_refuses_it`, `client::deploy_restores_the_crontab_after_a_service_failure`, `client::deploy_does_not_start_a_daemon_before_a_failing_service_install` (crates/tilr/tests/client.rs).
+**Verified by**: `client::deploy_requests_reload_without_a_default_server_and_keeps_a_refused_installation`, itests `UC-07C` (`uc_07c.py::deploy_installs_and_starts_tilrd_on_a_host_reached_over_ssh`, `uc_07c.py::a_failed_deploy_leaves_the_remote_as_it_was`) and `client::deploy_names_a_platform_without_a_release`, `client::deploy_through_a_stub_ssh_installs_both_and_prints_how_to_connect`, `client::deploy_rolls_back_both_programs_when_remote_start_or_service_fails`, `client::deploy_gets_the_token_before_replacing_an_old_protocol_client`, `client::deploy_restores_service_configuration_when_the_manager_refuses_it`, `client::deploy_restores_the_crontab_after_a_service_failure`, `client::deploy_does_not_start_a_daemon_before_a_failing_service_install`, `client::deploy_rolls_back_service_start_when_token_fails`, `client::deploy_rollback_preserves_other_files_in_created_directories` and `client::deploy_removes_staging_left_by_an_interrupted_install` (crates/tilr/tests/client.rs).
 
 #### Scenario: A fresh host
 - **WHEN** the user runs `tilr deploy user@host` and host runs Linux x86_64 without tilr
@@ -550,6 +550,18 @@ When the server closes an attached `tilr`'s connection with close code 4000 (`su
 - **WHEN** both programs are installed and token retrieval succeeds but the explicit reload request fails
 - **THEN** deploy exits non-zero with an installed-but-reload-failed error, keeps both new programs and prints no success instructions or token
 
+#### Scenario: Token retrieval fails after service startup
+- **WHEN** service installation starts tilrd and token retrieval fails
+- **THEN** deploy stops the newly started daemon and restores the previous binaries and service configuration
+
+#### Scenario: A shared directory gains other files during deployment
+- **WHEN** deployment fails after creating a directory that has since gained unrelated files
+- **THEN** rollback preserves those files
+
+#### Scenario: An interrupted deployment leaves staging files
+- **WHEN** a later deploy finds staging directories from an interrupted deployment
+- **THEN** it removes abandoned staging directories, preserves staging directories owned by running installers, and exits non-zero before changing the installation if another installer is still running
+
 ### Requirement: Internal release fetching for deploy
 **ID**: tilr-cli-internal-release-fetching-for-deploy
 `tilrd fetch-release --platform P --out DIR [--cdn URL] [--archive FILE]` SHALL validate a release's checksum and both regular program members using the updater's checks, write its archive into DIR, and exit non-zero on failure. It SHALL remain hidden from help and SHALL NOT execute the programs. With `--archive`, it SHALL validate the local archive and adjacent `.sha256` without HTTP.
@@ -563,6 +575,20 @@ When the server closes an attached `tilr`'s connection with close code 4000 (`su
 #### Scenario: Bad checksum
 - **WHEN** a downloaded or supplied archive does not match its checksum
 - **THEN** the command exits non-zero without writing a release archive
+
+### Requirement: Reconnect backoff reset
+**ID**: tilr-cli-reconnect-backoff-reset
+A reconnect attempt of an attached client SHALL succeed only when the server sends the first `Frame` of the pane on the new connection, its answer to the subscription. A loss of the connection before it, including a failed send of replayed input or of the subscription, SHALL count as a failed attempt. The wait before the next attempt and the attempt counter SHALL reset only on that first `Frame`.
+
+**Verified by**: `client::a_server_closing_on_subscribe_is_retried_with_backoff`.
+
+#### Scenario: Server closes on Subscribe
+- **WHEN** after a reconnect the server lists the pane and then closes the connection on `Subscribe` without a frame, several times in a row
+- **THEN** each loss shows the error and the attempt number on the status line, the attempt number grows, and the waits before the next attempts are 0.1 s, 0.2 s, 0.4 s and so on up to 2 s
+
+#### Scenario: Reset on the first frame
+- **WHEN** a reconnect attempt receives the first frame of the pane
+- **THEN** the attempt counter restarts and the next loss is retried after 0.1 s
 
 ## Notes
 

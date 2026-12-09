@@ -1183,6 +1183,10 @@ message PaneHandover {
   // Legacy fields: delivery history is no longer written or restored at exec.
   repeated InputDeliveryState delivery_states = 16;
   repeated PendingDelivery pending_delivery = 17;
+  // Microseconds on the machine's monotonic clock (CLOCK_MONOTONIC, shared
+  // by every process) when the ages of pending_inputs were taken; the
+  // successor adds the time since to each age (0 = not recorded).
+  uint64 ages_taken_us = 18;
 }
 
 // An input message named by ClientMessage.seq whose bytes are not all
