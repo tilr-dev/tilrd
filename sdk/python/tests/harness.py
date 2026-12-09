@@ -203,6 +203,11 @@ class Tilrd:
             return rest.strip() if found else None
 
         url = await log.wait("tilrd did not start", listening)
+        # The panes are the built-in pane provider's: `pane.*` answers once it is up.
+        await log.wait(
+            "the pane provider did not come up",
+            lambda line: True if "instance panes is up" in line else None,
+        )
         return Tilrd(dir, process, log, url if url.startswith("ws") else f"ws://{url}")
 
     async def kill(self) -> None:
