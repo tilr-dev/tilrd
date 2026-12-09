@@ -8,6 +8,8 @@ mod common;
 use std::os::unix::fs::PermissionsExt;
 
 use common::Server;
+use common::bus::{BusOptions, BusServer};
+use common::bus_instances::{wait_instance, wait_up};
 use common::bus_panes::{raw, shell};
 use common::bus_profiles::{
     ProfileServer, Sink, create, default_profiles_dir, list_panes, profiles, secure_dir,
@@ -80,6 +82,57 @@ async fn profiles_dir_names_another_directory() {
     let listed = profiles(&bus).await;
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].name, "demo");
+}
+
+#[tokio::test]
+async fn the_pane_provider_reads_the_configuration_file_the_server_was_given() {
+    // `--config` names a file outside the configuration directory, and that file
+    // a profiles directory elsewhere again; the default directory has none.
+    let elsewhere = secure_dir();
+    let other = secure_dir();
+    write_in(&other, "demo", "command = [\"/bin/sh\"]", 0o600);
+    let file = elsewhere.join("my.toml");
+    std::fs::write(
+        &file,
+        format!("profiles_dir = {:?}\n", other.to_str().unwrap()),
+    )
+    .unwrap();
+    let server = BusServer::start(BusOptions {
+        args: vec!["--config".into(), file.to_str().unwrap().into()],
+        ..BusOptions::default()
+    });
+    let owner = server.owner().await;
+    let provider = wait_up(&server, &owner, "panes").await;
+    let seen = |listed: Vec<tilr_bus::pane::ProfileInfo>| {
+        listed
+            .iter()
+            .map(|profile| profile.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(seen(profiles(&owner).await), ["demo"]);
+    let pane = create(&owner, "demo", &[], "").await.unwrap();
+    assert_eq!(
+        (pane.profile.as_str(), pane.command.as_slice()),
+        ("demo", &["/bin/sh".to_owned()][..])
+    );
+
+    // A reload of the server reloads the provider (an exec in place): both keep
+    // the file.
+    server.reload().await;
+    server
+        .wait_logged("pane provider took over 1 pane(s) after a reload")
+        .await;
+    drop(owner);
+    let owner = server.owner().await;
+    let after = wait_instance(&server, &owner, "panes", "up again", |info| {
+        info.state == "up"
+    })
+    .await;
+    assert_eq!(after.pid, provider.pid, "the provider kept its pid");
+    assert_eq!(seen(profiles(&owner).await), ["demo"]);
+    let pane = create(&owner, "demo", &[], "").await.unwrap();
+    assert_eq!(pane.profile, "demo");
+    assert_eq!(list_panes(&owner).await.len(), 2);
 }
 
 #[tokio::test]

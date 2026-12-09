@@ -34,14 +34,29 @@
 //! max_bytes = "64MB"
 //! ```
 
-use std::path::Path;
-#[cfg(feature = "panes")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
 pub use tilrd_common::paths::default_config_path as default_path;
+
+/// The configuration file the server was given, absolute ([`set_server_file`]).
+static SERVER_FILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Keep the configuration file the server was given (`--config` or
+/// `TILR_CONFIG`), made absolute against the directory it starts in, for what it
+/// starts that must read the same file: the built-in pane provider, which runs
+/// elsewhere (`bus::config`).
+pub fn set_server_file(path: &Path) {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let _ = SERVER_FILE.set(path);
+}
+
+/// The file [`set_server_file`] kept; `None`: the server reads the default one.
+pub fn server_file() -> Option<&'static Path> {
+    SERVER_FILE.get().map(PathBuf::as_path)
+}
 
 /// Browser origins allowed when neither the file nor the command line says:
 /// the Tilr app's page (`tilr://app`), its terminal app (`tilr://tilr`), and

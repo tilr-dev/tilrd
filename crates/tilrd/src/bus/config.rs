@@ -84,11 +84,18 @@ pub fn builtin_panes_rights() -> Rights {
 }
 
 fn builtin_panes_module() -> Module {
+    let mut command = vec![crate::exe().to_string_lossy().into_owned()];
+    // The configuration file the server was given, so that the provider reads the
+    // same profiles and protects the same files. An argument, not `TILR_CONFIG`:
+    // its own reload (an exec in place) keeps its arguments, and the panes do not
+    // get it in their environment. Without one it reads the default, as the
+    // server does.
+    if let Some(file) = crate::config::server_file() {
+        command.extend(["--config".to_owned(), file.to_string_lossy().into_owned()]);
+    }
+    command.push("panes".to_owned());
     Module {
-        command: vec![
-            crate::exe().to_string_lossy().into_owned(),
-            "panes".to_owned(),
-        ],
+        command,
         // The home directory: the configuration directory need not exist.
         cwd: Some("~".to_owned()),
         env: BTreeMap::new(),

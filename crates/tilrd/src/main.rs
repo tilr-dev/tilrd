@@ -392,6 +392,9 @@ fn server_options(cli: Cli) -> anyhow::Result<supervisor::Options> {
         lock_fd: cli.lock_fd,
     });
     let config = config::load(cli.config.as_deref())?;
+    if let Some(file) = cli.config.as_deref() {
+        config::set_server_file(file);
+    }
     let allow_origins = config::allow_origins(cli.allow_origins, &config);
     #[cfg(feature = "panes")]
     {
