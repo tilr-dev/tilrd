@@ -4,6 +4,57 @@ mod common;
 
 use common::*;
 
+#[test]
+#[should_panic(
+    expected = "ps for PID 42 failed (exit status: 1): stdout=\"\", stderr=\"Operation not permitted\""
+)]
+fn process_alive_reports_ps_failure() {
+    let output = Command::new("sh")
+        .args(["-c", "echo 'Operation not permitted' >&2; exit 1"])
+        .output()
+        .unwrap();
+    process_alive_from_ps(42, Ok(output));
+}
+
+#[test]
+#[should_panic(
+    expected = "ps for PID 42 failed (exit status: 0): stdout=\"\", stderr=\"Failure calling sysctl"
+)]
+fn process_alive_reports_ps_stderr_on_success() {
+    let output = Command::new("sh")
+        .args(["-c", "echo 'Failure calling sysctl' >&2; exit 0"])
+        .output()
+        .unwrap();
+    process_alive_from_ps(42, Ok(output));
+}
+
+#[test]
+#[should_panic(expected = "ps for PID 42 failed (exit status: 2)")]
+fn process_alive_reports_unexpected_ps_status() {
+    let output = Command::new("sh").args(["-c", "exit 2"]).output().unwrap();
+    process_alive_from_ps(42, Ok(output));
+}
+
+#[test]
+#[should_panic(expected = "could not run ps for PID 42: Operation not permitted")]
+fn process_alive_reports_ps_spawn_failure() {
+    let error = std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "Operation not permitted",
+    );
+    process_alive_from_ps(42, Err(error));
+}
+
+#[test]
+fn process_alive_checks_running_and_reaped_processes() {
+    assert!(process_alive(std::process::id()));
+
+    let mut child = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+    let pid = child.id();
+    assert!(child.wait().unwrap().success());
+    assert!(!process_alive(pid));
+}
+
 /// Walk each reconnect boundary under explicit controller release. The FIFO
 /// makes output happen only after Unsubscribe has been acknowledged. The ready
 /// marker has no trailing bytes that could produce another frame after it is seen.

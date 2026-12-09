@@ -455,7 +455,7 @@ by `::ClassName::test_name`. The report preserves those citations in separate
 `cargo_tests` and `python_tests` JSON fields and identifies both kinds in Markdown.
 Capability-level Purpose citations do not cover individual requirements. Named
 citations record evidence; coverage generation does not run or check those tests.
-Without a local report, it preserves the last run from the current `coverage.json`; use `./dt coverage --report PATH` to read another `report.json` explicitly. A missing `--report PATH` or an unreadable previous `coverage.json` is an error (exit 2) that leaves the existing coverage files untouched: delete the file or pass `--report`.
+Without a local report, it preserves the last run from the current `coverage.json`. Use `./dt coverage --report PATH` to read another `report.json` explicitly. A missing explicit report, an unreadable or malformed selected report, or an unreadable previous `coverage.json` causes exit 2 with the file path and reason on stderr and leaves both coverage files untouched. If the previous `coverage.json` is unreadable, delete it or pass a valid `--report PATH`.
 
 ## Gotchas
 

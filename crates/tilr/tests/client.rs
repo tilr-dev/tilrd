@@ -902,54 +902,59 @@ impl Drop for Terminal {
     }
 }
 
+fn open_test_pty() -> (OwnedFd, std::fs::File) {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // Allocate close-on-exec atomically: another test may fork at any point.
+    // SAFETY: posix_openpt takes flags only and returns a new owned fd.
+    let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+    assert!(master >= 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: master is a newly allocated descriptor.
+    let master = unsafe { OwnedFd::from_raw_fd(master) };
+    // SAFETY: grantpt/unlockpt operate on our owned PTY master.
+    assert_eq!(unsafe { libc::grantpt(master.as_raw_fd()) }, 0);
+    assert_eq!(unsafe { libc::unlockpt(master.as_raw_fd()) }, 0);
+    let mut name = [0 as libc::c_char; 128];
+    #[cfg(target_os = "macos")]
+    // SAFETY: TIOCPTYGNAME writes at most 128 bytes to the supplied buffer.
+    let named = unsafe {
+        libc::ioctl(
+            master.as_raw_fd(),
+            libc::TIOCPTYGNAME as _,
+            name.as_mut_ptr(),
+        )
+    };
+    #[cfg(target_os = "linux")]
+    // SAFETY: name is a writable buffer with the given size.
+    let named = unsafe { libc::ptsname_r(master.as_raw_fd(), name.as_mut_ptr(), name.len()) };
+    assert_eq!(named, 0);
+    // SAFETY: the successful name query wrote a NUL-terminated path.
+    let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+    use std::os::unix::ffi::OsStrExt;
+    // Rust's file opens set CLOEXEC atomically, including for the slave.
+    let slave = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(std::ffi::OsStr::from_bytes(name.to_bytes()))
+        .unwrap();
+    let size = libc::winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: ioctl reads a valid winsize on our PTY.
+    assert_eq!(
+        unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &size) },
+        0
+    );
+    (master, slave)
+}
+
 impl Terminal {
     fn spawn(mut command: Command) -> Self {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        // Allocate close-on-exec atomically: another test may fork at any point.
-        // SAFETY: posix_openpt takes flags only and returns a new owned fd.
-        let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
-        assert!(master >= 0, "{}", std::io::Error::last_os_error());
-        // SAFETY: master is a newly allocated descriptor.
-        let master = unsafe { OwnedFd::from_raw_fd(master) };
-        // SAFETY: grantpt/unlockpt operate on our owned PTY master.
-        assert_eq!(unsafe { libc::grantpt(master.as_raw_fd()) }, 0);
-        assert_eq!(unsafe { libc::unlockpt(master.as_raw_fd()) }, 0);
-        let mut name = [0 as libc::c_char; 128];
-        #[cfg(target_os = "macos")]
-        // SAFETY: TIOCPTYGNAME writes at most 128 bytes to the supplied buffer.
-        let named = unsafe {
-            libc::ioctl(
-                master.as_raw_fd(),
-                libc::TIOCPTYGNAME as _,
-                name.as_mut_ptr(),
-            )
-        };
-        #[cfg(target_os = "linux")]
-        // SAFETY: name is a writable buffer with the given size.
-        let named = unsafe { libc::ptsname_r(master.as_raw_fd(), name.as_mut_ptr(), name.len()) };
-        assert_eq!(named, 0);
-        // SAFETY: the successful name query wrote a NUL-terminated path.
-        let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
-        use std::os::unix::ffi::OsStrExt;
-        // Rust's file opens set CLOEXEC atomically, including for the slave.
-        let slave = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOCTTY)
-            .open(std::ffi::OsStr::from_bytes(name.to_bytes()))
-            .unwrap();
-        let size = libc::winsize {
-            ws_row: 24,
-            ws_col: 80,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        // SAFETY: ioctl reads a valid winsize on our PTY.
-        assert_eq!(
-            unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &size) },
-            0
-        );
+        let (master, slave) = open_test_pty();
         command
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
@@ -1249,6 +1254,8 @@ enum Serve {
     CloseOnKey,
     /// Hello, then it closes on `ListPanes` without answering.
     CloseOnListPanes,
+    /// Hello and the pane list, then it closes on Subscribe without a frame.
+    CloseOnSubscribe,
     /// Accepts and says nothing, not even the WebSocket handshake.
     Silent,
     /// Keep the connection open but never acknowledge keys.
@@ -1262,6 +1269,8 @@ enum Serve {
 struct FakeServer {
     url: String,
     accepted: std::sync::Arc<AtomicU32>,
+    /// When it accepted each connection, in order.
+    accepted_at: std::sync::mpsc::Receiver<Instant>,
     /// The text of the keys it was sent.
     keys: std::sync::mpsc::Receiver<String>,
     subscriptions: std::sync::mpsc::Receiver<(usize, u32, u32)>,
@@ -1276,10 +1285,12 @@ impl FakeServer {
         let (key_tx, keys) = std::sync::mpsc::channel();
         let (size_tx, subscriptions) = std::sync::mpsc::channel();
         let (finalize_tx, finalized) = std::sync::mpsc::channel();
+        let (at_tx, accepted_at) = std::sync::mpsc::channel();
         let counter = accepted.clone();
         std::thread::spawn(move || {
             for (n, stream) in listener.incoming().enumerate() {
                 let Ok(stream) = stream else { return };
+                let _ = at_tx.send(Instant::now());
                 let serve = script[n.min(script.len() - 1)];
                 counter.fetch_add(1, Ordering::SeqCst);
                 let keys = key_tx.clone();
@@ -1293,6 +1304,7 @@ impl FakeServer {
         Self {
             url,
             accepted,
+            accepted_at,
             keys,
             subscriptions,
             finalized,
@@ -1383,6 +1395,9 @@ fn fake_connection(
                 } else {
                     Ok(())
                 }
+            }
+            client_message::Msg::Subscribe(_) if matches!(serve, Serve::CloseOnSubscribe) => {
+                return;
             }
             client_message::Msg::Subscribe(_) => {
                 let _ = sizes.send((number, cols, rows));
@@ -1486,12 +1501,76 @@ fn terminal_drop_reaps_its_client_even_during_panic() {
     }
 }
 
+fn wait_for_probe_exit(child: &mut std::process::Child, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::park_timeout(remaining.min(Duration::from_millis(10)));
+    }
+}
+
+fn read_probe_output(mut pipe: impl Read + AsRawFd) -> Vec<u8> {
+    let fd = pipe.as_raw_fd();
+    // SAFETY: both fcntl calls operate on the pipe owned by this function.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    assert_ne!(flags, -1, "{}", std::io::Error::last_os_error());
+    assert_eq!(
+        unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    let mut bytes = Vec::new();
+    if let Err(error) = pipe.read_to_end(&mut bytes) {
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock, "{error}");
+    }
+    bytes
+}
+
+fn finish_probe(mut child: std::process::Child, timeout: Duration) -> (bool, Output) {
+    let timed_out = !wait_for_probe_exit(&mut child, timeout);
+    if timed_out {
+        // SAFETY: the probe owns a private process group, and its leader has
+        // not been reaped. Kill the group before releasing that PID.
+        let result = unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+        if result == -1 {
+            let error = std::io::Error::last_os_error();
+            assert_eq!(
+                error.raw_os_error(),
+                Some(libc::ESRCH),
+                "kill probe: {error}"
+            );
+        }
+        assert!(
+            wait_for_probe_exit(&mut child, Duration::from_secs(2)),
+            "probe did not exit after SIGKILL"
+        );
+    }
+    // try_wait has reaped the probe, so all of its output is available.
+    // Avoid waiting for EOF: on macOS, a concurrent fork can inherit a pipe
+    // writer before Rust sets CLOEXEC.
+    let output = Output {
+        status: child.wait().unwrap(),
+        stdout: read_probe_output(child.stdout.take().unwrap()),
+        stderr: read_probe_output(child.stderr.take().unwrap()),
+    };
+    (timed_out, output)
+}
+
 // @spec test-client-lifetime/test-owned-client-lifetime
 #[test]
 fn terminal_children_do_not_inherit_pty_descriptors() {
-    let machine = Machine::new();
-    let server = FakeServer::start(vec![Serve::Fully]);
-    let mut other = attach_to_fake(&machine, &server);
+    // Keep both sets of descriptors live across exec, as when another test
+    // terminal exists. A probe with a controlling terminal can hang on exit
+    // on macOS if it inherits its own master.
+    let _other_pty = open_test_pty();
+    let _probe_pty = open_test_pty();
     let mut command = Command::new("/bin/sh");
     command.args([
         "-c",
@@ -1500,12 +1579,58 @@ case "$fd" in /dev/fd/[012]) continue ;; esac
 if test -t "${fd##*/}"; then echo "inherited tty: $fd"; exit 1; fi
 done"#,
     ]);
-    let mut probe = Terminal::spawn(command);
-    let status = probe.child.wait().unwrap();
-    probe.read();
-    other.child.kill().unwrap();
-    other.child.wait().unwrap();
-    assert!(status.success(), "{}", probe.seen);
+    let probe = command
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (timed_out, output) = finish_probe(probe, Duration::from_secs(5));
+    assert!(
+        !timed_out && output.status.success(),
+        "PTY descriptor probe {}: {}{}",
+        if timed_out { "timed out" } else { "failed" },
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[test]
+fn hung_pty_descriptor_probe_is_killed_and_reaped() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let probe = Command::new("/bin/sh")
+        .args(["-c", "printf 'probe ready\n'; IFS= read -r line"])
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = probe.id() as libc::pid_t;
+    let mut ready = libc::pollfd {
+        fd: probe.stdout.as_ref().unwrap().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll is given one initialized descriptor owned by the probe handle.
+    let polled = unsafe { libc::poll(&raw mut ready, 1, 5000) };
+    // Keep the stdin writer in Child so the read cannot complete before SIGKILL.
+    let (timed_out, output) = finish_probe(probe, Duration::from_millis(100));
+    assert_eq!(polled, 1, "probe never became ready: {output:?}");
+    assert!(timed_out, "probe exited before its deadline: {output:?}");
+    assert_eq!(output.stdout, b"probe ready\n");
+    assert_eq!(output.status.signal(), Some(libc::SIGKILL));
+
+    let mut status = 0;
+    // SAFETY: waitpid writes to a valid status pointer for this exact child PID.
+    let waited = unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) };
+    assert_eq!(
+        (waited, std::io::Error::last_os_error().raw_os_error()),
+        (-1, Some(libc::ECHILD)),
+        "probe was not reaped"
+    );
 }
 
 // @spec protocol/input-delivery-identities-have-a-bounded-lifetime
@@ -1553,6 +1678,45 @@ fn an_error_right_after_a_reconnect_is_retried() {
     terminal.expect("[detached from pane");
     assert!(terminal.child.wait().unwrap().success());
     assert_eq!(server.accepted(), 3);
+}
+
+// @spec tilr-cli/reconnect-backoff-reset
+#[test]
+fn a_server_closing_on_subscribe_is_retried_with_backoff() {
+    let machine = Machine::new();
+    let mut script = vec![Serve::ThenClose];
+    script.extend([Serve::CloseOnSubscribe; 4]);
+    script.extend([Serve::ThenClose, Serve::CloseOnSubscribe, Serve::Fully]);
+    let server = FakeServer::start(script);
+    let mut terminal = attach_to_fake(&machine, &server);
+    terminal.expect("fake screen 6");
+    let at: Vec<Instant> = server.accepted_at.try_iter().collect();
+    assert!(at.len() >= 6, "{} connections", at.len());
+    // No frame came on connections 2 to 5, so each loss is a failed attempt:
+    // the waits after them double from 0.1 s. A wait only adds to a gap.
+    for (n, wait_ms) in [(2, 100), (3, 200), (4, 400), (5, 800)] {
+        let gap = at[n] - at[n - 1];
+        assert!(
+            gap >= Duration::from_millis(wait_ms),
+            "connection {} came {gap:?} after the one before",
+            n + 1
+        );
+    }
+    // The same attempt counter as refused connections, not reset in between.
+    assert!(
+        terminal.seen.contains("reconnecting… (attempt 4;"),
+        "{:?}",
+        terminal.seen
+    );
+    // Connection 6 sent a frame, so the counter starts again: the loss on
+    // Subscribe of connection 7 is attempt 1.
+    terminal.expect("fake screen 8");
+    let served = terminal.seen.find("fake screen 6").unwrap();
+    let after = &terminal.seen[served..];
+    assert!(after.contains("reconnecting… (attempt 1;"), "{after:?}");
+    terminal.write("\x1dd");
+    terminal.expect("[detached from pane");
+    assert!(terminal.child.wait().unwrap().success());
 }
 
 #[test]
@@ -1914,6 +2078,112 @@ fn deploy_rolls_back_both_programs_when_remote_start_or_service_fails() {
     }
 }
 
+#[test]
+fn deploy_rollback_preserves_other_files_in_created_directories() {
+    let machine = Machine::new();
+    let bin = deploy_ssh(&machine, deploy_uname());
+    let archive = deploy_archive(
+        &machine,
+        br#"#!/bin/sh
+case "$1" in
+    --version) echo 'tilr 9.9.9';;
+    token)
+        mkdir "$HOME/.local/share"
+        echo 'unrelated data' > "$HOME/.local/share/keep"
+        echo 'remote token failure' >&2
+        exit 1;;
+esac
+"#,
+        b"#!/bin/sh\necho 'tilrd 9.9.9'\n",
+    );
+    assert!(!machine.dir.join(".local").exists());
+    let output = machine
+        .command(&[
+            "deploy",
+            "--archive",
+            archive.to_str().unwrap(),
+            "user@host",
+        ])
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("remote token failure"));
+    assert_eq!(
+        std::fs::read(machine.dir.join(".local/share/keep")).unwrap(),
+        b"unrelated data\n"
+    );
+    assert!(!machine.dir.join(".local/bin").exists());
+}
+
+#[test]
+fn deploy_removes_staging_left_by_an_interrupted_install() {
+    let machine = Machine::new();
+    let bin = deploy_ssh(&machine, deploy_uname());
+    let installed = machine.dir.join(".local/bin");
+    let stale = installed.join(".tilr-deploy.aB3dEf90");
+    let owner = std::process::id();
+    let identity = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "LC_ALL=C TZ=UTC0 ps -p \"$1\" -o lstart= | cksum",
+            "sh",
+        ])
+        .arg(owner.to_string())
+        .output()
+        .unwrap();
+    assert!(identity.status.success());
+    let identity = String::from_utf8(identity.stdout).unwrap();
+    let stamp = identity.split_whitespace().next().unwrap();
+    let active = installed.join(format!(".tilr-deploy.{owner}.{stamp}.aB3dEf90"));
+    let recycled = installed.join(format!(".tilr-deploy.{owner}.9999999999.aB3dEf90"));
+    std::fs::create_dir_all(&stale).unwrap();
+    std::fs::create_dir(&active).unwrap();
+    std::fs::create_dir(&recycled).unwrap();
+    std::fs::write(stale.join("archive.tar.gz"), b"partial archive").unwrap();
+    let archive = deploy_archive(
+        &machine,
+        b"#!/bin/sh\ncase \"$1\" in --version) echo 'tilr 9.9.9';; token) echo token;; esac\n",
+        b"#!/bin/sh\necho 'tilrd 9.9.9'\n",
+    );
+    let deploy = || {
+        machine
+            .command(&[
+                "deploy",
+                "--archive",
+                archive.to_str().unwrap(),
+                "user@host",
+            ])
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap()
+    };
+    let output = deploy();
+    assert!(!output.status.success());
+    assert!(
+        !stale.exists(),
+        "deploy left the interrupted install behind"
+    );
+    assert!(
+        !recycled.exists(),
+        "deploy kept staging after its owner's PID was recycled"
+    );
+    assert!(
+        active.is_dir(),
+        "deploy removed a live install's staging directory"
+    );
+    assert!(!installed.join("tilr").exists());
+    assert!(!installed.join("tilrd").exists());
+    std::fs::remove_dir(&active).unwrap();
+    executable_script(&bin.join("ps"), "#!/bin/sh\nexit 1\n");
+    let output = deploy();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 // @spec reload/installation-requests-reload-explicitly
 #[test]
 fn deploy_reloads_a_server_on_a_custom_socket() {
@@ -2089,6 +2359,156 @@ fn deploy_restores_service_configuration_when_the_manager_refuses_it() {
         }
         assert!(!machine.dir.join(".local/bin").exists());
         assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
+fn deploy_launchd_rollback_boots_out_only_a_newly_registered_agent() {
+    for (outcome, error, expected_registration) in [
+        ("refused", "foreign plist", Some("previous")),
+        ("standalone", "token failed", Some("previous")),
+        ("bootstrapped", "token failed", None),
+    ] {
+        let machine = Machine::new();
+        let bin = deploy_ssh(&machine, deploy_uname());
+        // Only the remote installer needs to take the Darwin branch.
+        executable_script(&bin.join("uname"), "#!/bin/sh\necho Darwin\n");
+        let config = machine.dir.join("Library/LaunchAgents/sh.tilr.tilrd.plist");
+        let registration = machine.dir.join("launchd.registration");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, b"previous plist").unwrap();
+        std::fs::write(&registration, b"previous").unwrap();
+        executable_script(
+            &bin.join("launchctl"),
+            r#"#!/bin/sh
+case "$1" in
+    print)
+        [ -e "$HOME/launchd.registration" ] || exit 1
+        echo 'state = waiting';;
+    bootout) rm "$HOME/launchd.registration";;
+    *) exit 1;;
+esac
+"#,
+        );
+        let client = br#"#!/bin/sh
+case "$1" in
+    --version) echo 'tilr 9.9.9';;
+    service)
+        path="$HOME/Library/LaunchAgents/sh.tilr.tilrd.plist"
+        case "$INSTALL_OUTCOME" in
+            refused) echo 'foreign plist' >&2; exit 1;;
+            standalone)
+                echo changed > "$path"
+                echo "tilr: installed $path: tilrd starts at login (launchd); one runs already";;
+            bootstrapped)
+                echo changed > "$path"
+                printf replacement > "$HOME/launchd.registration"
+                echo "tilr: installed $path: tilrd starts at login and again if it fails (launchd); its log is log";;
+        esac;;
+    token) echo 'token failed' >&2; exit 1;;
+    *) exit 1;;
+esac
+"#;
+        let archive = deploy_archive(&machine, client, b"#!/bin/sh\necho 'tilrd 9.9.9'\n");
+        let output = machine
+            .command(&[
+                "deploy",
+                "--service",
+                "--archive",
+                archive.to_str().unwrap(),
+                "user@host",
+            ])
+            .env("INSTALL_OUTCOME", outcome)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(error));
+        assert_eq!(std::fs::read(&config).unwrap(), b"previous plist");
+        if let Some(expected) = expected_registration {
+            assert_eq!(std::fs::read_to_string(&registration).unwrap(), expected);
+        } else {
+            assert!(!registration.exists());
+        }
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn deploy_rolls_back_service_start_when_token_fails() {
+    for already_running in [false, true] {
+        let machine = Machine::new();
+        let bin = deploy_ssh(&machine, deploy_uname());
+        let config = machine.dir.join(".config/systemd/user/tilr.service");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, b"previous service configuration").unwrap();
+        machine.make_runtime_dir();
+        if already_running {
+            std::fs::write(machine.socket(), b"preexisting daemon").unwrap();
+        }
+        executable_script(
+            &bin.join("systemctl"),
+            r#"#!/bin/sh
+[ "$1" = --user ] || exit 1
+case "$2" in
+    show-environment | disable | daemon-reload) exit 0;;
+    is-enabled) exit 1;;
+    is-active) [ -e "$TILR_RUNTIME_DIR/tilrd.sock" ];;
+    enable)
+        [ "$3" = --now ] && [ "$4" = tilr.service ] || exit 1
+        [ -e "$TILR_RUNTIME_DIR/tilrd.sock" ] ||
+            touch "$TILR_RUNTIME_DIR/tilrd.sock";;
+    stop)
+        [ -x "$HOME/.local/bin/tilrd" ] &&
+            grep -qx changed "$XDG_CONFIG_HOME/systemd/user/tilr.service" &&
+            rm "$TILR_RUNTIME_DIR/tilrd.sock";;
+    *) exit 1;;
+esac
+"#,
+        );
+        executable_script(&bin.join("loginctl"), "#!/bin/sh\necho yes\n");
+        let archive = deploy_archive(
+            &machine,
+            br#"#!/bin/sh
+case "$1" in
+    --version) echo 'tilr 9.9.9';;
+    service)
+        echo changed > "$XDG_CONFIG_HOME/systemd/user/tilr.service"
+        systemctl --user enable --now tilr.service;;
+    token)
+        [ -e "$TILR_RUNTIME_DIR/tilrd.sock" ] || exit 1
+        echo 'token failed after service start' >&2
+        exit 1;;
+    *) exit 1;;
+esac
+"#,
+            b"#!/bin/sh\necho 'tilrd 9.9.9'\n",
+        );
+        let output = machine
+            .command(&[
+                "deploy",
+                "--service",
+                "--archive",
+                archive.to_str().unwrap(),
+                "user@host",
+            ])
+            .env("XDG_CONFIG_HOME", machine.dir.join(".config"))
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("token failed after service start")
+        );
+        assert_eq!(
+            std::fs::read(&config).unwrap(),
+            b"previous service configuration"
+        );
+        assert_eq!(
+            machine.socket().exists(),
+            already_running,
+            "rollback must stop only the daemon started by this deploy"
+        );
     }
 }
 
