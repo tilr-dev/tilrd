@@ -1705,21 +1705,51 @@ fn applied(
         },
     );
     let host = h.events.clone();
+    let caller = caller.clone();
     tokio::spawn(async move {
         tokio::time::sleep(PROBE_TIMEOUT).await;
-        let _ = host.with(move |h| probe_expired(h, probe));
+        if caller.trusted {
+            let _ = host.with(move |h| probe_expired(h, probe, None));
+            return;
+        }
+        let Ok(waiting) = host.queue(move |h| {
+            h.st.probes
+                .get(&probe)
+                .into_iter()
+                .flat_map(|probe| &probe.waiting)
+                .filter_map(|&id| Some((id, h.panes.get(&id)?.created_by.clone())))
+                .collect::<Vec<_>>()
+        }) else {
+            return;
+        };
+        let Ok(waiting) = waiting.await else {
+            return;
+        };
+        let mut allowed = HashSet::new();
+        for (pane_id, creator) in waiting {
+            let check = authorize_request::Request::PaneClose(PaneAccessCheck {
+                pane_id: pane_id.to_string(),
+                creator,
+            });
+            if authorize(&caller, check).await.is_ok() {
+                allowed.insert(pane_id);
+            }
+        }
+        let _ = host.with(move |h| probe_expired(h, probe, Some(allowed)));
     });
     Answer::Later(rx)
 }
 
-/// A pane that cannot report its counters within 5 s is closed; the answer comes
-/// once it is gone, without it.
-fn probe_expired(h: &mut Host, probe: u64) {
-    let Some(waiting) = h.st.probes.get(&probe).map(|probe| probe.waiting.clone()) else {
+/// Omit unresponsive panes. For those the caller may close, wait until each exits.
+fn probe_expired(h: &mut Host, id: u64, allowed: Option<HashSet<PaneId>>) {
+    let Some(probe) = h.st.probes.get_mut(&id) else {
         return;
     };
-    for pane_id in waiting {
-        if let Some(p) = h.panes.get_mut(&pane_id)
+    if let Some(allowed) = allowed {
+        probe.waiting.retain(|pane_id| allowed.contains(pane_id));
+    }
+    for pane_id in &probe.waiting {
+        if let Some(p) = h.panes.get_mut(pane_id)
             && !p.probe_killed
         {
             p.probe_killed = true;
@@ -1730,6 +1760,7 @@ fn probe_expired(h: &mut Host, probe: u64) {
             }
         }
     }
+    finish_probe(&mut h.st, id);
 }
 
 fn finish_probe(st: &mut PanesState, id: u64) {

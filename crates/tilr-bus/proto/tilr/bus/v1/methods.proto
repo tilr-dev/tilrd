@@ -194,6 +194,8 @@ message AuthorizeRequest {
   oneof request {
     PaneCreateCheck pane_create = 2;
     PaneAccessCheck pane_access = 3;
+    // Permission for pane.applied to close an unresponsive pane.
+    PaneAccessCheck pane_close = 4;
   }
 }
 

@@ -1096,7 +1096,7 @@ async fn a_per_call_credential_is_a_bearer() {
 
 /// `pane.*` is a core method like the others: a token's `call` rights decide it, and a
 /// per-call credential decides it alone, the pane's own checks (`PaneCreate`,
-/// `PaneAccess`) included. Which panes a right reaches is `bus-pane-rights`'.
+/// `PaneAccess`) included.
 #[tokio::test]
 async fn pane_calls_follow_call_rights_and_a_per_call_credential() {
     use tilr_bus::pane::{CreateRequest, ListReply, ListRequest, PaneInfo};
@@ -1120,20 +1120,63 @@ async fn pane_calls_follow_call_rights_and_a_per_call_credential() {
         .unwrap_err();
     assert_eq!(error.code, codes::DENIED, "{error}");
 
-    // A per-call credential of `pane.*`: created and listed.
-    let (bearer, _) = mint(&owner, "bearer", Rights::default().call(&["pane.*"])).await;
+    // A credential can authorize an unprofiled pane and still refuse either
+    // kind of request override.
+    let (unrestricted, _) = mint(
+        &owner,
+        "unrestricted",
+        Rights {
+            pane: vec!["unrestricted".into()],
+            ..Rights::default().call(&["pane.create"])
+        },
+    )
+    .await;
+    for request in [
+        create.clone(),
+        CreateRequest {
+            command: Vec::new(),
+            cwd: "/".into(),
+            ..create.clone()
+        },
+    ] {
+        let error = t1
+            .call_typed::<_, PaneInfo>("pane.create", &request, with(&unrestricted))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, codes::DENIED, "{error}");
+    }
+
+    // A per-call credential with method and pane creation rights.
+    let (bearer, _) = mint(
+        &owner,
+        "bearer",
+        Rights {
+            pane: vec!["unrestricted".into(), "override".into()],
+            ..Rights::default().call(&["pane.*"])
+        },
+    )
+    .await;
     let info: PaneInfo = t1
         .call_typed("pane.create", &create, with(&bearer))
         .await
         .expect("pane.create with the credential");
+    assert_eq!(info.created_by, "token:t-1");
     let reply: ListReply = t1
         .call_typed("pane.list", &ListRequest {}, with(&bearer))
         .await
         .expect("pane.list with the credential");
     assert!(listed(&reply, &info.pane_id), "{reply:?}");
 
-    // A token of `pane.list` alone: lists, does not create.
-    let (lister, _) = mint(&owner, "lister", Rights::default().call(&["pane.list"])).await;
+    // Access to every pane does not grant another method.
+    let (lister, _) = mint(
+        &owner,
+        "lister",
+        Rights {
+            pane: vec!["access:any".into()],
+            ..Rights::default().call(&["pane.list"])
+        },
+    )
+    .await;
     let t2 = participant(&server, &lister, "lister").await;
     let reply: ListReply = t2
         .call_typed("pane.list", &ListRequest {}, CallOptions::default())
@@ -1145,6 +1188,106 @@ async fn pane_calls_follow_call_rights_and_a_per_call_credential() {
         .await
         .unwrap_err();
     assert_eq!(error.code, codes::DENIED, "{error}");
+}
+
+/// Own access follows the connection identity, with the per-call credential
+/// deciding whether it may also reach panes created by another identity.
+#[tokio::test]
+async fn pane_access_is_limited_to_the_creator_by_default() {
+    use std::collections::BTreeSet;
+
+    use common::bus_panes::{Watching, create_shell};
+    use prost::Message;
+    use tilr_bus::pane::{
+        CloseRequest, InputRequest, ListReply, ListRequest, RawInput, ReadReply, ReadRequest,
+        ResizeRequest, input_request,
+    };
+
+    let server = start();
+    let owner = server.owner().await;
+    let rights = Rights {
+        pane: vec!["unrestricted".into(), "override".into()],
+        ..Rights::default().call(&["pane.*"])
+    };
+    let (own, _) = mint(&owner, "own", rights).await;
+    let own = participant(&server, &own, "own").await;
+    let (any, _) = mint(
+        &owner,
+        "any",
+        Rights {
+            pane: vec!["access:any".into()],
+            ..Rights::default().call(&["pane.*"])
+        },
+    )
+    .await;
+    let foreign = create_shell(&owner).await;
+    let local = create_shell(&own).await;
+    assert_eq!(local.created_by, "token:own");
+
+    let list = |bus: Bus, options| async move {
+        let reply: ListReply = bus
+            .call_typed("pane.list", &ListRequest {}, options)
+            .await
+            .unwrap();
+        reply
+            .panes
+            .into_iter()
+            .map(|pane| pane.pane_id)
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(
+        list(own.clone(), CallOptions::default()).await,
+        BTreeSet::from([local.pane_id.clone()])
+    );
+    let both = BTreeSet::from([foreign.pane_id.clone(), local.pane_id.clone()]);
+    assert_eq!(list(own.clone(), with(&any)).await, both);
+    assert_eq!(list(owner, CallOptions::default()).await, both);
+
+    // Every denial reports the exact name supplied, even when it parsed.
+    let pane_id = foreign.pane_id.to_ascii_uppercase();
+    let no_such_pane = |error: BusError| {
+        assert_eq!(error.code, codes::NOT_FOUND, "{error}");
+        assert_eq!(error.message, format!("no such pane: {pane_id}"));
+    };
+    let read = ReadRequest {
+        pane_id: pane_id.clone(),
+        ..Default::default()
+    };
+    let input = InputRequest {
+        pane_id: pane_id.clone(),
+        input: Some(input_request::Input::Raw(RawInput {
+            data: Bytes::from_static(b"\n"),
+        })),
+        ..Default::default()
+    };
+    let resize = ResizeRequest {
+        pane_id: pane_id.clone(),
+        cols: 81,
+        rows: 25,
+        ..Default::default()
+    };
+    let close = CloseRequest {
+        pane_id: pane_id.clone(),
+    };
+    for (method, payload) in [
+        ("pane.read", read.encode_to_vec()),
+        ("pane.input", input.encode_to_vec()),
+        ("pane.resize", resize.encode_to_vec()),
+        ("pane.close", close.encode_to_vec()),
+    ] {
+        no_such_pane(
+            own.call(method, payload, CallOptions::default())
+                .await
+                .unwrap_err(),
+        );
+    }
+    let mut output = Watching::open(&own, &pane_id).await.unwrap();
+    no_such_pane(output.next_frame().await.unwrap().unwrap_err());
+    let reply: ReadReply = own
+        .call_typed("pane.read", &read, with(&any))
+        .await
+        .unwrap();
+    assert!(reply.alive);
 }
 
 /// A check appended to a token sees the facts of the call in every check made for
@@ -1166,7 +1309,19 @@ async fn pane_checks_see_the_call_they_are_made_for() {
         .call_typed("pane.create", &create, CallOptions::default())
         .await
         .expect("the owner's pane");
-    let (panes, _) = mint(&owner, "panes", Rights::default().call(&["pane.*"])).await;
+    let (panes, _) = mint(
+        &owner,
+        "panes",
+        Rights {
+            pane: vec![
+                "access:any".into(),
+                "unrestricted".into(),
+                "override".into(),
+            ],
+            ..Rights::default().call(&["pane.*"])
+        },
+    )
+    .await;
 
     // The connection's token narrowed to `pane.list`: it lists the pane, and
     // creates none.
@@ -1231,7 +1386,19 @@ async fn a_profile_is_read_only_after_pane_create_is_authorized() {
         profile: "demo".to_owned(),
         ..Default::default()
     };
-    let (panes, _) = mint(&owner, "panes", Rights::default().call(&["pane.*"])).await;
+    let (panes, _) = mint(
+        &owner,
+        "panes",
+        Rights {
+            pane: vec![
+                "profile:demo".into(),
+                "unrestricted".into(),
+                "override".into(),
+            ],
+            ..Rights::default().call(&["pane.*"])
+        },
+    )
+    .await;
 
     // Narrowed to `pane.list`: denied at the call.
     let lister = panes.attenuate(r#"check if method("pane.list");"#).unwrap();
@@ -2017,7 +2184,15 @@ async fn the_pane_provider_asks_for_the_callers_pane_rights() {
     );
     // A participant whose credential refuses overrides: the call passes the broker,
     // the provider's question is refused.
-    let (client, _) = mint(&owner, "client", Rights::default().call(&["pane.*"])).await;
+    let (client, _) = mint(
+        &owner,
+        "client",
+        Rights {
+            pane: vec!["profile:dev".into(), "override".into()],
+            ..Rights::default().call(&["pane.*"])
+        },
+    )
+    .await;
     let client_bus = participant(&server, &client, "client").await;
     let no_overrides = client
         .attenuate(r#"check if kind("call") or pane_overrides(false);"#)
@@ -2038,6 +2213,66 @@ async fn the_pane_provider_asks_for_the_callers_pane_rights() {
             .unwrap(),
         "created"
     );
+
+    // The creation policy uses the chosen credential alone.
+    for (name, rights, allowed, denied) in [
+        ("call-only", &[][..], None, &["", "dev 0"][..]),
+        (
+            "named",
+            &["profile:dev"][..],
+            Some("dev 0"),
+            &["", "prod 0", "dev 1"][..],
+        ),
+        (
+            "wildcard",
+            &["profile:*"][..],
+            Some("prod 0"),
+            &["", "prod 1"][..],
+        ),
+        (
+            "unrestricted",
+            &["unrestricted"][..],
+            Some(""),
+            &[" 1", "dev 0"][..],
+        ),
+        (
+            "override-only",
+            &["override"][..],
+            None,
+            &[" 1", "dev 1"][..],
+        ),
+        (
+            "both",
+            &["unrestricted", "override"][..],
+            Some(" 1"),
+            &["dev 1"][..],
+        ),
+    ] {
+        let (credential, _) = mint(
+            &owner,
+            name,
+            Rights {
+                pane: rights.iter().map(|right| (*right).into()).collect(),
+                ..Rights::default().call(&["pane.create"])
+            },
+        )
+        .await;
+        if let Some(payload) = allowed {
+            assert_eq!(
+                created(owner.clone(), payload, with(&credential))
+                    .await
+                    .unwrap(),
+                "created",
+                "{name}: {payload:?}"
+            );
+        }
+        for &payload in denied {
+            let error = created(owner.clone(), payload, with(&credential))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, codes::DENIED, "{name}: {payload:?}: {error}");
+        }
+    }
 
     // No such call pending on the asker: not_found.
     let ask = AuthorizeRequest {
@@ -2104,37 +2339,69 @@ async fn only_the_holder_asks_bus_authorize() {
     );
 }
 
-/// A scoped event of the holder is authorized for each subscriber with its owner
-/// (`scope_owner`, the pane's creator): a subscriber whose token refuses that creator
-/// does not get it, one that refuses another creator does.
+/// A pane event is authorized for each subscriber using the scope's creator,
+/// and appended checks can restrict that delivery further.
 #[tokio::test]
 async fn a_pane_event_reaches_only_who_may_access_the_pane() {
     let server = start_holding("pane", "token:prov");
     let owner = server.owner().await;
     let (prov, _) = mint(&owner, "prov", Rights::default().emit(&["pane.*"])).await;
     let prov = participant(&server, &prov, "prov").await;
-    let (watcher, _) = mint(&owner, "watcher", Rights::default().subscribe(&["pane.*"])).await;
-    let not_owners = watcher
-        .attenuate(r#"reject if pane_creator("owner");"#)
-        .unwrap();
-    let watcher = participant(&server, &not_owners, "watcher").await;
-    let mut events = bounded("subscribe", watcher.subscribe("pane.*"))
+
+    let subscribe = |name, pane, attenuation: Option<&'static str>| {
+        let server = &server;
+        let owner = owner.clone();
+        async move {
+            let (mut credential, _) = mint(
+                &owner,
+                name,
+                Rights {
+                    pane,
+                    ..Rights::default().subscribe(&["pane.*"])
+                },
+            )
+            .await;
+            if let Some(check) = attenuation {
+                credential = credential.attenuate(check).unwrap();
+            }
+            let watcher = participant(server, &credential, name).await;
+            let events = bounded("subscribe", watcher.subscribe("pane.*"))
+                .await
+                .unwrap();
+            (watcher, events)
+        }
+    };
+    let (_default, mut default) = subscribe("default", vec![], None).await;
+    let (_own, mut own) = subscribe("own", vec!["access:own".into()], None).await;
+    let (_any, mut any) = subscribe("any", vec!["access:any".into()], None).await;
+    let (_narrowed, mut narrowed) = subscribe(
+        "narrowed",
+        vec!["access:any".into()],
+        Some(r#"reject if pane_creator("owner");"#),
+    )
+    .await;
+
+    for (scope, creator) in [
+        ("pane:1", "owner"),
+        ("pane:2", "token:default"),
+        ("pane:3", "token:own"),
+    ] {
+        bounded(
+            "emit",
+            prov.emit_scoped("pane.bell", "bell", scope, creator),
+        )
         .await
         .unwrap();
-    bounded(
-        "emit",
-        prov.emit_scoped("pane.bell", "1", "pane:1", "owner"),
-    )
-    .await
-    .unwrap();
-    bounded(
-        "emit",
-        prov.emit_scoped("pane.bell", "2", "pane:2", "token:web"),
-    )
-    .await
-    .unwrap();
-    let event = bounded("an event", events.next()).await.unwrap();
-    // Events of one connection arrive in order: the owner's pane's went first.
-    assert_eq!(text(&event.payload), "2");
-    assert_eq!(event.scope, "pane:2");
+    }
+    // Events of one provider arrive in order, so the first event each receives
+    // also proves that the earlier events were filtered out.
+    for (events, expected) in [
+        (&mut default, "pane:2"),
+        (&mut own, "pane:3"),
+        (&mut any, "pane:1"),
+        (&mut narrowed, "pane:2"),
+    ] {
+        let event = bounded("an event", events.next()).await.unwrap();
+        assert_eq!(event.scope, expected);
+    }
 }

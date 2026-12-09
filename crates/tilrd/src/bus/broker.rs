@@ -448,6 +448,8 @@ enum Caller {
     Conn {
         conn: ConnId,
         id: u64,
+        /// Identity and connection credential used when the call was routed.
+        principal: Arc<Principal>,
     },
     /// tilrd's core, waiting in [`BrokerHandle::call`].
     Native(oneshot::Sender<Result<Reply, BusError>>),
@@ -715,6 +717,8 @@ pub enum CallCheck {
     PaneCreate { profile: String, overrides: bool },
     /// Any access to the pane `pane_id` made by `creator`.
     PaneAccess { pane_id: String, creator: String },
+    /// Timeout recovery in pane.applied needs permission to close the pane.
+    CloseAfterProbe { pane_id: String, creator: String },
 }
 
 /// How an attached connection is doing, for its runner.
@@ -976,12 +980,15 @@ impl BrokerHandle {
                     ),
                 ));
             }
+            if matches!(check, CallCheck::CloseAfterProbe { .. })
+                && served.method != tilr_bus::methods::PANE_APPLIED.name
+            {
+                return Err(BusError::bad_request(
+                    "bus.authorize: pane_close requires a pending pane.applied call",
+                ));
+            }
             let principal = match &served.caller {
-                Caller::Conn { conn: caller, .. } => st
-                    .conns
-                    .get(caller)
-                    .map(|caller| Arc::clone(&caller.principal))
-                    .ok_or_else(|| BusError::unavailable("the caller is gone"))?,
+                Caller::Conn { principal, .. } => Arc::clone(principal),
                 Caller::Native(_) => return Ok(()),
             };
             (
@@ -991,8 +998,23 @@ impl BrokerHandle {
                 served.target.clone(),
             )
         };
+        let credential = (!credential.is_empty()).then_some(credential.as_ref());
+        let method = if matches!(check, CallCheck::CloseAfterProbe { .. }) {
+            let close = tilr_bus::methods::PANE_CLOSE.name;
+            self.0.authz.authorize(
+                &principal,
+                credential,
+                &AuthzRequest::Call {
+                    method: close,
+                    target: &target,
+                },
+            )?;
+            close
+        } else {
+            &method
+        };
         let call = ForCall {
-            method: &method,
+            method,
             target: &target,
         };
         let request = match check {
@@ -1001,13 +1023,13 @@ impl BrokerHandle {
                 overrides: *overrides,
                 call,
             },
-            CallCheck::PaneAccess { pane_id, creator } => AuthzRequest::PaneAccess {
+            CallCheck::PaneAccess { pane_id, creator }
+            | CallCheck::CloseAfterProbe { pane_id, creator } => AuthzRequest::PaneAccess {
                 pane_id,
                 creator,
                 call,
             },
         };
-        let credential = (!credential.is_empty()).then_some(credential.as_ref());
         self.0
             .authz
             .authorize(&principal, credential, &request)
@@ -1274,7 +1296,9 @@ impl BrokerHandle {
             let mut grants = Vec::new();
             for (hop, served) in std::mem::take(&mut conn.served) {
                 match served.caller {
-                    Caller::Conn { conn: caller, id } => {
+                    Caller::Conn {
+                        conn: caller, id, ..
+                    } => {
                         if self.end_route(&mut st, caller, id, hop).is_some() {
                             answer_msg(
                                 &mut st,
@@ -1463,7 +1487,9 @@ impl BrokerHandle {
                     ));
                 }
                 match served.caller {
-                    Caller::Conn { conn: caller, id } => {
+                    Caller::Conn {
+                        conn: caller, id, ..
+                    } => {
                         if self.end_route(&mut st, caller, id, hop).is_some() {
                             answer_msg(
                                 &mut st,
@@ -1938,6 +1964,7 @@ impl BrokerHandle {
                         caller: Caller::Conn {
                             conn: from,
                             id: call.id,
+                            principal: Arc::clone(principal),
                         },
                         method: call.method.clone(),
                         target: call.target.clone(),
@@ -2464,7 +2491,7 @@ impl BrokerHandle {
     fn reader_of(&self, from: ConnId, hop: u64) -> Option<(ConnId, u64, Out, Kind)> {
         let st = self.lock();
         let served = st.conns.get(&from)?.served.get(&hop)?;
-        let Caller::Conn { conn, id } = &served.caller else {
+        let Caller::Conn { conn, id, .. } = &served.caller else {
             return None;
         };
         let out = st.conns.get(conn)?.out.clone();
@@ -2477,7 +2504,7 @@ impl BrokerHandle {
             .get(&from)
             .and_then(|conn| conn.served.get(&hop))
             .is_some_and(|served| {
-                matches!(served.caller, Caller::Conn { conn, id: call } if conn == caller && call == id)
+                matches!(served.caller, Caller::Conn { conn, id: call, .. } if conn == caller && call == id)
             })
     }
 

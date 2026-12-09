@@ -39,6 +39,7 @@ pub mod fs;
 pub mod host;
 /// The JSON mapping of the core's payloads (`bus-core-panes`).
 pub mod json;
+pub(super) mod pane_rights;
 /// `server.*` (`bus-core-services`).
 pub mod server;
 

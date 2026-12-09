@@ -1171,7 +1171,7 @@ again and starts with a full frame.
 | `pane.close` | `pane_id` | `{exit_code}` once the program ended |
 | `pane.input` | `pane_id`, one of `key`, `mouse`, `paste`, `raw`, `scroll`, `clear`; `seq`, `input_seq` | `InputAck{pane_id, seq}` once applied: the pty took its last byte, or the scroll or clear took effect |
 | `pane.resize` | `pane_id`, `cols`, `rows`, `cell_width_px`, `cell_height_px` (0: keep), `seq`, `input_seq` | `InputAck` once the resize took effect |
-| `pane.applied` | `pane_ids` (empty: the panes the caller sent numbered input to) | within 5 s, the caller's applied `input_seq` per running pane named (one that does not run is left out); a pane process that does not answer by then is closed |
+| `pane.applied` | `pane_ids` (empty: the panes the caller sent numbered input to) | within 5 s, the caller's applied `input_seq` per accessible running pane; an unresponsive pane is omitted and is closed only if the same credential authorizes `pane.close` for it |
 | `pane.input_finalize` | nothing | ends the caller's numbered input session |
 | `pane.output` | `pane_id`, the caller's cell in pixels | a stream of frames (below) |
 | `pane.read` | `pane_id`, `since_seq`, `wait_ms`, `history_lines` | the screen as text (below) |
@@ -1441,17 +1441,32 @@ and may do only what its token lists (least privilege; design R1-R9 in
   included); revoking the minter's token (any token of its chain of renewals) ends the
   tokens it minted, renewing it does not; an instance's end ends what it minted, its 12 h
   renewal does not.
-- **Pane rights through the core.** The pane provider sees no tokens: for a call it is
-  handling it asks `bus.authorize {call_id, request}` (`pane_create {profile, overrides}` or
-  `pane_access {pane_id, creator}`), and the broker decides with that call's principal,
-  per-call credential, method and target, as for any check (cached for 1 s). The answer is
-  `{}` or `denied` naming the missing right; a `call_id` that is not a call routed to the
-  asker and not yet answered is `not_found`, a call of a namespace the asker does not hold
-  `denied`. The holder of a namespace (and tilrd) may set an event's `scope` (`pane:<id>`)
-  and `scope_owner` (the pane's creator); the broker clears both from anyone else and
-  delivers a scoped event only to the subscribers that may access the resource of that
-  owner. An event in a held namespace from anyone but its holder and tilrd is dropped and
-  audited.
+- **Pane rights through the core.** Along with the call right, `pane.create` requires
+  `profile:<name>` or `profile:*` for a named profile, or `unrestricted` for a launch
+  without a profile. Supplying `command` or `cwd` also requires `override`. A missing
+  launch right yields `denied` before the provider reads the profile or starts a pane.
+
+  `access:own` is the default when neither access right is present. It limits `pane.list`,
+  direct operations and pane-scoped events to panes whose `created_by` equals the
+  participant's identity. `access:any` allows every pane, as does the owner without a
+  per-call credential. Calls by pane name treat inaccessible panes as missing with
+  `not_found` and `no such pane: <name as sent>`. `clipboard.get` also returns
+  `not_found` for a copy from an inaccessible pane.
+
+  The pane provider asks the core to decide pane rights for a call it is handling. It calls
+  `bus.authorize {call_id, request}` with `pane_create {profile, overrides}` or
+  `pane_access {pane_id, creator}`. The broker decides with the routed call's principal,
+  credential, method and target. The `pane_close {pane_id, creator}` check for a pending
+  `pane.applied` first authorizes the `pane.close` call on the same credential and then
+  checks pane access for `pane.close`. Both checks use the routed call's target. A failed
+  authorization returns `denied` and asking for `pane_close` on a different method returns
+  `bad_request`.
+  A call ID that was not routed to the asker or is already answered returns `not_found`.
+
+  The namespace holder and tilrd can set an event's `scope` (`pane:<id>`) and
+  `scope_owner` (the pane's creator). The broker clears both from other senders. For a matching
+  subscription, the broker checks access to the pane using that creator. It drops and audits
+  an event in a held namespace from any participant other than its holder or tilrd.
 - **A token is bound** to this server (`check if server(<id>)`, and the server id in its
   signed metadata, checked also where no Datalog runs: `Hello`, `CredentialUpdate`,
   `bus.renew`), to its expiry and, when
