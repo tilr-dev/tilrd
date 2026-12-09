@@ -138,8 +138,9 @@ pub(crate) struct Table {
     subscribes: HashMap<(PaneId, ClientId), u64>,
     /// [`start_watcher`] ran.
     watcher: bool,
-    /// Copies waiting for [`ask_creator`].
-    asking: usize,
+    /// Who asks the holder for the creators of panes the core has not heard
+    /// of yet ([`ask_creator`]), made with the first such ask.
+    creators: Option<Creators>,
     /// The pane sizes of the last `pane.list`, published once its `PaneList`
     /// is queued to the clients: a resized pane's frame goes after it.
     listed: tokio::sync::watch::Sender<Sizes>,
@@ -152,7 +153,7 @@ impl Default for Table {
             watching: HashMap::new(),
             subscribes: HashMap::new(),
             watcher: false,
-            asking: 0,
+            creators: None,
             listed: tokio::sync::watch::Sender::new(Sizes::new()),
         }
     }
@@ -530,44 +531,119 @@ const METRICS_ASK: Duration = Duration::from_secs(2);
 
 /// The creator of the holder's pane `pane_id`, which the core has not heard of
 /// yet (a copy of the clipboard shims made right after the pane started): asked
-/// with `pane.list`, within [`CREATOR_ASK`]; `None` if the holder does not list
-/// it. `None` here: nobody to ask, or [`CREATOR_ASKS`] asks run already.
+/// with `pane.list` ([`Creators`]), within [`CREATOR_ASK`]; `None` if the holder
+/// does not list it. `None` here: nobody to ask.
 pub(crate) fn ask_creator(
     s: &mut Supervisor,
     pane_id: PaneId,
 ) -> Option<impl Future<Output = Option<String>> + Send + 'static> {
-    if !on(s) || s.forwarding.asking >= CREATOR_ASKS {
+    if !on(s) {
         return None;
     }
     let broker = s.bus.broker().cloned()?;
-    s.forwarding.asking += 1;
-    let events = s.events.clone();
+    let creators = s
+        .forwarding
+        .creators
+        .get_or_insert_with(|| Creators::start(list_creators(broker)))
+        .clone();
+    let named = pane_id.to_string();
     Some(async move {
-        let named = pane_id.to_string();
-        let asked = async {
-            let (bus, _) = connect(&broker, "", "tilrd", "").await.ok()?;
-            let reply = list_reply(&bus, None).await.ok()?;
-            reply
-                .panes
-                .into_iter()
-                .find(|info| info.pane_id == named)
-                .map(|info| info.created_by)
-        };
-        let creator = tokio::time::timeout(CREATOR_ASK, asked)
+        tokio::time::timeout(CREATOR_ASK, creators.ask(&named))
             .await
             .ok()
-            .flatten();
-        let _ = events.send(Event::Core(super::CoreCmd::With(Box::new(|s| {
-            s.forwarding.asking -= 1;
-        }))));
-        creator
+            .flatten()
     })
+}
+
+/// A `pane.list` of the holder as the creators of its panes, by pane id.
+type Listing = Pin<Box<dyn Future<Output = Option<HashMap<String, String>>> + Send>>;
+
+/// `pane.list` of the holder as the creators of its panes, on one connection of
+/// the core's made at the first ask and again after a failed one.
+fn list_creators(broker: BrokerHandle) -> impl FnMut() -> Listing + Send + 'static {
+    let bus: std::sync::Arc<tokio::sync::Mutex<Option<Bus>>> = Default::default();
+    move || {
+        let (broker, bus) = (broker.clone(), std::sync::Arc::clone(&bus));
+        Box::pin(async move {
+            let mut bus = bus.lock().await;
+            if bus.is_none() {
+                *bus = Some(connect(&broker, "", "tilrd", "").await.ok()?.0);
+            }
+            let listed = list_reply(bus.as_ref()?, None).await;
+            let Ok(reply) = listed else {
+                *bus = None;
+                return None;
+            };
+            Some(
+                reply
+                    .panes
+                    .into_iter()
+                    .map(|info| (info.pane_id, info.created_by))
+                    .collect(),
+            )
+        })
+    }
+}
+
+/// The creators of the holder's panes by `pane.list`, asked for the copies of
+/// panes the core has not heard of yet: one call at a time, and the asks made
+/// while one runs share the next one (a pane listed by a call that started
+/// before it was asked about may be missing from it).
+#[derive(Clone)]
+pub(crate) struct Creators(std::sync::Arc<CreatorsShared>);
+
+struct CreatorsShared {
+    /// Calls started.
+    started: std::sync::atomic::AtomicU64,
+    /// An ask is waiting for a call.
+    wanted: tokio::sync::Notify,
+    /// The last answer: the number of its call and the creators by pane id
+    /// (empty if the call failed).
+    answer: tokio::sync::watch::Sender<(u64, std::sync::Arc<HashMap<String, String>>)>,
+}
+
+impl Creators {
+    /// Ask with `list`, one call at a time.
+    fn start<F, Fut>(mut list: F) -> Self
+    where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: Future<Output = Option<HashMap<String, String>>> + Send,
+    {
+        let shared = std::sync::Arc::new(CreatorsShared {
+            started: Default::default(),
+            wanted: Default::default(),
+            answer: tokio::sync::watch::Sender::new((0, Default::default())),
+        });
+        let asked = std::sync::Arc::clone(&shared);
+        // As long as the server: the forwarding keeps its `Creators`.
+        tokio::spawn(async move {
+            loop {
+                asked.wanted.notified().await;
+                let number = asked
+                    .started
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                let creators = list().await.unwrap_or_default();
+                asked
+                    .answer
+                    .send_replace((number, std::sync::Arc::new(creators)));
+            }
+        });
+        Self(shared)
+    }
+
+    /// The creator of pane `named` by a call started after this ask.
+    async fn ask(&self, named: &str) -> Option<String> {
+        let mut answers = self.0.answer.subscribe();
+        let after = self.0.started.load(std::sync::atomic::Ordering::SeqCst);
+        self.0.wanted.notify_one();
+        let answer = answers.wait_for(|(number, _)| *number > after).await.ok()?;
+        answer.1.get(named).cloned()
+    }
 }
 
 /// How long a copy waits for the holder to say who created its pane.
 const CREATOR_ASK: Duration = Duration::from_secs(2);
-/// At most this many copies wait for that at once; another is refused.
-const CREATOR_ASKS: usize = 64;
 
 /// The method whose text `/metrics` appends (D8).
 const METRICS_TEXT: &str = "metrics.text";
@@ -1691,6 +1767,52 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Asks of the creators made while a `pane.list` runs share the next one;
+    /// none is refused, and the one before them is answered by the first.
+    #[tokio::test]
+    async fn asks_of_creators_while_a_pane_list_runs_share_the_next_one() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let creators = {
+            let (calls, gate) = (calls.clone(), gate.clone());
+            Creators::start(move || {
+                let number = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let gate = gate.clone();
+                async move {
+                    gate.acquire().await.unwrap().forget();
+                    Some(HashMap::from([("7".to_owned(), format!("call {number}"))]))
+                }
+            })
+        };
+        let first = tokio::spawn({
+            let creators = creators.clone();
+            async move { creators.ask("7").await }
+        });
+        while calls.load(Ordering::SeqCst) < 1 {
+            tokio::task::yield_now().await;
+        }
+        let later: Vec<_> = (0..100)
+            .map(|_| {
+                let creators = creators.clone();
+                tokio::spawn(async move { creators.ask("7").await })
+            })
+            .collect();
+        // The test runs on one thread: the asks above ran up to their wait.
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        gate.add_permits(1);
+        assert_eq!(first.await.unwrap().as_deref(), Some("call 1"));
+        while calls.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+        gate.add_permits(1);
+        for ask in later {
+            assert_eq!(ask.await.unwrap().as_deref(), Some("call 2"));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
 
     fn said(msgs: &[server_message::Msg]) -> Vec<String> {
         msgs.iter()
