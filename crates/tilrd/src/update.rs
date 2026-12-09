@@ -243,10 +243,7 @@ pub fn fetch_release(cdn: &str, platform: &str, out: &Path, local: Option<&Path>
 /// Inspect the same authenticated metadata as an install, without touching disk.
 pub fn check(cdn: &str, channel: Channel) -> Result<std::process::ExitCode> {
     let latest = latest_version(cdn.trim_end_matches('/'), PLATFORM, channel)?;
-    let channel = match channel {
-        Channel::Stable => "stable",
-        Channel::Beta => "beta",
-    };
+    let channel = channel.as_str();
     println!(
         "installed: {VERSION}\navailable: {}\nchannel: {channel}",
         latest.version

@@ -337,6 +337,31 @@ async fn an_explicit_request_selects_only_its_installation_without_a_socket() {
     assert!(!other.logged("reload requested"));
 }
 
+#[tokio::test]
+async fn an_explicit_request_from_another_directory_reaches_a_server_started_by_a_relative_path() {
+    let dir = Server::scratch_dir();
+    let exe = dir.join("tilrd");
+    link_executable(&exe);
+    let elsewhere = dir.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let mut command = Command::new("./tilrd");
+    command.current_dir(&dir);
+    let mut server = Server::start_command(command, dir.clone(), &[], "", &[]);
+    let mut client = Client::connect(&server).await;
+    let pane_id = pane_with_marks(&server, &mut client).await;
+
+    let mut request = Command::new(&exe);
+    request.arg("reload").current_dir(&elsewhere);
+    // Linux installations need no external process-listing tools.
+    #[cfg(target_os = "linux")]
+    request.env("PATH", exe.parent().unwrap().join("no-process-tools"));
+    let output = request.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    server.wait_logged("SIGUSR1 came: reload requested").await;
+    let client = reconnect(&server, client).await;
+    assert_pane_survived(&mut server, client, pane_id).await;
+}
+
 #[test]
 fn an_explicit_request_with_no_server_starts_nothing() {
     let dir = Server::scratch_dir();
