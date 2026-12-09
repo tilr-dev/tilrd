@@ -1802,8 +1802,9 @@ curl -H "Authorization: Bearer $(tilr token)" http://127.0.0.1:7890/metrics
 
 The pane families (`tilrd_panes`, `tilrd_pane_*`, `tilrd_route_input_seconds`) are the pane
 provider's: it provides `metrics.text`, their text in the same format, and `/metrics`
-appends the `metrics.text` of every instance that provides it; without a pane provider they
-are missing. The histograms have buckets from 50 µs to 100 ms (0.00005, 0.0001, 0.00025,
+appends the `metrics.text` of every instance that provides it, asked all at once, each
+given 2 s: an instance that answers late or fails loses its own text only, and nothing waits
+for a pane provider; without one the pane families are missing. The histograms have buckets from 50 µs to 100 ms (0.00005, 0.0001, 0.00025,
 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, +Inf). The pane counters start from
 zero when the pane provider does, a reload included. CPU and memory are read when scraped.
 The pane process (the shell is its child) is what is measured, not the programs in the pane.

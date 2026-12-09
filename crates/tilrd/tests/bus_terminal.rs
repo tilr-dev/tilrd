@@ -3638,3 +3638,82 @@ async fn a_v1_client_greeted_before_the_holder_of_pane_connects_is_served_once_i
     );
     drop(provider);
 }
+
+/// A participant of token `name` that provides `metrics.text` with `answer`:
+/// `None` never answers, and says on `asked` that it was asked.
+async fn metrics_participant(
+    server: &BusServer,
+    owner: &Bus,
+    name: &str,
+    answer: Option<&'static str>,
+    asked: tokio::sync::mpsc::UnboundedSender<()>,
+) -> Bus {
+    use common::bus_rights::{Rights, connect, mint};
+    use tilr_bus::bus::MethodSpec;
+    use tilr_bus::{Handler, Request};
+    let (token, _) = mint(owner, name, Rights::default().provide(&["metrics.text"])).await;
+    within(connect(
+        server,
+        &token,
+        ConnectOptions::new(name).provide(
+            MethodSpec::unary("metrics.text"),
+            Handler::unary(move |_: Request| {
+                let asked = asked.clone();
+                async move {
+                    let _ = asked.send(());
+                    match answer {
+                        Some(text) => Ok(Bytes::from_static(text.as_bytes())),
+                        None => std::future::pending::<Result<Bytes, BusError>>().await,
+                    }
+                }
+            }),
+        ),
+    ))
+    .await
+    .expect("the participant connects")
+}
+
+/// `GET /metrics` without a pane provider (`autostart = false`): nothing waits
+/// for one, and another participant's `metrics.text` is in the scrape.
+#[tokio::test]
+async fn metrics_carry_an_instances_text_without_a_pane_provider() {
+    let server = BusServer::start(BusOptions {
+        bus_toml: Some(
+            "[namespaces]\npane = \"panes\"\n[instances.panes]\nautostart = false\n".into(),
+        ),
+        ..Default::default()
+    });
+    let owner = server.owner().await;
+    let (asked, _) = tokio::sync::mpsc::unbounded_channel();
+    let _fast = metrics_participant(
+        &server,
+        &owner,
+        "fast-metrics",
+        Some("fast_metric 1\n"),
+        asked,
+    )
+    .await;
+    let url = format!("/metrics?token={}", server.token());
+    let (status, text) = common::scrape::http_get(&server, &url, &[]).await;
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains("fast_metric 1"), "{text}");
+    assert!(!text.contains("tilrd_panes "), "{text}");
+}
+
+/// An instance whose `metrics.text` does not answer loses its own text only:
+/// the pane provider's families are in the scrape all the same.
+#[tokio::test]
+async fn a_stalled_instance_does_not_take_the_others_metrics_away() {
+    let server = BusServer::start(BusOptions::default());
+    let owner = server.owner().await;
+    let (asked, mut was_asked) = tokio::sync::mpsc::unbounded_channel();
+    let _stalled = metrics_participant(&server, &owner, "stalled-metrics", None, asked).await;
+    let url = format!("/metrics?token={}", server.token());
+    let ((status, text), asked) = tokio::join!(
+        common::scrape::http_get(&server, &url, &[]),
+        within(was_asked.recv())
+    );
+    asked.expect("the stalled participant is asked");
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains("tilrd_panes "), "{text}");
+}

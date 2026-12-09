@@ -374,57 +374,76 @@ fn v1_client_id(client_id: &str) -> &str {
 
 /// For `/metrics` (D8): the holder's pane processes
 /// (from `pane.list`, without counters) and the `metrics.text` of every instance
-/// that provides it. What does not answer is left out.
+/// that provides it, asked all at once. What does not answer within
+/// [`METRICS_ASK`] (or fails) is left out, alone; nothing waits for a provider.
 pub(crate) async fn metrics_of_instances(
     broker: &BrokerHandle,
 ) -> (Vec<crate::metrics::PaneSnapshot>, Vec<String>) {
-    // A scrape right after the start waits for the holder, as a client's panes do.
-    let deadline = tokio::time::Instant::now() + PROVIDER_WAIT;
-    if !broker
-        .wait_for_provider(methods::PANE_CREATE.name, deadline)
-        .await
-    {
-        return (Vec::new(), Vec::new());
-    }
     let Ok((bus, _)) = connect(broker, "", "tilrd metrics", "").await else {
         return (Vec::new(), Vec::new());
     };
-    let panes = bus
-        .call_typed::<_, pane::ListReply>(
-            methods::PANE_LIST.name,
-            &pane::ListRequest {},
-            CallOptions::default(),
+    let panes = async {
+        let listed = tokio::time::timeout(
+            METRICS_ASK,
+            bus.call_typed::<_, pane::ListReply>(
+                methods::PANE_LIST.name,
+                &pane::ListRequest {},
+                CallOptions::default(),
+            ),
         )
-        .await
-        .map(|reply| {
-            let mut panes = reply.panes;
-            panes.sort_by_key(|info| info.created_at_ms);
-            panes
-                .into_iter()
-                .map(|info| crate::metrics::PaneSnapshot {
-                    id: info.pane_id,
-                    pid: info.pid,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut texts = Vec::new();
-    for provider in broker.providers(METRICS_TEXT) {
-        let asked = bus
-            .call(
-                METRICS_TEXT,
-                Vec::new(),
-                CallOptions::default().target(provider.identity),
-            )
-            .await;
-        if let Ok(reply) = asked
-            && let Ok(text) = String::from_utf8(reply.payload.to_vec())
-        {
-            texts.push(text);
+        .await;
+        match listed {
+            Ok(Ok(reply)) => {
+                let mut panes = reply.panes;
+                panes.sort_by_key(|info| info.created_at_ms);
+                panes
+                    .into_iter()
+                    .map(|info| crate::metrics::PaneSnapshot {
+                        id: info.pane_id,
+                        pid: info.pid,
+                    })
+                    .collect()
+            }
+            Ok(Err(err)) => {
+                tracing::debug!("/metrics: pane.list: {err}");
+                Vec::new()
+            }
+            Err(_) => {
+                tracing::debug!("/metrics: pane.list did not answer in time");
+                Vec::new()
+            }
         }
-    }
-    (panes, texts)
+    };
+    let texts = futures_util::future::join_all(broker.providers(METRICS_TEXT).into_iter().map(
+        |provider| {
+            let bus = &bus;
+            async move {
+                let asked = bus.call(
+                    METRICS_TEXT,
+                    Vec::new(),
+                    CallOptions::default().target(provider.identity.clone()),
+                );
+                match tokio::time::timeout(METRICS_ASK, asked).await {
+                    Ok(Ok(reply)) => String::from_utf8(reply.payload.to_vec()).ok(),
+                    Ok(Err(err)) => {
+                        tracing::debug!(instance = %provider.identity, "/metrics: metrics.text: {err}");
+                        None
+                    }
+                    Err(_) => {
+                        tracing::debug!(instance = %provider.identity, "/metrics: metrics.text did not answer in time");
+                        None
+                    }
+                }
+            }
+        },
+    ));
+    let (panes, texts) = tokio::join!(panes, texts);
+    (panes, texts.into_iter().flatten().collect())
 }
+
+/// How long `/metrics` waits for each answer of an instance, below the
+/// scrape's own limit.
+const METRICS_ASK: Duration = Duration::from_secs(2);
 
 /// The method whose text `/metrics` appends (D8).
 const METRICS_TEXT: &str = "metrics.text";

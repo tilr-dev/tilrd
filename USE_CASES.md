@@ -571,6 +571,8 @@ pane process. The server's counters are at `GET /metrics`.
 | Without a token: `Sec-Fetch-Site: cross-site`, a foreign `Host` (DNS rebinding) or no `Host`: 403; with a token, the token decides | `without_a_token_metrics_are_for_this_machine_only` |
 | A request that arrives in pieces (the request line and the empty line split) | `a_metrics_request_may_come_in_pieces` |
 | After input and frames: the pane's frame, byte and input counters, the routing and loop-lag histograms, CPU and memory of the supervisor and the pane process | `metrics_count_frames_input_and_routing` |
+| `/metrics` without a pane provider does not wait for one and carries another instance's `metrics.text` | `bus_terminal::metrics_carry_an_instances_text_without_a_pane_provider` |
+| An instance whose `metrics.text` never answers loses its own text only: the pane provider's families are in the scrape | `bus_terminal::a_stalled_instance_does_not_take_the_others_metrics_away` |
 | An old connection superseded by the same client is counted in `tilrd_client_drops_total{reason="superseded"}` | `metrics_count_the_clients_let_go_and_why` |
 | A wrong-token Hello is refused without a drop | `metrics_count_the_clients_let_go_and_why` |
 | A lagging client (a small receive buffer, not reading, a stream of output in the pane): its frames are skipped (`tilrd_pane_frames_skipped_total`); once it has read up it gets a full frame and the end of the output; its input, whose echo was in a skipped frame, arrives in the full frame's `last_input_seq`; it is not dropped | `a_client_that_lags_skips_to_the_latest_screen_and_still_gets_its_echo` |

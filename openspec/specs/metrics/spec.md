@@ -210,13 +210,17 @@ Every family name SHALL start with `tilrd_`. There SHALL be `# HELP` and `# TYPE
 
 ### Requirement: The pane families come from the pane provider
 **ID**: metrics-the-pane-families-come-from-the-pane-provider
-The pane families (`tilrd_panes`, the per-pane counters, `tilrd_route_input_seconds`) SHALL be the pane provider's: it provides `metrics.text` with their text, and `/metrics` SHALL append the `metrics.text` of every instance that provides it; without a pane provider they are missing.
+The pane families (`tilrd_panes`, the per-pane counters, `tilrd_route_input_seconds`) SHALL be the pane provider's: it provides `metrics.text` with their text, and `/metrics` SHALL append the `metrics.text` of every instance that provides it, asked concurrently, without waiting for a pane provider; an instance that answers late or fails SHALL lose only its own text. Without a pane provider the pane families are missing.
 
-**Verified by**: unit test `provider::metrics::tests::the_pane_families_keep_the_servers_names` (crates/tilr-panes/src/provider/metrics.rs), `metrics::metrics_count_frames_input_and_routing`.
+**Verified by**: unit test `provider::metrics::tests::the_pane_families_keep_the_servers_names` (crates/tilr-panes/src/provider/metrics.rs), `metrics::metrics_count_frames_input_and_routing`, `bus_terminal::metrics_carry_an_instances_text_without_a_pane_provider`, `bus_terminal::a_stalled_instance_does_not_take_the_others_metrics_away`.
 
 #### Scenario: Panes counted by the provider
 - **WHEN** `/metrics` is scraped on a server with one pane after a client typed into it
 - **THEN** `tilrd_panes` is 1 and the pane's `tilrd_pane_frames_total` and `tilrd_pane_input_total` samples are there, from the pane provider's `metrics.text`
+
+#### Scenario: A stalled instance
+- **WHEN** another participant provides `metrics.text` and never answers, and `/metrics` is scraped
+- **THEN** the scrape answers 200 with the pane provider's `tilrd_panes`, without that participant's text
 
 ### Requirement: Per-pane frame counters
 **ID**: metrics-per-pane-frame-counters
