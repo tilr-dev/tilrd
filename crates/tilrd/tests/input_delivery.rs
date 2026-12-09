@@ -655,8 +655,10 @@ async fn a_numbered_resize_updates_the_pane_list_while_pty_input_waits() {
     resize.seq = hello.seq_base + 1;
     let resize = queue.push(resize).unwrap();
     send(&mut client, &resize).await;
-    // The frame proves Resize was applied. Size notifications are flushed
-    // before frames on the same pane-to-supervisor stream.
+    // The frame proves Resize was applied. The PaneList of the new size comes
+    // before the first frame of that size: the pane tells its size before its
+    // frames, and the forwarding holds a frame of a new size until the core
+    // pushed the list (`a_resized_panes_frame_comes_after_the_pane_list_with_its_size`).
     let mut pushed_size = None;
     client
         .wait_for(|msg| {
@@ -683,9 +685,11 @@ async fn a_numbered_resize_updates_the_pane_list_while_pty_input_waits() {
     let info = client.list_panes().await;
     assert_eq!((info[0].cols, info[0].rows), (120, 40));
     drop(client);
-    // Back, the client replays what it holds, as clients do (`Clients SHALL
-    // ... retain it until ACK for ordered replay`): the acknowledgement comes on
-    // the replay, whoever holds the panes.
+    // Back, the client replays what it holds, as clients SHALL (protocol
+    // "Input is acknowledged after application", client-liveness: "reconcile
+    // HelloAck counters and replay in order"): the acknowledgement answers the
+    // replayed input, which waits behind the original pending bytes ("Pending
+    // duplicate"). The bus answers a call only to the connection that made it.
     let (mut client, hello) = resume(&server, &mut queue).await;
     assert_eq!(
         hello
@@ -698,6 +702,48 @@ async fn a_numbered_resize_updates_the_pane_list_while_pty_input_waits() {
     );
     release_activity_fifo(&mut release);
     ack(&mut client, pane, 2).await;
+}
+
+/// The core's `PaneList` comes by its watch of the pane events, the frames by
+/// the client's stream: when the list is late (`forward-pane-changed`), the
+/// frame of the new size still comes after it.
+// @spec panes/applied-resize-dimensions-precede-delayed-input-acknowledgement
+#[tokio::test]
+async fn a_resized_panes_frame_comes_after_the_pane_list_with_its_size() {
+    let server = server();
+    let mut client = Client::connect(&server).await;
+    let pane_id = client.open_pane().await;
+    client
+        .type_line(pane_id, "printf 'settled-%s\\n' here")
+        .await;
+    client.wait_screen("settled-here").await;
+    std::fs::write(
+        server.dir.join("failpoints"),
+        "forward-pane-changed=sleep:300",
+    )
+    .unwrap();
+    client
+        .send(Msg::Resize(Resize {
+            pane_id: pane_id.to_string(),
+            cols: 120,
+            rows: 40,
+            ..Default::default()
+        }))
+        .await;
+    let mut listed = false;
+    client
+        .wait_for(|msg| match msg {
+            server_message::Msg::PaneList(list) => {
+                listed |= list.panes.iter().any(|pane| {
+                    pane.pane_id == pane_id.to_string() && (pane.cols, pane.rows) == (120, 40)
+                });
+                None
+            }
+            server_message::Msg::Frame(frame) if (frame.cols, frame.rows) == (120, 40) => Some(()),
+            _ => None,
+        })
+        .await;
+    assert!(listed, "the frame of the new size came before the PaneList");
 }
 
 // @spec protocol/anonymous-resize-updates-pane-size-without-an-input-acknowledgement

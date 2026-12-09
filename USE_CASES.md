@@ -123,6 +123,7 @@ real Linux containers with the same FIFO barrier.
 | Use case | Test |
 | --- | --- |
 | A numbered Resize publishes its applied dimensions while earlier PTY input is blocked; cumulative delivery stays pending until the program reads | `input_delivery::a_numbered_resize_updates_the_pane_list_while_pty_input_waits` |
+| A resized pane's frame of the new size comes after the pushed PaneList with that size, also when the list is late | `input_delivery::a_resized_panes_frame_comes_after_the_pane_list_with_its_size` |
 | Numbered input before Hello receives the handshake error and closes the connection even when a liveness Ping precedes Close | `input_delivery::numbered_input_before_hello_is_refused_and_closed` |
 | An unnumbered resize from an anonymous client publishes the new pane dimensions without an input acknowledgement | `input_delivery::anonymous_unnumbered_resize_updates_the_pane_list_without_input_ack` |
 | Numbered input without a stable client id returns an explicit error | `input_delivery::numbered_input_requires_a_stable_client_id` |
