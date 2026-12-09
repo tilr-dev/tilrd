@@ -124,6 +124,8 @@ real Linux containers with the same FIFO barrier.
 | --- | --- |
 | A numbered Resize publishes its applied dimensions while earlier PTY input is blocked; cumulative delivery stays pending until the program reads | `input_delivery::a_numbered_resize_updates_the_pane_list_while_pty_input_waits` |
 | A resized pane's frame of the new size comes after the pushed PaneList with that size, also when the list is late | `input_delivery::a_resized_panes_frame_comes_after_the_pane_list_with_its_size` |
+| A late frame of a pane dragged through sizes B, C, D goes at once when the list already says D (failpoint `forward-frame-resized`) | `input_delivery::a_resized_panes_frame_does_not_wait_for_a_pane_list_ahead_of_it` |
+| A late frame of B, the pane back at A before the core listed B (failpoints `forward-frame-resized`, `forward-pane-changed`), waits only for the core's next `pane.list` | `input_delivery::a_resized_panes_frame_does_not_wait_for_a_size_the_pane_left` |
 | Numbered input before Hello receives the handshake error and closes the connection even when a liveness Ping precedes Close | `input_delivery::numbered_input_before_hello_is_refused_and_closed` |
 | Unit: a tilr.v1 `Subscribe` that failed (no such pane, no holder) leaves no watcher behind for a pane made later with that id; one that failed after the client subscribed again keeps the later one (`src/bus/forward.rs`) | `bus::forward::tests::a_failed_subscribe_leaves_no_watcher_behind` |
 | Unit: the pane provider that declined its own reload ends its callers' sessions as `bus.connection_ended` would, their numbered identities kept as disconnected ones (`crates/tilr-panes/src/provider/serve.rs`) | `provider::serve::tests::sessions_end_when_the_provider_carries_on_after_a_reload` |

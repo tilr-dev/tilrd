@@ -56,7 +56,7 @@ const PANE_OUTPUT_FRAME_TAG: u8 = 1 << 3 | 2;
 const PANE_OUTPUT_IMAGES_TAG: u8 = 2 << 3 | 2;
 /// How long a frame of a pane whose size changed waits for the core to push the
 /// `PaneList` with the new size ([`Listed`]): long only if the core's watch of
-/// the panes is broken.
+/// the panes is broken (it asks the holder at once).
 const LISTED_WAIT: Duration = Duration::from_secs(2);
 
 /// Whether `tilr.v1` pane messages are forwarded: a participant holds `pane`.
@@ -125,7 +125,59 @@ impl Drop for Forward {
 /// forwarded clients (by `PaneList`), by pane id as listed.
 pub(crate) type Sizes = HashMap<String, (u32, u32)>;
 
+/// The core's last `pane.list` as the forwarded frames wait for it: the pane
+/// sizes, and the number of the call (the watcher numbers its calls as it
+/// makes them, [`Lists::fetches`]).
+#[derive(Clone, Default)]
+pub(crate) struct ListedSizes {
+    sizes: Sizes,
+    fetch: u64,
+}
+
+/// What the core's watch of the panes shares with the forwarded streams.
+#[derive(Clone)]
+pub(crate) struct Lists {
+    /// Published once the `PaneList` of the call is queued to the clients.
+    listed: tokio::sync::watch::Sender<ListedSizes>,
+    /// The `pane.list` calls the watcher started.
+    fetches: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// A frame waits for a `pane.list` called after it came: the watcher calls
+    /// it again.
+    refresh: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl Default for Lists {
+    fn default() -> Self {
+        Self {
+            listed: tokio::sync::watch::Sender::new(ListedSizes::default()),
+            fetches: Default::default(),
+            refresh: Default::default(),
+        }
+    }
+}
+
+impl Lists {
+    /// The number of the next `pane.list` call, made now.
+    fn fetch(&self) -> u64 {
+        self.fetches
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+}
+
+/// Whether the core's `PaneList` after a `pane.list` goes to the clients.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Push {
+    /// No: the first list of the watch.
+    Never,
+    /// Yes: a pane changed.
+    Always,
+    /// If it says what the last one did not: a call a frame asked for.
+    IfChanged,
+}
+
 /// What the supervisor keeps of the forwarding.
+#[derive(Default)]
 pub(crate) struct Table {
     /// The panes of the holder the core knows of (by `pane.list` after its
     /// events), with their creators (`PaneInfo.created_by`): the owner of a copy
@@ -143,20 +195,9 @@ pub(crate) struct Table {
     creators: Option<Creators>,
     /// The pane sizes of the last `pane.list`, published once its `PaneList`
     /// is queued to the clients: a resized pane's frame goes after it.
-    listed: tokio::sync::watch::Sender<Sizes>,
-}
-
-impl Default for Table {
-    fn default() -> Self {
-        Self {
-            known: HashMap::new(),
-            watching: HashMap::new(),
-            subscribes: HashMap::new(),
-            watcher: false,
-            creators: None,
-            listed: tokio::sync::watch::Sender::new(Sizes::new()),
-        }
-    }
+    lists: Lists,
+    /// The last `PaneList` the watcher pushed.
+    pushed: Option<tilr_proto::PaneList>,
 }
 
 impl Table {
@@ -231,7 +272,7 @@ pub(crate) fn start(
     let kept = std::sync::Arc::new(std::sync::Mutex::new(None));
     let keep = std::sync::Arc::clone(&kept);
     let forward_broker = broker.clone();
-    let listed = Listed(s.forwarding.listed.subscribe());
+    let listed = Listed::new(&s.forwarding.lists);
     let holder = Holder::new(broker.clone(), super::runner::runner_of(s));
     let task = tokio::spawn(async move {
         let mut rx = rx;
@@ -1443,9 +1484,12 @@ async fn watch(
                 continue;
             };
             if let Some(now) = frame_size(&bytes) {
-                if size.is_some_and(|before| before != now) {
+                if let Some(before) = size.filter(|&before| before != now) {
+                    // forward-frame-resized: a frame of a new size is late.
+                    #[cfg(feature = "failpoints")]
+                    crate::fail::point_async("forward-frame-resized".into()).await;
                     let named = as_listed(&pane_id);
-                    or_stop!(listed.resized(&named, now));
+                    or_stop!(listed.resized(&named, before));
                 }
                 size = Some(now);
             }
@@ -1466,26 +1510,45 @@ async fn watch(
 }
 
 /// The core's listing of the panes, as a forwarded stream waits for it: a
-/// frame of a pane's new size goes once the core's `PaneList` says that size
-/// (or another one: the pane was resized again), as the core sent the list
-/// before the frames of a resized pane. The list comes by another way (the
-/// watch of `pane.*` events, then `pane.list`) than the frames.
+/// frame of a pane's new size goes after the core's `PaneList` that lists the
+/// pane at a size it took after the stream's previous frame, as the core sent
+/// the list before the frames of a resized pane. The list comes by another way
+/// (the watch of `pane.*` events, then `pane.list`) than the frames.
 #[derive(Clone)]
-pub(crate) struct Listed(tokio::sync::watch::Receiver<Sizes>);
+pub(crate) struct Listed {
+    listed: tokio::sync::watch::Receiver<ListedSizes>,
+    fetches: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    refresh: std::sync::Arc<tokio::sync::Notify>,
+}
 
 impl Listed {
-    /// Wait until the core listed pane `named` at another size than it did,
-    /// or at `size`, or no longer lists it; at most [`LISTED_WAIT`].
-    async fn resized(&mut self, named: &str, size: (u32, u32)) {
-        let before = self.0.borrow_and_update().get(named).copied();
-        let Some(before) = before.filter(|&before| before != size) else {
+    fn new(lists: &Lists) -> Self {
+        Self {
+            listed: lists.listed.subscribe(),
+            fetches: std::sync::Arc::clone(&lists.fetches),
+            refresh: std::sync::Arc::clone(&lists.refresh),
+        }
+    }
+
+    /// A frame of pane `named` came at another size than the stream's frame
+    /// `before` it. It goes at once unless the core still lists the pane at
+    /// `before`: then (the list behind it, or the pane back at `before` before
+    /// the core listed it again) once the core lists it at another size or
+    /// pushed a `pane.list` it called after the frame came, which it calls now;
+    /// at most [`LISTED_WAIT`]. A list at the new size or at a third one has
+    /// moved on: a stream's frames wait like this from its second frame on, so
+    /// the list is not behind the previous frame's size.
+    async fn resized(&mut self, named: &str, before: (u32, u32)) {
+        if self.listed.borrow_and_update().sizes.get(named) != Some(&before) {
             return;
-        };
-        let changed = self
-            .0
-            .wait_for(|sizes| sizes.get(named).is_none_or(|&now| now != before));
-        if tokio::time::timeout(LISTED_WAIT, changed).await.is_err() {
-            tracing::debug!(pane = %named, "tilr.v1 forwarding: no PaneList with the new size");
+        }
+        let after = self.fetches.load(std::sync::atomic::Ordering::SeqCst);
+        self.refresh.notify_one();
+        let caught_up = self
+            .listed
+            .wait_for(|listed| listed.fetch > after || listed.sizes.get(named) != Some(&before));
+        if tokio::time::timeout(LISTED_WAIT, caught_up).await.is_err() {
+            tracing::warn!(pane = %named, "tilr.v1 forwarding: no PaneList with the new size");
         }
     }
 }
@@ -1604,6 +1667,7 @@ pub(crate) fn start_watcher(s: &mut Supervisor) {
     };
     s.forwarding.watcher = true;
     let handle = super::SupervisorHandle::new(s.events.clone());
+    let lists = s.forwarding.lists.clone();
     tokio::spawn(async move {
         loop {
             let forever = tokio::time::Instant::now() + Duration::from_secs(365 * 24 * 3600);
@@ -1613,7 +1677,7 @@ pub(crate) fn start_watcher(s: &mut Supervisor) {
             {
                 continue;
             }
-            match follow(&broker, &handle).await {
+            match follow(&broker, &handle, &lists).await {
                 Ok(()) => return,
                 Err(err) => tracing::warn!("tilr.v1 forwarding: watching the panes: {err}"),
             }
@@ -1624,12 +1688,27 @@ pub(crate) fn start_watcher(s: &mut Supervisor) {
 async fn follow(
     broker: &BrokerHandle,
     supervisor: &super::SupervisorHandle,
+    lists: &Lists,
 ) -> Result<(), BusError> {
     let (bus, _) = connect(broker, "", "tilrd", "").await?;
     let mut events = bus.subscribe("pane.*").await?;
+    let fetch = lists.fetch();
     let list = list_reply(&bus, None).await?;
-    let _ = supervisor.with(move |s| s.forwarded_panes(&list, None, false));
-    while let Some(event) = events.next().await {
+    let _ = supervisor.with(move |s| s.forwarded_panes(&list, None, Push::Never, fetch));
+    loop {
+        let event = tokio::select! {
+            event = events.next() => match event {
+                Some(event) => event,
+                None => break,
+            },
+            // A frame waits for a list called after it came.
+            () = lists.refresh.notified() => {
+                let fetch = lists.fetch();
+                let list = list_reply(&bus, None).await?;
+                let _ = supervisor.with(move |s| s.forwarded_panes(&list, None, Push::IfChanged, fetch));
+                continue;
+            }
+        };
         match event.subject.as_str() {
             methods::events::PANE_CREATED
             | methods::events::PANE_CHANGED
@@ -1648,8 +1727,10 @@ async fn follow(
                 let exited = (event.subject == methods::events::PANE_EXITED)
                     .then(|| pane::PaneExited::decode(event.payload.as_ref()).ok())
                     .flatten();
+                let fetch = lists.fetch();
                 let list = list_reply(&bus, None).await?;
-                let _ = supervisor.with(move |s| s.forwarded_panes(&list, exited, true));
+                let _ =
+                    supervisor.with(move |s| s.forwarded_panes(&list, exited, Push::Always, fetch));
             }
             methods::events::PANE_BELL | methods::events::PANE_COMMAND_FINISHED => {
                 // forward-pane-activity: the core's `PaneActivity` is late. It
@@ -1669,14 +1750,15 @@ async fn follow(
 }
 
 impl Supervisor {
-    /// The holder's panes now (`pane.list`), after `exited` if one did: agent
-    /// sockets made and removed, `PaneExited` and, if `push` (a change), `PaneList`
-    /// to the forwarded clients.
+    /// The holder's panes now (`pane.list` call number `fetch`), after `exited`
+    /// if one did: agent sockets made and removed, `PaneExited` and, as `push`
+    /// says, `PaneList` to the forwarded clients.
     pub(crate) fn forwarded_panes(
         &mut self,
         reply: &pane::ListReply,
         exited: Option<pane::PaneExited>,
-        push: bool,
+        push: Push,
+        fetch: u64,
     ) {
         let now: HashMap<PaneId, String> = reply
             .panes
@@ -1730,24 +1812,29 @@ impl Supervisor {
                 }
             }
         }
-        if push {
+        if push != Push::Never {
             match v1_pane_list(reply, 0) {
-                Ok(list) => {
+                Ok(list)
+                    if push == Push::Always || self.forwarding.pushed.as_ref() != Some(&list) =>
+                {
                     for client in forwarded {
                         self.send(client, server_message::Msg::PaneList(list.clone()));
                     }
+                    self.forwarding.pushed = Some(list);
                 }
+                Ok(_) => {}
                 Err(err) => tracing::warn!("tilr.v1 forwarding: {}", err.message),
             }
         }
         // After the `PaneList` is queued: the frames of a resized pane wait for it.
-        self.forwarding.listed.send_replace(
-            reply
+        self.forwarding.lists.listed.send_replace(ListedSizes {
+            sizes: reply
                 .panes
                 .iter()
                 .map(|info| (info.pane_id.clone(), (info.cols, info.rows)))
                 .collect(),
-        );
+            fetch,
+        });
     }
 
     /// `pane.bell`, `pane.command_finished`: `PaneActivity` to the forwarded clients.

@@ -456,9 +456,17 @@ When the pty's foreground process group of a pane goes from another group back t
 
 ### Requirement: Applied resize dimensions precede delayed input acknowledgement
 **ID**: panes-applied-resize-dimensions-precede-delayed-input-acknowledgement
-When a numbered Resize is applied while earlier numbered input is still waiting to be fully written to the PTY, the server SHALL update the pane's listed dimensions and push a PaneList without waiting for the cumulative input acknowledgement, before the first frame of the new size. It SHALL keep that acknowledgement behind the earlier PTY input.
+When a numbered Resize is applied while earlier numbered input is still waiting to be fully written to the PTY, the server SHALL update the pane's listed dimensions and push a PaneList without waiting for the cumulative input acknowledgement, before the first frame of the new size. It SHALL keep that acknowledgement behind the earlier PTY input. A frame SHALL not wait for a list once the listed size moved on from the previous frame's.
 
-**Verified by**: `input_delivery::a_numbered_resize_updates_the_pane_list_while_pty_input_waits`, `input_delivery::a_resized_panes_frame_comes_after_the_pane_list_with_its_size`.
+**Verified by**: `input_delivery::a_numbered_resize_updates_the_pane_list_while_pty_input_waits`, `input_delivery::a_resized_panes_frame_comes_after_the_pane_list_with_its_size`, `input_delivery::a_resized_panes_frame_does_not_wait_for_a_pane_list_ahead_of_it`, `input_delivery::a_resized_panes_frame_does_not_wait_for_a_size_the_pane_left`.
+
+#### Scenario: The list is ahead of a late frame
+- **WHEN** a pane is resized to B, C and D while its frame of B is late, and the server already listed D
+- **THEN** the frame of B goes at once, without waiting for another list
+
+#### Scenario: The pane went back before it was listed
+- **WHEN** a pane is resized to B and back to A before the server listed it at B
+- **THEN** the frame of B waits only for the server's next `pane.list`, which lists A
 
 #### Scenario: Earlier PTY input is blocked
 - **GIVEN** a pane program waiting on an external gate without reading its PTY

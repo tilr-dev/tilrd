@@ -172,6 +172,25 @@ impl PauseController {
         .await
         .unwrap_or_else(|_| panic!("did not reach pause {name}"))
     }
+
+    /// The next paused point, whichever of `names` it is, with its name.
+    pub async fn wait_any(&self, names: &[&str]) -> (String, PausedPoint) {
+        use tokio::io::AsyncBufReadExt;
+        tokio::time::timeout(TIMEOUT, async {
+            let (socket, _) = self.0.accept().await.unwrap();
+            let mut socket = tokio::io::BufReader::new(socket);
+            let mut reached = String::new();
+            socket.read_line(&mut reached).await.unwrap();
+            let reached = reached.trim_end().to_owned();
+            assert!(
+                names.contains(&reached.as_str()),
+                "unexpected paused point {reached}"
+            );
+            (reached, PausedPoint(socket.into_inner()))
+        })
+        .await
+        .unwrap_or_else(|_| panic!("did not reach a pause of {names:?}"))
+    }
 }
 
 /// One paused invocation. Dropping it without release fails the point.
