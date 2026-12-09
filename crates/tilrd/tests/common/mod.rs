@@ -370,7 +370,18 @@ impl Server {
         failpoints: &str,
         env: &[(&str, &str)],
     ) -> Self {
-        let mut command = Command::new(exe);
+        Self::start_command(Command::new(exe), dir, args, failpoints, env)
+    }
+
+    /// Start a server from `command`, e.g. one whose program is a path
+    /// relative to its own working directory.
+    pub fn start_command(
+        mut command: Command,
+        dir: PathBuf,
+        args: &[&str],
+        failpoints: &str,
+        env: &[(&str, &str)],
+    ) -> Self {
         command.args(["--listen", "127.0.0.1:0"]).args(args);
         Self::environment(&mut command, &dir, failpoints);
         command.envs(env.iter().copied());
@@ -1347,16 +1358,34 @@ impl Client {
     }
 }
 
-/// Whether a process with this pid is running. A zombie, which has exited
-/// and only waits to be reaped, does not count.
+/// Whether a process with this PID is running. Zombies count as exited.
+#[track_caller]
 pub fn process_alive(pid: u32) -> bool {
-    let state = Command::new("ps")
+    let output = Command::new("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
-        .stderr(Stdio::null())
-        .output()
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .unwrap_or_default();
-    !state.is_empty() && !state.starts_with('Z')
+        .output();
+    process_alive_from_ps(pid, output)
+}
+
+#[track_caller]
+pub fn process_alive_from_ps(pid: u32, output: std::io::Result<std::process::Output>) -> bool {
+    let output = output.unwrap_or_else(|error| panic!("could not run ps for PID {pid}: {error}"));
+    let state = String::from_utf8_lossy(&output.stdout);
+    let state = state.trim();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let status = output.status;
+
+    // With the header suppressed, procps and macOS ps return 1 with no output
+    // for an unmatched PID. macOS ps can report a failed sysctl on stderr and exit 0.
+    if status.code() == Some(1) && state.is_empty() && output.stderr.is_empty() {
+        return false;
+    }
+    assert!(
+        status.success() && output.stderr.is_empty() && !state.is_empty(),
+        "ps for PID {pid} failed ({status}): stdout={state:?}, stderr={:?}",
+        stderr.trim(),
+    );
+    !state.starts_with('Z')
 }
 
 /// The command line of a process, as `ps` shows it.

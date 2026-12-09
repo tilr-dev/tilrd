@@ -80,6 +80,28 @@ pub fn measurement_instant() -> Instant {
     Instant::now()
 }
 
+/// Microseconds on a monotonic clock every process of this machine shares,
+/// to carry a measurement across an exec. Never 0, which a handover reads as
+/// "not recorded". Under `TILR_TEST_TIME_FILE`, the test's reading.
+pub fn shared_clock_us() -> u64 {
+    #[cfg(feature = "failpoints")]
+    if let Some(us) = test_time_us() {
+        return us.max(1);
+    }
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a valid, writable timespec.
+    let ok = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } == 0;
+    assert!(ok, "CLOCK_MONOTONIC is always available");
+    let secs = u64::try_from(now.tv_sec).unwrap_or(0);
+    let nanos = u64::try_from(now.tv_nsec).unwrap_or(0);
+    secs.saturating_mul(1_000_000)
+        .saturating_add(nanos / 1_000)
+        .max(1)
+}
+
 /// Monotonic time for activity rate limits, with an exact test clock.
 pub fn activity_instant() -> Instant {
     #[cfg(feature = "failpoints")]

@@ -84,8 +84,14 @@ Check the stand and the real UC-033 runner path in an isolated network namespace
 
 ```sh
 docker run --rm --network none -v "$PWD":/src:ro -w /src python:3.12-slim \
-  python3 -m unittest discover -s itests/tests -v
+  python3 -m unittest discover -s itests/tests -p test_port_stand.py -v
 ```
+
+The image has Python only: the command selects `test_port_stand.py`, which needs no
+cargo, git or network. The other tests under `itests/tests` need host tools
+(`test_fresh.py` and `test_build.py` run cargo, `test_coverage.py` runs git) and fail
+in this image. `tests/test_readme.py` runs this command as written (skipped without a
+running docker) and checks that it passes and reaches the UC-033 runner test.
 
 ## Controlled UC-043 echo delay
 
@@ -199,6 +205,8 @@ The deterministic regression in `tests/test_fresh.py` uses a dependency-free Car
 build script to generate Rust from a schema, fails between the two target builds,
 then restores old source mtimes to model a new mount. Run it with
 `python3 -m unittest discover -s itests/tests -p test_fresh.py` from the repo root.
+`tests/test_build.py` (the build packager, run on a dependency-free Cargo workspace)
+also needs cargo on the host: `python3 -m unittest discover -s itests/tests -p test_build.py`.
 
 Checked by building three trees in a row with `./dt call --commit X --source DIR server`:
 A, then B (A with one more value in `enum FsChange` of tilr.proto and nothing else),
@@ -447,7 +455,7 @@ by `::ClassName::test_name`. The report preserves those citations in separate
 `cargo_tests` and `python_tests` JSON fields and identifies both kinds in Markdown.
 Capability-level Purpose citations do not cover individual requirements. Named
 citations record evidence; coverage generation does not run or check those tests.
-Without a local report, it preserves the last run from the current `coverage.json`; use `./dt coverage --report PATH` to read another `report.json` explicitly. A missing `--report PATH` or an unreadable previous `coverage.json` is an error (exit 2) that leaves the existing coverage files untouched: delete the file or pass `--report`.
+Without a local report, it preserves the last run from the current `coverage.json`. Use `./dt coverage --report PATH` to read another `report.json` explicitly. A missing explicit report, an unreadable or malformed selected report, or an unreadable previous `coverage.json` causes exit 2 with the file path and reason on stderr and leaves both coverage files untouched. If the previous `coverage.json` is unreadable, delete it or pass a valid `--report PATH`.
 
 ## Gotchas
 

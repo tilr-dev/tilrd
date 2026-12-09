@@ -68,6 +68,8 @@ pub struct Core {
     pub supervisor: SupervisorHandle,
     pub broker: BrokerHandle,
     pub features: Features,
+    /// The configuration file the server was started with (`--config`).
+    pub config_path: Option<std::path::PathBuf>,
 }
 
 /// The features a server can be run without (B14), as `server.info.features` names

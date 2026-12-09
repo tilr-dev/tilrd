@@ -176,7 +176,10 @@ come from `--cdn URL`, `TILR_CDN`, or `https://cdn.tilr.dev`; `--archive FILE` u
 local `tilr-<version>-<platform>.tar.gz` with its `.sha256` alongside it. Supported
 hosts are Linux x86_64/aarch64 and macOS arm64 (macOS requires a local archive).
 An existing server reloads into the new release and keeps its panes. Failures before
-installation and startup complete restore the previous remote files. If the subsequent
+installation and startup complete restore the previous remote files, stop a daemon
+started by the failed service installation, and preserve other files in shared
+directories. A later deploy clears abandoned staging directories. If another deploy
+is active, the new attempt exits before changing the installation. If the subsequent
 reload request fails, deploy keeps both new programs, exits non-zero with an explicit
 request error and prints no connection instructions or token.
 
@@ -206,9 +209,11 @@ after the loss, then after waits from 0.1 s doubling to 2 s; the bottom row says
 `disconnected …, reconnecting…` meanwhile. Input stays queued until the pane acknowledges
 application to its PTY and is replayed after reconnect without applying duplicates. The
 queue holds at most 4 MiB or 4096 messages; a full queue rejects new input with a visible
-`input buffer full` error. An attempt that connects but loses the connection (or gets no answer) before the pane
-is listed and subscribed is a failed attempt like a refused one, and Ctrl+] d detaches at
-once also while an attempt waits. It pings every 5 s, on the Unix socket as over TCP, and
+`input buffer full` error. An attempt that connects but loses the connection (or gets no
+answer) before the server sends the first frame of the pane on it (the answer to the
+subscription) is a failed attempt like a refused one: the wait keeps doubling and the attempt
+number keeps counting, and only that first frame resets them. Ctrl+] d detaches at once also
+while an attempt waits. It pings every 5 s, on the Unix socket as over TCP, and
 takes 15 s of silence as a dropped connection. A pane gone after the reconnect, or a local
 server that stopped (socket gone, lock free), ends the attach (`[tilrd stopped]`). A
 connection closed as superseded (close code 4000: another connection said `Hello` with this
@@ -1124,7 +1129,8 @@ deadline the answer is `timeout`. `seq` (`HelloAck.connection_id << 32` plus a c
 back in `Frame.last_input_seq`. `input_seq` > 0 is numbered input, applied at most once per
 `client_id` and pane across reconnects, as in `tilr.v1`: it needs a `client_id` in `Hello`
 (else `bad_request`), and a session not finalized is forgotten an hour after its last
-connection.
+connection. A `client_id` lives for one run of a client process: reusing it in another
+process is not supported (see `Hello.client_id` below).
 
 `pane.output` is an interactive stream: a full frame of the screen first, then each frame
 the pane process builds, as `PaneOutput{frame}` chunks; the caller is a viewer while it is
@@ -1472,6 +1478,13 @@ version of the server and `update_channel` (`stable` or `beta`, from `server.tom
 default `stable`), and is the first message the client gets: nothing else is sent to it
 before.
 
+Clients may send requests immediately after a valid `Hello`, including a repeated
+`Hello` on the same connection. While waiting for the pane probes, the server
+queues known messages up to 128 packets and 64 MiB per connection. It sends `HelloAck` before
+processing those packets in arrival order. If either limit is exceeded, the
+server sends `Error { message: "too much data before HelloAck" }` and closes the
+connection.
+
 The server sends a WebSocket ping every third of `--client-timeout`. Browsers and WebSocket
 libraries answer on their own. A client is dropped, and its panes stop counting it as a
 viewer, when nothing came from it for the whole timeout (it dropped off the network without
@@ -1484,9 +1497,16 @@ WebSocket close code 4002 (`timeout`), or resets it if not even the close gets o
 
 A client is one instance of an app (a window, a tab, a process), and says so in
 `Hello.client_id`: a UUID v4 it makes up when it starts and sends on every connection it
-makes. When a `Hello` names the `client_id` of a connection still open, under the same
-access token and on the same transport (the Unix socket, or TCP: neither speaks for the
-other), the server closes that older connection at once with close code 4000
+makes. The id lives as long as that process: a restarted client makes up a new one, and
+starting another process with the id of an earlier one is not supported. This includes
+the `client_id` that `tilr-driver`'s `connect` takes in place of the driver's own id: a
+test uses it for another client within one run (a second tab, a spoof), never to stand in
+for an earlier process. Such a new process starts with an empty input queue; while a pane
+has accepted more of that identity's input than it applied, the new process numbers its
+input from the applied counter, and the pane can drop it as duplicates without an error:
+input is lost silently. When a `Hello` names the `client_id` of a connection still open,
+under the same access token and on the same transport (the Unix socket, or TCP: neither
+speaks for the other), the server closes that older connection at once with close code 4000
 (`superseded`): it is the same client come back (from another network, after a reload of
 its page), and the old connection is what the network it left still holds, a ghost viewer
 otherwise until the client timeout. The new connection subscribes again and receives a
@@ -1955,8 +1975,10 @@ set `update_channel = "beta"` in `~/.config/tilr/server.toml` (or the configured
 server.toml path), then run `tilrd update`. With no file or key, or with
 `update_channel = "stable"`, it reads `latest`. Invalid values fail before CDN access.
 The command no longer accepts `--channel`. There is no channel environment variable.
-`tilr update` runs `tilrd update` on the server and follows its configured update channel;
-the installer and `fetch-release` continue to use stable.
+`tilr update` runs `tilrd update` on the server and reads the server's configuration
+file, including a file selected by `--config PATH`; so do the bus methods `server.update`
+and `server.command` with argv `update`. The installer and `fetch-release`
+continue to use stable.
 Missing beta fails without falling back to stable. Stable
 publication leaves beta unchanged: a stable release follows beta testing.
 

@@ -39,6 +39,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
+/// Names an explicit server configuration file.
+pub const CONFIG_ENV: &str = "TILR_CONFIG";
+
 /// Overrides the directory the configuration file is looked for in.
 const CONFIG_DIR_ENV: &str = "TILR_CONFIG_DIR";
 const FILE: &str = "server.toml";
