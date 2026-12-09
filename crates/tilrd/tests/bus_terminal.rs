@@ -3627,6 +3627,33 @@ async fn a_v1_hello_is_answered_at_once_when_no_pane_provider_is_on_its_way() {
         .await;
 }
 
+/// The holder of `pane` is an instance that keeps crashing: past its first
+/// restart it is not on its way, so a `tilr.v1` client's `Hello` is answered
+/// at once rather than after the forwarding's 30 s (the harness waits 20 s).
+#[tokio::test]
+async fn a_v1_hello_is_answered_at_once_while_the_pane_provider_keeps_crashing() {
+    use common::bus_instances::{instance_with, script_module};
+    let server = BusServer::start(BusOptions {
+        bus_toml: Some(format!(
+            "[namespaces]\npane = \"crashing\"\n{}{}",
+            script_module("crash", "exit 1", &[]),
+            instance_with("crashing", "crash", "", &[], &[])
+        )),
+        ..Default::default()
+    });
+    // Failed again after its first restart: a crash loop.
+    server
+        .wait_logged("instance crashing starts again in 400 ms")
+        .await;
+    let mut client = Client::connect_silent(&server).await;
+    client.client_id = "crash-loop".into();
+    let hello = client.hello().await;
+    assert!(hello.applied_input.is_empty());
+    assert!(server.logged("the holder of pane is not up nor on its way"));
+    let refused = v1_list_or_error(&mut client).await.unwrap_err();
+    assert!(refused.starts_with("unavailable"), "{refused}");
+}
+
 /// `pane` given to a token whose participant is not connected: the `Hello` is
 /// answered at once. Once the participant connects, the client's pane messages
 /// go to it, on the same connection.

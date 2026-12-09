@@ -1154,7 +1154,8 @@ A pane made by either protocol is seen, typed into and closed by both. A `tilr.v
 `HelloAck` waits for the pane provider (at most 30 s) while it is on its way (an instance meant
 to run that is starting, restarting, reloading or held across a reload), so the pane messages it
 sends meanwhile wait as before. Without a provider on its way (`autostart = false`, stopped, a
-`token:` holder not connected, a build without `panes`) `HelloAck` goes at once and the pane
+`token:` holder not connected, a build without `panes`, an instance that failed again after its
+first restart and is not up since) `HelloAck` goes at once and the pane
 messages are answered with an `Error` carrying the bus refusal (`unavailable: …`) until a holder
 provides `pane.create`; from then on they are forwarded on the same connection (without latency
 marks: `Frame.last_input_seq` stays 0 for that connection). When the pane provider reloads, a call that meets it gone is

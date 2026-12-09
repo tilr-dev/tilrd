@@ -231,6 +231,9 @@ struct Entry {
     wanted: bool,
     /// The lifecycle task, while there is one.
     life: Option<mpsc::UnboundedSender<Cmd>>,
+    /// It failed again soon after its restart and waits out a longer pause:
+    /// not on its way ([`Runner::expects`]) until it is up again.
+    crashing: bool,
     snap: Snap,
 }
 
@@ -335,7 +338,8 @@ impl Runner {
     /// up or will be shortly: starting, restarting after a crash, being reloaded
     /// or held across a reload of the server. Not an instance that is stopped
     /// (`autostart = false`, `bus.stop`), not in `bus.toml`, nor another
-    /// participant.
+    /// participant, nor one that keeps crashing (failed again after its first
+    /// restart, until it is up).
     pub fn expects(&self, identity: &str) -> bool {
         let Some(name) = identity.strip_prefix("instance:") else {
             return false;
@@ -344,7 +348,7 @@ impl Runner {
         lock(&self.0.table)
             .instances
             .get(name)
-            .is_some_and(|entry| entry.wanted && entry.life.is_some())
+            .is_some_and(|entry| entry.wanted && entry.life.is_some() && !entry.crashing)
     }
 
     /// Changes as [`Runner::expects`] waits for them: the receiver wakes after
@@ -1062,6 +1066,7 @@ impl Entry {
             spec,
             module,
             life: None,
+            crashing: false,
             snap: Snap::default(),
         }
     }
@@ -1193,6 +1198,11 @@ impl Life {
                     if ran >= STABLE {
                         backoff = BACKOFF_MIN;
                     }
+                    // The first restart is on its way; a failure after it is a
+                    // crash loop, which may last.
+                    let crashing = backoff > BACKOFF_MIN;
+                    self.runner
+                        .with_entry(&self.name, |entry| entry.crashing = crashing);
                     self.set(|snap| {
                         snap.state = State::Down;
                         snap.pid = 0;
@@ -1206,6 +1216,8 @@ impl Life {
                         Paused::Reload => {
                             restart = false;
                             backoff = BACKOFF_MIN;
+                            self.runner
+                                .with_entry(&self.name, |entry| entry.crashing = false);
                         }
                         Paused::Stopped => return,
                     }
@@ -1244,6 +1256,7 @@ impl Life {
     fn finish(&mut self, done: Option<oneshot::Sender<()>>) {
         self.runner.with_entry(&self.name, |entry| {
             entry.life = None;
+            entry.crashing = false;
             entry.snap.state = State::Stopped;
             entry.snap.pid = 0;
             entry.snap.conn = None;
@@ -1435,9 +1448,10 @@ impl Life {
             .0
             .broker
             .know_methods(provides.into_iter().map(|spec| spec.method));
-        self.set(|snap| {
-            snap.state = State::Up;
-            snap.conn = Some(conn.id);
+        self.runner.with_entry(&self.name, |entry| {
+            entry.crashing = false;
+            entry.snap.state = State::Up;
+            entry.snap.conn = Some(conn.id);
         });
         tracing::info!(target: "tilrd::bus", "instance {} is up (pid {pid})", self.name);
         self.resolve(Ok(pid));
