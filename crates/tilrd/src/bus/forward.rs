@@ -34,7 +34,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 
 use super::broker::{BrokerHandle, NamespaceRule};
-use crate::outbox::ToClient;
+use crate::outbox::{Outgoing, ToClient};
 use crate::supervisor::{ClientId, Event, PaneId, Supervisor};
 
 /// How long a `tilr.v1` client's `Hello` waits for the holder of `pane` to come
@@ -251,6 +251,64 @@ fn v1_client_id(client_id: &str) -> &str {
         .rsplit_once(CLIENT_ID_MARK)
         .map_or(client_id, |(own, _)| own)
 }
+
+/// For `/metrics` while another holds the panes (D8): the holder's pane processes
+/// (from `pane.list`, without counters) and the `metrics.text` of every instance
+/// that provides it. What does not answer is left out.
+pub(crate) async fn metrics_of_instances(
+    broker: &BrokerHandle,
+) -> (Vec<crate::metrics::PaneSnapshot>, Vec<String>) {
+    // A scrape right after the start waits for the holder, as a client's panes do.
+    let deadline = tokio::time::Instant::now() + PROVIDER_WAIT;
+    if !broker
+        .wait_for_provider(methods::PANE_CREATE.name, deadline)
+        .await
+    {
+        return (Vec::new(), Vec::new());
+    }
+    let Ok(bus) = connect(broker, "", "tilrd metrics").await else {
+        return (Vec::new(), Vec::new());
+    };
+    let panes = bus
+        .call_typed::<_, pane::ListReply>(
+            methods::PANE_LIST.name,
+            &pane::ListRequest {},
+            CallOptions::default(),
+        )
+        .await
+        .map(|reply| {
+            let mut panes = reply.panes;
+            panes.sort_by_key(|info| info.created_at_ms);
+            panes
+                .into_iter()
+                .map(|info| crate::metrics::PaneSnapshot {
+                    id: info.pane_id,
+                    pid: info.pid,
+                    counters: Default::default(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut texts = Vec::new();
+    for provider in broker.providers(METRICS_TEXT) {
+        let asked = bus
+            .call(
+                METRICS_TEXT,
+                Vec::new(),
+                CallOptions::default().target(provider.identity),
+            )
+            .await;
+        if let Ok(reply) = asked
+            && let Ok(text) = String::from_utf8(reply.payload.to_vec())
+        {
+            texts.push(text);
+        }
+    }
+    (panes, texts)
+}
+
+/// The method whose text `/metrics` appends (D8).
+const METRICS_TEXT: &str = "metrics.text";
 
 async fn connect(broker: &BrokerHandle, client_id: &str, name: &str) -> Result<Bus, BusError> {
     let (ours, theirs) = std::os::unix::net::UnixStream::pair()
@@ -575,10 +633,13 @@ async fn watch(bus: Bus, named: String, number: u64, to_client: ToClient) -> Don
                 }
                 None => break,
             };
+            let read_at = std::time::Instant::now();
             let Ok(bytes) = chunk.bytes() else { continue };
             let Some(packet) = frame_packet(&bytes, &mut images) else {
                 continue;
             };
+            // `tilrd_route_seconds` from here: the frame as the core read it.
+            let packet = Outgoing::new(packet, Some(read_at));
             if or_stop!(to_client.send_with_room(packet, FRAMES_BELOW)).is_err() {
                 return;
             }
@@ -620,11 +681,11 @@ fn frame_packet(chunk: &Bytes, images: &mut Vec<pane::Image>) -> Option<Bytes> {
             None
         }
         Some(&PANE_OUTPUT_FRAME_TAG) if images.is_empty() => {
-            let mut packet = BytesMut::with_capacity(chunk.len() + 1);
-            packet.put_u8(0);
-            packet.put_u8(SERVER_MESSAGE_FRAME_TAG);
-            packet.extend_from_slice(&chunk[1..]);
-            Some(packet.freeze())
+            // A large frame goes compressed, as `tilr_proto::encode` sends it.
+            let mut body = BytesMut::with_capacity(chunk.len());
+            body.put_u8(SERVER_MESSAGE_FRAME_TAG);
+            body.extend_from_slice(&chunk[1..]);
+            Some(tilr_proto::encode_body(&body))
         }
         Some(&PANE_OUTPUT_FRAME_TAG) => {
             let pane::PaneOutput {
@@ -858,6 +919,26 @@ mod tests {
         assert_eq!(got, original);
         // Only the tag changed.
         assert_eq!(&packet[2..], &chunk[1..]);
+    }
+
+    /// A large frame goes compressed, as `tilr.v1` sends one from the core.
+    #[test]
+    fn a_large_frame_chunk_goes_compressed_as_tilr_v1_sends_it() {
+        let original = frame(50);
+        let chunk = Bytes::from(
+            pane::PaneOutput {
+                output: Some(pane::pane_output::Output::Frame(Box::new(
+                    pane::Frame::decode(original.encode_to_vec().as_slice()).unwrap(),
+                ))),
+            }
+            .encode_to_vec(),
+        );
+        let packet = frame_packet(&chunk, &mut Vec::new()).unwrap();
+        let message = ServerMessage::from(server_message::Msg::Frame(original.clone()));
+        assert_eq!(packet, tilr_proto::encode(&message));
+        assert_eq!(packet[0], 1, "the zstd flag");
+        let message: ServerMessage = tilr_proto::decode(&packet).unwrap();
+        assert_eq!(message.msg, Some(server_message::Msg::Frame(original)));
     }
 
     #[test]

@@ -148,6 +148,16 @@ pub struct Snapshot {
     pub server_id: String,
     pub clients: usize,
     pub panes: Vec<PaneSnapshot>,
+    /// Whether the core holds the panes and measures them: the pane families
+    /// (`tilrd_panes`, `tilrd_pane_*_total`, `tilrd_route_input_seconds`) are
+    /// its own. Else they come with the holder's `metrics.text` (D8), and
+    /// `panes` only names the pane processes.
+    pub pane_families: bool,
+    /// The bus, while another holds the panes: whose instances' `metrics.text`
+    /// is appended.
+    pub holder: Option<crate::bus::broker::BrokerHandle>,
+    /// The `metrics.text` of the instances that provide it, appended as they are.
+    pub instances: Vec<String>,
 }
 
 /// CPU time and memory of a process.
@@ -178,6 +188,99 @@ pub fn render(
     );
     out.family("tilrd_clients", "gauge", "Clients connected.");
     out.sample("tilrd_clients", &[], snapshot.clients);
+    if snapshot.pane_families {
+        pane_families(&mut out, snapshot);
+    }
+
+    out.family(
+        "tilrd_client_drops_total",
+        "counter",
+        "Clients the server let go: superseded by a newer connection of the same client, too slow, silent, not answering pings, or not saying Hello before the deadline.",
+    );
+    for why in ClientDrop::ALL {
+        out.sample(
+            "tilrd_client_drops_total",
+            &[("reason", why.label())],
+            shared.client_drops[why as usize].load(Ordering::Relaxed),
+        );
+    }
+
+    out.family(
+        "tilrd_bus_events_dropped_total",
+        "counter",
+        "Bus events not delivered to a subscriber whose connection lagged, by subject (the subjects past the first 1000 as other).",
+    );
+    for (subject, count) in crate::bus::events::dropped() {
+        out.sample(
+            "tilrd_bus_events_dropped_total",
+            &[("subject", &subject)],
+            count,
+        );
+    }
+
+    out.histogram(
+        "tilrd_route_seconds",
+        "From the supervisor reading a pane's packet to its WebSocket write to a client returning.",
+        &shared.route,
+    );
+    if snapshot.pane_families {
+        out.histogram(
+            "tilrd_route_input_seconds",
+            "From the supervisor reading a client's input packet to its write to the pane process returning.",
+            &shared.route_input,
+        );
+    }
+    out.histogram(
+        "tilrd_supervisor_loop_lag_seconds",
+        "How late the supervisor's event loop handles its once-a-second tick.",
+        &shared.loop_lag,
+    );
+
+    let supervisor_usage = usage(supervisor_pid);
+    let supervisor_pid = supervisor_pid.to_string();
+    let mut processes = vec![(
+        supervisor_usage,
+        vec![("role", "supervisor"), ("pid", supervisor_pid.as_str())],
+    )];
+    let pane_pids: Vec<String> = snapshot.panes.iter().map(|p| p.pid.to_string()).collect();
+    for (pane, pid) in snapshot.panes.iter().zip(&pane_pids) {
+        processes.push((
+            usage(pane.pid),
+            vec![("role", "pane"), ("pid", pid.as_str()), ("pane", &pane.id)],
+        ));
+    }
+    out.family(
+        "tilrd_process_cpu_seconds_total",
+        "counter",
+        "CPU time (user and system) of a server process.",
+    );
+    for (usage, labels) in &processes {
+        if let Some(usage) = usage {
+            out.sample("tilrd_process_cpu_seconds_total", labels, usage.cpu_seconds);
+        }
+    }
+    out.family(
+        "tilrd_process_memory_bytes",
+        "gauge",
+        "Memory of a server process: resident (Linux), physical footprint (macOS).",
+    );
+    for (usage, labels) in &processes {
+        if let Some(usage) = usage {
+            out.sample("tilrd_process_memory_bytes", labels, usage.memory_bytes);
+        }
+    }
+    let mut text = out.text;
+    for instance in &snapshot.instances {
+        text.push_str(instance);
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    text
+}
+
+/// `tilrd_panes` and the per-pane counters, of the panes the core holds.
+fn pane_families(out: &mut Exposition, snapshot: &Snapshot) {
     out.family("tilrd_panes", "gauge", "Panes running.");
     out.sample("tilrd_panes", &[], snapshot.panes.len());
 
@@ -220,83 +323,6 @@ pub fn render(
             out.sample(name, &[("pane", &pane.id)], value(&pane.counters));
         }
     }
-
-    out.family(
-        "tilrd_client_drops_total",
-        "counter",
-        "Clients the server let go: superseded by a newer connection of the same client, too slow, silent, not answering pings, or not saying Hello before the deadline.",
-    );
-    for why in ClientDrop::ALL {
-        out.sample(
-            "tilrd_client_drops_total",
-            &[("reason", why.label())],
-            shared.client_drops[why as usize].load(Ordering::Relaxed),
-        );
-    }
-
-    out.family(
-        "tilrd_bus_events_dropped_total",
-        "counter",
-        "Bus events not delivered to a subscriber whose connection lagged, by subject (the subjects past the first 1000 as other).",
-    );
-    for (subject, count) in crate::bus::events::dropped() {
-        out.sample(
-            "tilrd_bus_events_dropped_total",
-            &[("subject", &subject)],
-            count,
-        );
-    }
-
-    out.histogram(
-        "tilrd_route_seconds",
-        "From the supervisor reading a pane's packet to its WebSocket write to a client returning.",
-        &shared.route,
-    );
-    out.histogram(
-        "tilrd_route_input_seconds",
-        "From the supervisor reading a client's input packet to its write to the pane process returning.",
-        &shared.route_input,
-    );
-    out.histogram(
-        "tilrd_supervisor_loop_lag_seconds",
-        "How late the supervisor's event loop handles its once-a-second tick.",
-        &shared.loop_lag,
-    );
-
-    let supervisor_usage = usage(supervisor_pid);
-    let supervisor_pid = supervisor_pid.to_string();
-    let mut processes = vec![(
-        supervisor_usage,
-        vec![("role", "supervisor"), ("pid", supervisor_pid.as_str())],
-    )];
-    let pane_pids: Vec<String> = snapshot.panes.iter().map(|p| p.pid.to_string()).collect();
-    for (pane, pid) in snapshot.panes.iter().zip(&pane_pids) {
-        processes.push((
-            usage(pane.pid),
-            vec![("role", "pane"), ("pid", pid.as_str()), ("pane", &pane.id)],
-        ));
-    }
-    out.family(
-        "tilrd_process_cpu_seconds_total",
-        "counter",
-        "CPU time (user and system) of a server process.",
-    );
-    for (usage, labels) in &processes {
-        if let Some(usage) = usage {
-            out.sample("tilrd_process_cpu_seconds_total", labels, usage.cpu_seconds);
-        }
-    }
-    out.family(
-        "tilrd_process_memory_bytes",
-        "gauge",
-        "Memory of a server process: resident (Linux), physical footprint (macOS).",
-    );
-    for (usage, labels) in &processes {
-        if let Some(usage) = usage {
-            out.sample("tilrd_process_memory_bytes", labels, usage.memory_bytes);
-        }
-    }
-    out.text
 }
 
 /// Prometheus text exposition, written by hand.
@@ -554,6 +580,9 @@ mod tests {
                     input_bytes: 40,
                 },
             }],
+            pane_families: true,
+            holder: None,
+            instances: Vec::new(),
         }
     }
 

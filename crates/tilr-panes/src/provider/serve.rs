@@ -149,6 +149,16 @@ struct WatchShared {
     missed_full: std::sync::Mutex<Option<Unsent>>,
     exit: OnceLock<i32>,
     wake: Notify,
+    /// The pane's, once the stream watches it.
+    tally: OnceLock<Arc<super::metrics::FrameTally>>,
+}
+
+impl WatchShared {
+    fn tally(&self, count: impl Fn(&super::metrics::FrameTally)) {
+        if let Some(tally) = self.tally.get() {
+            count(tally);
+        }
+    }
 }
 
 impl Watcher {
@@ -168,6 +178,7 @@ impl Watcher {
                 {
                     *kept = Some((n, head, packet.clone()));
                 }
+                self.shared.tally(super::metrics::FrameTally::skipped);
                 self.shared.missed_upto.fetch_max(n, Ordering::AcqRel);
                 self.shared.missed.store(true, Ordering::Release);
                 self.shared.wake.notify_one();
@@ -1648,7 +1659,7 @@ fn metrics_handler(serve: &Serve) -> Handler {
             let panes: Vec<(String, super::metrics::PaneCounters)> = h
                 .panes
                 .iter()
-                .map(|(id, pane)| (id.to_string(), pane.counters))
+                .map(|(id, pane)| (id.to_string(), pane.tally.added_to(pane.counters)))
                 .collect();
             super::metrics::render(&panes, &h.metrics)
         });
@@ -1674,6 +1685,9 @@ fn start_watching(
     shared: Arc<WatchShared>,
 ) -> Result<PaneId, BusError> {
     let pane_id = accessible_pane(h, access, &request.pane_id)?;
+    if let Some(p) = h.panes.get(&pane_id) {
+        let _ = shared.tally.set(Arc::clone(&p.tally));
+    }
     h.st.watchers.entry(pane_id).or_default().push(Watcher {
         token,
         viewer: caller.viewer(),
@@ -1981,7 +1995,12 @@ impl Watch<'_> {
     /// Pass frame `n` on or skip it. A frame goes whole or not at all.
     async fn frame(&mut self, n: u64, head: FrameHead, packet: &Bytes) -> Step {
         let (patch, carried) = match self.pacing.admit(self.shared, n, head) {
-            Admit::Skip => return Step::Go,
+            Admit::Skip => {
+                if self.pacing.lagging {
+                    self.shared.tally(super::metrics::FrameTally::skipped);
+                }
+                return Step::Go;
+            }
             Admit::Send { patch, carried } => (patch, carried),
         };
         let chunks = match output_chunks(packet, patch, self.limit()) {
@@ -2000,6 +2019,7 @@ impl Watch<'_> {
                 // No credit: lagging, this frame skipped; a full frame is asked for
                 // once there is credit for this chunk.
                 Ok(false) => {
+                    self.shared.tally(super::metrics::FrameTally::skipped);
                     self.pacing.skip(0);
                     self.pacing.own_seq = carried;
                     self.need = (len as u64).max(1);
@@ -2016,6 +2036,7 @@ impl Watch<'_> {
                 return Step::Closed;
             }
         }
+        self.shared.tally(super::metrics::FrameTally::sent);
         self.need = 1;
         self.sent = n;
         Step::Go

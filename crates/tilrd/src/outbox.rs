@@ -179,21 +179,26 @@ impl ToClient {
     }
 
     /// Queue a packet in the interactive lane once fewer than `below` packets
-    /// are queued there, waiting for the writer (no polling): the `tilr.v1`
-    /// forwarding's frames, which leave the rest of the lane to the supervisor.
-    /// `Err` once the connection is gone.
-    pub async fn send_with_room(&self, packet: Bytes, below: usize) -> Result<(), Bytes> {
+    /// are queued there and the client does not lag ([`ToClient::lagging`]),
+    /// waiting for the writer (no polling): the `tilr.v1` forwarding's frames,
+    /// which leave the rest of the lane to the supervisor, and hold back the
+    /// stream of a client that lags, so the pane provider skips frames for it
+    /// as the core did. `Err` once the connection is gone.
+    pub async fn send_with_room(
+        &self,
+        packet: impl Into<Outgoing>,
+        below: usize,
+    ) -> Result<(), Bytes> {
+        let packet: Outgoing = packet.into();
         loop {
             let written = self.backlog.written.notified();
             tokio::pin!(written);
             written.as_mut().enable();
             if self.closed() {
-                return Err(packet);
+                return Err(packet.packet);
             }
-            if self.backlog.packets.load(Ordering::Relaxed) < below {
-                return self
-                    .try_send(packet.into())
-                    .map_err(|outgoing| outgoing.packet);
+            if self.backlog.packets.load(Ordering::Relaxed) < below && !self.lagging() {
+                return self.try_send(packet).map_err(|outgoing| outgoing.packet);
             }
             written.await;
         }

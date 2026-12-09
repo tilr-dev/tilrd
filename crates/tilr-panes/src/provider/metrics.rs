@@ -49,6 +49,33 @@ pub struct Metrics {
     pub route_input: Histogram,
 }
 
+/// What the `pane.output` streams of one pane count, each on its own task: frames
+/// sent and skipped, one per frame and stream.
+#[derive(Default, Debug)]
+pub struct FrameTally {
+    pub sent: AtomicU64,
+    pub skipped: AtomicU64,
+}
+
+impl FrameTally {
+    pub fn sent(&self) {
+        self.sent.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn skipped(&self) {
+        self.skipped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `counters` with the streams' frames.
+    pub fn added_to(&self, counters: PaneCounters) -> PaneCounters {
+        PaneCounters {
+            frames_sent: self.sent.load(Ordering::Relaxed),
+            frames_skipped: self.skipped.load(Ordering::Relaxed),
+            ..counters
+        }
+    }
+}
+
 /// What the provider counts for one pane.
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 pub struct PaneCounters {

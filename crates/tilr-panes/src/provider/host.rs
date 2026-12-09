@@ -183,6 +183,8 @@ pub struct Pane {
     pub link: Link,
     /// What `metrics.text` reports for the pane.
     pub counters: PaneCounters,
+    /// What its `pane.output` streams count.
+    pub tally: Arc<super::metrics::FrameTally>,
     /// A full frame is asked for and has not come yet.
     pub full_asked: bool,
     /// A probe timeout has already signalled this process; await link closure.
@@ -639,6 +641,7 @@ impl Host {
             to_pane,
             link,
             counters: PaneCounters::default(),
+            tally: Arc::default(),
             full_asked: false,
             probe_killed: false,
             created_by: creator,

@@ -144,6 +144,7 @@ pub fn resume(h: &mut Host, state: PanesState) -> usize {
                 to_pane: sender,
                 link,
                 counters: PaneCounters::default(),
+                tally: std::sync::Arc::default(),
                 full_asked: false,
                 probe_killed: false,
                 created_by: provided.created_by,

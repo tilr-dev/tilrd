@@ -89,11 +89,26 @@ pub fn encode<M: Message>(msg: &M) -> Bytes {
         msg.encode(&mut buf).expect("buffer has capacity");
         return buf.freeze();
     }
-    let body = msg.encode_to_vec();
+    compressed(&msg.encode_to_vec())
+}
+
+/// A packet of an encoded message's `body`, as [`encode`] makes it: compressed
+/// from the same size on.
+pub fn encode_body(body: &[u8]) -> Bytes {
+    if body.len() < COMPRESS_THRESHOLD {
+        let mut buf = BytesMut::with_capacity(body.len() + 1);
+        buf.put_u8(FLAG_PLAIN);
+        buf.extend_from_slice(body);
+        return buf.freeze();
+    }
+    compressed(body)
+}
+
+fn compressed(body: &[u8]) -> Bytes {
     let mut out = Vec::with_capacity(body.len() / 2 + 16);
     out.push(FLAG_ZSTD);
     let mut encoder = zstd::stream::Encoder::new(out, ZSTD_LEVEL).expect("zstd encoder");
-    std::io::Write::write_all(&mut encoder, &body).expect("write to vec");
+    std::io::Write::write_all(&mut encoder, body).expect("write to vec");
     Bytes::from(encoder.finish().expect("write to vec"))
 }
 

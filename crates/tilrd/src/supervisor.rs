@@ -1722,10 +1722,18 @@ async fn serve_metrics(
         Ok(()) => tokio::time::timeout(METRICS_TIMEOUT, answer).await.ok(),
         Err(_) => None,
     };
-    let Some(Ok(snapshot)) = snapshot else {
+    let Some(Ok(mut snapshot)) = snapshot else {
         let status = StatusCode::SERVICE_UNAVAILABLE;
         return metrics::respond(&mut stream, status, &[], "server busy\n").await;
     };
+    // The panes another holds: their processes, and the instances' families (D8).
+    if let Some(broker) = snapshot.holder.take() {
+        let asked = bus::forward::metrics_of_instances(&broker);
+        if let Ok((panes, instances)) = tokio::time::timeout(METRICS_TIMEOUT, asked).await {
+            snapshot.panes = panes;
+            snapshot.instances = instances;
+        }
+    }
     let body = metrics::render(
         &snapshot,
         shared,
@@ -3726,6 +3734,11 @@ impl Supervisor {
                     counters: pane.counters,
                 })
                 .collect(),
+            pane_families: !bus::forward::on(self),
+            holder: bus::forward::on(self)
+                .then(|| self.bus.broker().cloned())
+                .flatten(),
+            instances: Vec::new(),
         }
     }
 
