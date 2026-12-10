@@ -17,13 +17,12 @@ esac
 EOF
 cat > "$fixture/bin/xcrun" <<'EOF'
 #!/bin/sh
-test "$1 $2 $3" = '--sdk macosx15.4 --show-sdk-path' || exit 2
 test "${MOCK_SDK_MISSING:-0}" = 0 || exit 1
-case "$DEVELOPER_DIR" in
-    /Library/Developer/CommandLineTools)
-        printf '%s\n' /Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk ;;
-    /Applications/Xcode_16.3.app/Contents/Developer)
-        printf '%s\n' /Applications/Xcode_16.3.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX15.4.sdk ;;
+case "$DEVELOPER_DIR $1 $2 $3" in
+    '/Library/Developer/CommandLineTools --sdk macosx26.5 --show-sdk-path')
+        printf '%s\n' /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk ;;
+    '/Applications/Xcode.app/Contents/Developer --sdk macosx26.4 --show-sdk-path')
+        printf '%s\n' /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.4.sdk ;;
     *) exit 2 ;;
 esac
 EOF
@@ -38,10 +37,10 @@ export PATH="$fixture/bin:$PATH"
 export MOCK_CURL_MARKER="$fixture/curl-called"
 
 if MOCK_SDK_MISSING=1 "$repo/scripts/install-tools.sh" "$fixture/tools" zig > "$fixture/missing.log" 2>&1; then
-    echo 'expected missing macOS 15.4 SDK to fail' >&2
+    echo 'expected missing macOS 26.5 SDK to fail' >&2
     exit 1
 fi
-grep -F 'MacOSX15.4.sdk' "$fixture/missing.log" >/dev/null || {
+grep -F 'MacOSX26.5.sdk' "$fixture/missing.log" >/dev/null || {
     echo 'missing SDK failure lacks setup guidance' >&2
     exit 1
 }
@@ -60,15 +59,15 @@ test -e "$MOCK_CURL_MARKER" || {
 }
 rm "$MOCK_CURL_MARKER"
 
-DEVELOPER_DIR=/Applications/Xcode_16.3.app/Contents/Developer
-SDKROOT=/Applications/Xcode_16.3.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX15.4.sdk
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+SDKROOT=/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.4.sdk
 export DEVELOPER_DIR SDKROOT
 if "$repo/scripts/install-tools.sh" "$fixture/tools" zig > "$fixture/xcode.log" 2>&1; then
     echo 'curl fixture unexpectedly succeeded with Xcode SDK' >&2
     exit 1
 fi
 test -e "$MOCK_CURL_MARKER" || {
-    echo 'installer did not accept the selected Xcode macOS 15.4 SDK' >&2
+    echo 'installer did not accept the SDK selected with DEVELOPER_DIR and SDKROOT' >&2
     exit 1
 }
 rm "$MOCK_CURL_MARKER"
@@ -91,7 +90,7 @@ import tomllib
 config = tomllib.loads(pathlib.Path(sys.argv[1]).read_text())
 expected = {
     "DEVELOPER_DIR": "/Library/Developer/CommandLineTools",
-    "SDKROOT": "/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk",
+    "SDKROOT": "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk",
 }
 for name, value in expected.items():
     assert config["env"][name] == {"value": value, "force": False}, name
@@ -109,4 +108,19 @@ else
     }
 fi
 
-echo 'macOS SDK configuration and installer preflight: ok'
+# Zig asks xcrun for the SDK; the wrapper on its PATH must answer with SDKROOT.
+wrapper=$repo/vendor/ghostty/sdkroot/xcrun
+test "$(SDKROOT=/fixture/MacOSX26.5.sdk "$wrapper" --sdk macosx --show-sdk-path)" = /fixture/MacOSX26.5.sdk || {
+    echo 'xcrun wrapper does not answer the macOS SDK query with SDKROOT' >&2
+    exit 1
+}
+for query in '--sdk iphoneos --show-sdk-path' '--show-sdk-version'; do
+    # shellcheck disable=SC2086 # the query is split into arguments on purpose
+    got=$(SDKROOT=/fixture/MacOSX26.5.sdk "$wrapper" $query 2>/dev/null) || got=
+    test "$got" != /fixture/MacOSX26.5.sdk || {
+        echo "xcrun wrapper answered '$query' with SDKROOT" >&2
+        exit 1
+    }
+done
+
+echo 'macOS SDK configuration, xcrun wrapper and installer preflight: ok'

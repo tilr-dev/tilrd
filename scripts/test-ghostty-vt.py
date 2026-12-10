@@ -21,11 +21,15 @@ with tempfile.TemporaryDirectory(prefix="ghostty fixture ") as directory:
     patch = fixture_root / "vendor/ghostty/direct-erase.patch"
     patch.parent.mkdir(parents=True)
     shutil.copy2(ROOT / "vendor/ghostty/direct-erase.patch", patch)
+    xcrun = fixture_root / "vendor/ghostty/sdkroot/xcrun"
+    xcrun.parent.mkdir()
+    shutil.copy2(ROOT / "vendor/ghostty/sdkroot/xcrun", xcrun)
     script = script_dir / "build-ghostty-vt.sh"
     patch_argument = script_dir.resolve() / "../vendor/ghostty/direct-erase.patch"
+    xcrun_on_path = script_dir.resolve() / "../vendor/ghostty/sdkroot/xcrun"
     tools = base / "bin"
     tools.mkdir()
-    sdk = base / "MacOSX15.4.sdk"
+    sdk = base / "MacOSX26.5.sdk"
     sdk.mkdir()
     events = base / "events"
     fixtures = {
@@ -38,7 +42,7 @@ if [ "$1" = init ]; then mkdir -p "$3"; fi
 if [ "${3:-}" = apply ] && [ "${MOCK_PATCH_FAIL:-0}" != 0 ]; then exit 24; fi
 ''',
         "zig": '''if [ "$1" = version ]; then echo "${MOCK_ZIG:-0.15.2}"; exit; fi
-printf 'zig %s SDK=%s DEVELOPER=%s\\n' "$*" "${SDKROOT:-}" "${DEVELOPER_DIR:-}" >> "$EVENTS"
+printf 'zig %s SDK=%s DEVELOPER=%s XCRUN=%s\\n' "$*" "${SDKROOT:-}" "${DEVELOPER_DIR:-}" "$(command -v xcrun || true)" >> "$EVENTS"
 [ "${MOCK_FAIL:-0}" = 0 ] || exit 23
 if [ -n "${READY_FIFO:-}" ]; then
     printf 'ready\\n' > "$READY_FIFO"
@@ -76,7 +80,7 @@ printf 'prefix=%s\\nlibdir=${prefix}/lib\\nName: libghostty-vt-static\\nDescript
     for flag in ("-Demit-lib-vt=true", "-Doptimize=ReleaseFast", "-Dcpu=baseline",
                  "-Demit-xcframework=false", "-Dapp-runtime=none"):
         assert flag in log
-    assert f"SDK={sdk} DEVELOPER=/fixture/developer" in log
+    assert f"SDK={sdk} DEVELOPER=/fixture/developer XCRUN={xcrun_on_path}" in log
     again = run()
     assert again.returncode == 0 and again.stdout == first.stdout
     assert events.read_text() == log, "cached invocation cloned or built again"

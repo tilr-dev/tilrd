@@ -100,11 +100,13 @@ for tool in "$@"; do
             case "$zig_platform" in
                 *-macos)
                     developer_dir=${DEVELOPER_DIR:-/Library/Developer/CommandLineTools}
-                    required_sdk=${SDKROOT:-/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk}
+                    required_sdk=${SDKROOT:-/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk}
+                    # MacOSX26.5.sdk -> macosx26.5: the SDK name xcrun resolves.
+                    sdk_name=$(basename "$required_sdk" .sdk | tr '[:upper:]' '[:lower:]')
                     found_sdk=$(DEVELOPER_DIR="$developer_dir" \
-                        xcrun --sdk macosx15.4 --show-sdk-path 2>/dev/null) || found_sdk=
+                        xcrun --sdk "$sdk_name" --show-sdk-path 2>/dev/null) || found_sdk=
                     if [ "$found_sdk" != "$required_sdk" ]; then
-                        echo "Zig $ZIG_VERSION needs macOS 15.4 SDK at $required_sdk. Install Command Line Tools containing it, or set DEVELOPER_DIR and SDKROOT to an Xcode installation with macOS 15.4 SDK, then rerun this installer." >&2
+                        echo "Zig $ZIG_VERSION needs the macOS SDK at $required_sdk (macOS 26.5 by default). Install Command Line Tools containing it, or set DEVELOPER_DIR and SDKROOT to another installed macOS SDK that builds Ghostty with Zig $ZIG_VERSION, then rerun this installer." >&2
                         exit 1
                     fi
                     ;;

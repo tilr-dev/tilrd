@@ -1,0 +1,10 @@
+#!/bin/sh
+# xcrun for Zig builds of Ghostty. As of 2026-12-10, Zig 0.15.2 finds the macOS
+# SDK only with `xcrun --sdk macosx --show-sdk-path` and ignores SDKROOT
+# (recheck: grep -n xcrun "$(zig env | sed -n 's/.*lib_dir = "\(.*\)".*/\1/p')/std/zig/system/darwin.zig").
+# Answer that query with SDKROOT when it is set; pass everything else to Apple's xcrun.
+if [ -n "${SDKROOT:-}" ] && [ "$*" = '--sdk macosx --show-sdk-path' ]; then
+    printf '%s\n' "$SDKROOT"
+    exit 0
+fi
+exec /usr/bin/xcrun "$@"

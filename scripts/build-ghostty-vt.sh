@@ -14,10 +14,12 @@ sdk=none
 developer=none
 if [[ "$host" == Darwin ]]; then
     export DEVELOPER_DIR=${DEVELOPER_DIR:-/Library/Developer/CommandLineTools}
-    export SDKROOT=${SDKROOT:-/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk}
-    [[ -d "$SDKROOT" ]] || { echo "Missing SDK: $SDKROOT; set DEVELOPER_DIR and SDKROOT to the macOS 15.4 SDK." >&2; exit 1; }
+    export SDKROOT=${SDKROOT:-/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk}
+    [[ -d "$SDKROOT" ]] || { echo "Missing SDK: $SDKROOT; set DEVELOPER_DIR and SDKROOT to the macOS 26.5 SDK." >&2; exit 1; }
     sdk=$(cd "$SDKROOT" && pwd -P)
     developer=$DEVELOPER_DIR
+    # Zig takes the SDK from xcrun, not SDKROOT; the wrapper answers with SDKROOT.
+    export PATH="$script_dir/../vendor/ghostty/sdkroot:$PATH"
 fi
 cache=${TILR_GHOSTTY_VT_CACHE:-$HOME/.cache/tilr/ghostty-vt}
 mkdir -p "$cache"

@@ -60,11 +60,13 @@ the line.
 - Without a shared package, the first build needs network access: libghostty-vt-sys clones
   Ghostty at a pinned commit. `scripts/build-ghostty-vt.sh` builds a shared package once;
   set PKG_CONFIG_PATH to its share/pkgconfig directory (README, "Build").
-- macOS (checked 2026-10-19): Zig 0.15.2 fails with the macOS 27.0 SDK on this
-  Mac; the tracked `.cargo/config.toml` selects CLT MacOSX15.4.sdk. Check it with
-  `DEVELOPER_DIR=/Library/Developer/CommandLineTools xcrun --sdk macosx15.4 --show-sdk-path`.
-  After a Zig upgrade passes a clean build with the current SDK, remove the SDK
-  pin and installer preflight; see README ("Build").
+- macOS (checked 2026-12-10): Zig 0.15.2 fails with the macOS 27.x SDK on this
+  Mac; the tracked `.cargo/config.toml` selects CLT MacOSX26.5.sdk, and
+  `vendor/ghostty/sdkroot/xcrun` (first on Zig's PATH) makes Zig use `SDKROOT`. Check
+  the SDK with `DEVELOPER_DIR=/Library/Developer/CommandLineTools xcrun --sdk macosx26.5 --show-sdk-path`.
+  CI keeps Xcode 16.3's SDK through `SDKROOT`. After a Zig upgrade passes a clean build
+  with the current SDK, remove the SDK pin, the wrapper and the installer preflight; see
+  README ("Build").
 
 ## Commits
 

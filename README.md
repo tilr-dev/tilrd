@@ -2024,23 +2024,27 @@ export its package path again. To rebuild identical inputs, unset `PKG_CONFIG_PA
 remove only the previously printed prefix, and rerun the script. Old prefixes may
 be removed when no builds use them.
 
-**macOS (checked 2026-10-19).** On this Mac, Zig 0.15.2 and the default macOS
-27.0 SDK make `libghostty-vt-sys` 0.2.2 fail while building libc++ (`INFINITY`
-undeclared). A clean build succeeds with the Command Line Tools MacOSX15.4.sdk.
+**macOS (checked 2026-12-10).** On this Mac, Zig 0.15.2 and the default macOS
+27.x SDK make `libghostty-vt-sys` 0.2.2 fail while building libc++ (`INFINITY`
+undeclared). A clean build succeeds with the Command Line Tools MacOSX26.5.sdk.
 The tracked `.cargo/config.toml` selects that SDK in every worktree, including
-for direct `cargo build` commands. Install Command Line Tools containing
-MacOSX15.4.sdk from Apple Developer Downloads if it is absent; `scripts/install-tools.sh
-DIR zig` checks for it before downloading Zig. Set `DEVELOPER_DIR` and `SDKROOT`
-to an Xcode installation with macOS 15.4 SDK if Command Line Tools does not
-contain it. The macOS CI and release runners use Xcode 16.3 for this reason
+for direct `cargo build` commands, and `scripts/build-ghostty-vt.sh` defaults to it.
+Zig does not read `SDKROOT`: it asks `xcrun --sdk macosx --show-sdk-path`. The
+`libghostty-vt-sys` build script and `scripts/build-ghostty-vt.sh` therefore put
+`vendor/ghostty/sdkroot/xcrun` first on Zig's `PATH`; it answers that query with
+`SDKROOT` and passes every other call to `/usr/bin/xcrun`. Install Command Line Tools
+containing MacOSX26.5.sdk from Apple Developer Downloads if it is absent;
+`scripts/install-tools.sh DIR zig` checks for the selected SDK before downloading Zig.
+Set `DEVELOPER_DIR` and `SDKROOT` to select another installed SDK. The macOS CI and
+release runners select Xcode 16.3's macOS 15.4 SDK this way
 ([runner image inventory](https://github.com/actions/runner-images/blob/main/images/macos/macos-15-arm64-Readme.md)). Recheck the installed SDK with
-`DEVELOPER_DIR=/Library/Developer/CommandLineTools xcrun --sdk macosx15.4
+`DEVELOPER_DIR=/Library/Developer/CommandLineTools xcrun --sdk macosx26.5
 --show-sdk-path` and the default SDK with `xcrun --show-sdk-version`. After
 upgrading to a Zig release that supports the current SDK, rerun a clean
-`CARGO_TARGET_DIR=$(mktemp -d) cargo build --workspace --features
+`CARGO_TARGET_DIR=$(mktemp -d) PKG_CONFIG_PATH= cargo build --workspace --features
 tilrd/failpoints` without the SDK pin in a separate worktree. Then remove the
-pin from `.cargo/config.toml`, the installer preflight, and this compatibility
-note (TILR-165).
+pin from `.cargo/config.toml`, the `xcrun` wrapper, the installer preflight, and this
+compatibility note.
 
 **Linux, from another OS.** `scripts/linux.sh` runs a command in a container
 (`scripts/linux.Dockerfile`: Debian 12, the pinned Zig) with the source mounted, as a

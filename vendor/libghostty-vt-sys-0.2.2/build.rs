@@ -90,6 +90,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed=OPT_LEVEL");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../ghostty/direct-erase.patch");
+    println!("cargo:rerun-if-env-changed=SDKROOT");
+    println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
+    println!("cargo:rerun-if-changed=../ghostty/sdkroot/xcrun");
 
     // An explicit source override should stay authoritative even when the
     // pkg-config feature is enabled, so local Ghostty checkouts remain easy to
@@ -164,6 +167,9 @@ fn build_vendored(link_mode: LinkMode, target: &str) {
         .arg("--cache-dir")
         .arg(&zig_cache_dir)
         .current_dir(&ghostty_dir);
+    if host.contains("apple-darwin") {
+        build.env("PATH", path_with_sdkroot_xcrun());
+    }
 
     // Package managers can provide Ghostty's Zig package cache ahead of time
     // and ask Zig to resolve packages from that immutable store path instead
@@ -404,6 +410,16 @@ fn fetch_ghostty(out_dir: &Path) -> PathBuf {
     std::fs::write(&stamp, format!("{GHOSTTY_COMMIT}\n{}", include_str!("../ghostty/direct-erase.patch"))).unwrap_or_else(|e| panic!("failed to write stamp: {e}"));
 
     src_dir
+}
+
+/// Zig asks `xcrun` for the macOS SDK and ignores `SDKROOT`. The checked-in
+/// wrapper answers that query with `SDKROOT`, so the SDK selected by Cargo's
+/// configuration or the caller is the one Zig builds against.
+fn path_with_sdkroot_xcrun() -> std::ffi::OsString {
+    let wrapper_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ghostty/sdkroot");
+    let path = env::var_os("PATH").unwrap_or_default();
+    env::join_paths(std::iter::once(wrapper_dir).chain(env::split_paths(&path)))
+        .unwrap_or_else(|e| panic!("failed to prepend the xcrun wrapper to PATH: {e}"))
 }
 
 fn run(mut command: Command, context: &str) {
