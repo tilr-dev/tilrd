@@ -25,11 +25,13 @@
 //! | `test.crash` | a panic: `handler_error` |
 //! | `test.emit` | emits `<subject> <payload>` |
 //! | `test.subscribe` | subscribes to `<pattern>`; each event is recorded as `event <subject> <from> <payload>` |
+//! | `test.split` | on descriptor 3: writes the first half of an `Event` envelope of `<bytes>` (default 65536) and never answers; told `reloading`, it writes the other half before its `Hello` |
 //!
 //! Environment: `TEST_CLIENT_NAME` (else `TILR_INSTANCE`, else `test-runtime`) is the
 //! client name; `TEST_SUBSCRIBE` names patterns (comma-separated) to subscribe to at
 //! start; `TEST_NO_HELLO` set: connect (or keep descriptor 3) and never say `Hello`;
-//! `TEST_STDERR` is written to stderr at start. It exits 0 when its connection ends,
+//! `TEST_STDERR` is written to stderr at start; `TEST_RESUME=0`: told `reloading`, end
+//! the connection instead of saying `Hello` again. It exits 0 when its connection ends,
 //! unless `test.close_bus` closed it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,8 +41,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use tilr_bus::bus::{Lane, MethodSpec};
 use tilr_bus::{
-    Bus, BusError, CallOptions, ConnectOptions, Handler, Reply, Request, StreamWriter, Transport,
-    codes,
+    Bus, BusError, CallOptions, ConnectOptions, Handler, ReloadingHook, Reply, Request,
+    StreamWriter, Transport, codes,
 };
 use tokio::sync::watch;
 
@@ -52,6 +54,19 @@ static CHANGED: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch::Sender::ne
 static FDS_AT_START: OnceLock<Vec<i32>> = OnceLock::new();
 static CLIENT_NAME: OnceLock<String> = OnceLock::new();
 static CLOSING: AtomicBool = AtomicBool::new(false);
+/// A second descriptor of the inherited bus connection (`TILR_BUS_FD`), for
+/// `test.split` to write past the client.
+static RAW_BUS: OnceLock<std::os::fd::OwnedFd> = OnceLock::new();
+/// Where `test.split` is.
+#[derive(Clone)]
+enum Split {
+    None,
+    /// The first half is being written.
+    Writing,
+    /// The first half is written; the connection and the second half to write.
+    Written(std::sync::Arc<Mutex<Option<(tokio::net::UnixStream, Bytes)>>>),
+}
+static SPLIT: LazyLock<watch::Sender<Split>> = LazyLock::new(|| watch::Sender::new(Split::None));
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
@@ -248,6 +263,73 @@ async fn emit(request: Request) -> Result<&'static str, BusError> {
     Ok("emitted")
 }
 
+/// `test.split`: the first half of an envelope on the connection, written past the
+/// client by a task of its own, which the client does not stop on `reloading`.
+async fn split(request: Request) -> Result<&'static str, BusError> {
+    use tilr_bus::bus::{Envelope, Event, envelope::Msg};
+    use tokio::io::AsyncWriteExt;
+    let size: usize = number(&request, 64 << 10)?;
+    let raw = RAW_BUS
+        .get()
+        .ok_or_else(|| BusError::bad_request("test.split: no descriptor 3"))?;
+    let stream = raw
+        .try_clone()
+        .map(std::os::unix::net::UnixStream::from)
+        .and_then(|stream| {
+            stream.set_nonblocking(true)?;
+            tokio::net::UnixStream::from_std(stream)
+        })
+        .map_err(|err| BusError::bad_request(format!("test.split: {err}")))?;
+    let envelope = Envelope {
+        msg: Some(Msg::Event(Event {
+            subject: "test.split".into(),
+            payload: vec![b'x'; size].into(),
+            ..Event::default()
+        })),
+    };
+    let frame = tilr_bus::codec::encode_stream(&envelope)
+        .map_err(|err| BusError::bad_request(format!("test.split: {err}")))?;
+    let (first, second) = (
+        frame.slice(..frame.len() / 2),
+        frame.slice(frame.len() / 2..),
+    );
+    let half = std::sync::Arc::new(Mutex::new(None));
+    SPLIT.send_replace(Split::Writing);
+    tokio::spawn(async move {
+        let mut stream = stream;
+        if stream.write_all(&first).await.is_ok() {
+            *lock(&half) = Some((stream, second));
+            SPLIT.send_replace(Split::Written(half));
+        }
+    });
+    // No answer: it would go out in the middle of the envelope.
+    std::future::pending().await
+}
+
+/// Told `reloading`: the second half of what `test.split` began, before `Hello`.
+async fn finish_split() {
+    use tokio::io::AsyncWriteExt;
+    let mut split = SPLIT.subscribe();
+    let begun = !matches!(*split.borrow(), Split::None);
+    if !begun {
+        return;
+    }
+    let half = match split
+        .wait_for(|state| matches!(state, Split::Written(_)))
+        .await
+    {
+        Ok(written) => written.clone(),
+        Err(_) => return,
+    };
+    let Split::Written(half) = half else {
+        return;
+    };
+    let taken = lock(&half).take();
+    if let Some((mut stream, second)) = taken {
+        let _ = stream.write_all(&second).await;
+    }
+}
+
 async fn subscribe(bus: &Bus, pattern: &str) -> Result<(), BusError> {
     let mut subscription = bus.subscribe(pattern).await?;
     tokio::spawn(async move {
@@ -266,6 +348,10 @@ async fn subscribe(bus: &Bus, pattern: &str) -> Result<(), BusError> {
 fn options(client_name: &str) -> ConnectOptions {
     let unary = MethodSpec::unary;
     ConnectOptions::new(client_name)
+        // Across a reload of the server, unless `TEST_RESUME=0` (it then exits).
+        .resume_on_reload(std::env::var("TEST_RESUME").as_deref() != Ok("0"))
+        .on_reloading(ReloadingHook::new(finish_split))
+        .provide(unary("test.split"), Handler::unary(split))
         .provide(
             unary("test.echo"),
             Handler::unary(|request: Request| async move {
@@ -369,6 +455,18 @@ fn main() {
             .ok()
             .and_then(|path| std::os::unix::net::UnixStream::connect(path).ok());
         hold_forever();
+    }
+    // A second descriptor of the connection for `test.split`, before the client
+    // takes it.
+    if let Ok(fd) = std::env::var(tilr_bus::env::BUS_FD)
+        && let Ok(fd) = fd.parse::<i32>()
+    {
+        // SAFETY: F_DUPFD_CLOEXEC makes a new descriptor this process owns.
+        let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 10) };
+        if copy >= 0 {
+            // SAFETY: `copy` was just made and nothing else owns it.
+            let _ = RAW_BUS.set(unsafe { std::os::fd::FromRawFd::from_raw_fd(copy) });
+        }
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

@@ -65,7 +65,11 @@ message InputAck {
 
 // The applied counters of the caller's client_id per running pane, within 5 s
 // (the former HelloAck.applied_input).
-message AppliedRequest {}
+message AppliedRequest {
+  // The panes to report, named as pane.input names them (one that does not run
+  // is left out); empty: the panes the caller sent numbered input to.
+  repeated string pane_ids = 1;
+}
 
 message AppliedReply {
   repeated InputAck applied = 1;

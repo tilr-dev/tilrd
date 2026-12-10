@@ -7,6 +7,8 @@ syntax = "proto3";
 //   clipboard.put  PutRequest  -> PutReply   one call per chunk
 //   clipboard.get  GetRequest  => ClipboardData chunks (at most 256 KiB each), End
 //                                 stream, bulk lane
+//   clipboard.offer  OfferRequest -> OfferReply  one call per chunk; the holder
+//                                 of the namespace pane only
 //
 // A copy made in a pane is the event pane.copied (tilr.pane.v1.Copied); its
 // content is fetched with clipboard.get.
@@ -54,4 +56,29 @@ message ClipboardData {
   bytes data = 5;
   // tilr.v1 ClipboardWrite.last: now the stream's End.
   reserved 6;
+}
+
+// A copy made in a pane, handed to the clipboard by the provider of the panes
+// (the holder of the namespace pane): in calls of one chunk each, sharing one
+// `offer_id`, as PutRequest's. The answer to the call with `last` names the copy
+// (`transfer_id`), and the core tells it as the event pane.copied, scoped to the
+// pane and owned by `creator`.
+message OfferRequest {
+  // Chosen by the provider, distinct from its previous offer.
+  uint64 offer_id = 1;
+  // The pane the copy was made in, and its creator (an identity). First chunk only.
+  string pane_id = 2;
+  string creator = 3;
+  // MIME type of the content. First chunk only.
+  string mime = 4;
+  // Size of the whole content in bytes. First chunk only.
+  uint64 total_size = 5;
+  bytes data = 6;
+  bool last = 7;
+}
+
+// The answer to each chunk; `transfer_id` is set on the answer to the last one.
+message OfferReply {
+  uint64 offer_id = 1;
+  uint64 transfer_id = 2;
 }

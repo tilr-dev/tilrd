@@ -39,6 +39,7 @@ pub const BUS_TOKEN: Method = unary("bus.token");
 pub const BUS_RENEW: Method = unary("bus.renew");
 pub const BUS_REVOKE: Method = unary("bus.revoke");
 pub const BUS_ROTATE_KEY: Method = unary("bus.rotate_key");
+pub const BUS_AUTHORIZE: Method = unary("bus.authorize");
 
 pub const PANE_CREATE: Method = unary("pane.create");
 pub const PANE_LIST: Method = unary("pane.list");
@@ -72,6 +73,8 @@ pub const EXEC_SIGNAL: Method = unary("exec.signal");
 
 pub const CLIPBOARD_PUT: Method = unary("clipboard.put");
 pub const CLIPBOARD_GET: Method = stream("clipboard.get", Lane::Bulk);
+/// A copy made in a pane, from the holder of `pane` (panes-out-of-core D7).
+pub const CLIPBOARD_OFFER: Method = unary("clipboard.offer");
 
 /// Provided by clients, called by tilrd on the watchers of a pane.
 pub const HOST_OPEN: Method = unary("host.open");
@@ -110,6 +113,7 @@ pub const CORE: &[Method] = &[
     EXEC_SIGNAL,
     CLIPBOARD_PUT,
     CLIPBOARD_GET,
+    CLIPBOARD_OFFER,
     BUS_PING,
     BUS_INSTANCES,
     BUS_METHODS,
@@ -121,6 +125,7 @@ pub const CORE: &[Method] = &[
     BUS_RENEW,
     BUS_REVOKE,
     BUS_ROTATE_KEY,
+    BUS_AUTHORIZE,
 ];
 
 /// Methods clients provide and the core calls.
@@ -134,6 +139,8 @@ pub mod events {
     pub const PANE_COMMAND_FINISHED: &str = "pane.command_finished";
     pub const PANE_COPIED: &str = "pane.copied";
     pub const PANE_EXITED: &str = "pane.exited";
+    /// A connection to the broker ended (`tilr.bus.v1.ConnectionEnded`); no scope.
+    pub const BUS_CONNECTION_ENDED: &str = "bus.connection_ended";
     /// Prefix of `fs.changed.<watch_id>`.
     pub const FS_CHANGED_PREFIX: &str = "fs.changed.";
 
@@ -154,10 +161,14 @@ mod tests {
     use crate::names;
 
     #[test]
-    fn every_core_method_is_a_valid_name_in_a_reserved_namespace() {
+    fn every_core_method_is_a_valid_name_in_a_reserved_namespace_or_pane() {
         for method in CORE {
             assert!(names::valid_method(method.name), "{}", method.name);
-            assert!(names::is_reserved(method.name), "{}", method.name);
+            assert!(
+                names::is_reserved(method.name) || names::namespace(method.name) == "pane",
+                "{}",
+                method.name
+            );
         }
         for method in CLIENT {
             assert!(names::valid_method(method.name), "{}", method.name);

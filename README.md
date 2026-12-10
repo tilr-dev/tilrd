@@ -15,7 +15,10 @@ Status: early (see [TODO.md](TODO.md)).
 ```text
 crates/tilr-proto/        the wire protocol: proto/tilr.proto and packet framing
 crates/tilr-screen/       terminal screen model (libghostty-vt) that produces frames
+crates/tilr-bus/          the bus protocol tilr.bus.v1: envelope and payload schemas, the Rust client
 crates/tilrd/             the server binary `tilrd`
+crates/tilr-panes/        the pane provider `tilrd panes` and the pane process `tilrd pane`
+crates/tilrd-common/      what the server and the pane provider share: state files, reload check, clock
 crates/tilr/              the client binary `tilr`: attaches to panes, and the user's commands
 crates/tilr-driver/       a scripted client for the black-box tests in itests/
 itests/                   black-box tests: real installs and servers in containers (Dagger)
@@ -26,8 +29,10 @@ scripts/install-tools.sh  the pinned Zig, protoc and cargo-nextest (CI, the cont
 scripts/update-test.sh    live check of `tilrd update` on a real machine
 ```
 
-One supervisor process accepts clients and routes packets. Each pane is its own process, a
-child of the supervisor, which owns the pty, the shell and the screen model.
+One supervisor process accepts clients, is the broker of [the bus](#the-bus) and runs its
+instances. The panes are served by one of them, the pane provider (`tilrd panes`, the
+built-in instance `panes`), a process of its own. Each pane is its own process, a child of
+the pane provider, which owns the pty, the shell and the screen model.
 
 A pane opened without a command runs the user's login shell (the password database's, else
 `$SHELL`, else `/bin/sh`) as a login shell, `argv[0]` = `-zsh` and the like, so it reads the
@@ -176,7 +181,10 @@ come from `--cdn URL`, `TILR_CDN`, or `https://cdn.tilr.dev`; `--archive FILE` u
 local `tilr-<version>-<platform>.tar.gz` with its `.sha256` alongside it. Supported
 hosts are Linux x86_64/aarch64 and macOS arm64 (macOS requires a local archive).
 An existing server reloads into the new release and keeps its panes. Failures before
-installation and startup complete restore the previous remote files. If the subsequent
+installation and startup complete restore the previous remote files, stop a daemon
+started by the failed service installation, and preserve other files in shared
+directories. A later deploy clears abandoned staging directories. If another deploy
+is active, the new attempt exits before changing the installation. If the subsequent
 reload request fails, deploy keeps both new programs, exits non-zero with an explicit
 request error and prints no connection instructions or token.
 
@@ -206,9 +214,11 @@ after the loss, then after waits from 0.1 s doubling to 2 s; the bottom row says
 `disconnected …, reconnecting…` meanwhile. Input stays queued until the pane acknowledges
 application to its PTY and is replayed after reconnect without applying duplicates. The
 queue holds at most 4 MiB or 4096 messages; a full queue rejects new input with a visible
-`input buffer full` error. An attempt that connects but loses the connection (or gets no answer) before the pane
-is listed and subscribed is a failed attempt like a refused one, and Ctrl+] d detaches at
-once also while an attempt waits. It pings every 5 s, on the Unix socket as over TCP, and
+`input buffer full` error. An attempt that connects but loses the connection (or gets no
+answer) before the server sends the first frame of the pane on it (the answer to the
+subscription) is a failed attempt like a refused one: the wait keeps doubling and the attempt
+number keeps counting, and only that first frame resets them. Ctrl+] d detaches at once also
+while an attempt waits. It pings every 5 s, on the Unix socket as over TCP, and
 takes 15 s of silence as a dropped connection. A pane gone after the reconnect, or a local
 server that stopped (socket gone, lock free), ends the attach (`[tilrd stopped]`). A
 connection closed as superseded (close code 4000: another connection said `Hello` with this
@@ -264,9 +274,9 @@ tilrd --no-listen                     # the Unix socket only
 **Log level.** `RUST_LOG` sets the log filter in tracing's directive syntax: `debug`,
 `tilrd=debug,info`, `tilrd::supervisor=trace`. Unset or empty, the server logs at `info`; a
 value that does not parse is ignored with one line `RUST_LOG ignored: <reason>` and the
-server logs at `info`. It applies to the supervisor and the pane processes alike. `RUST_LOG`
-stays in the server's environment, so a reload keeps the level and the shells in panes
-inherit the variable like any other.
+server logs at `info`. It applies to the supervisor, the pane provider and the pane
+processes alike. `RUST_LOG` stays in the server's environment, so a reload keeps the level
+and the shells in panes inherit the variable like any other.
 
 **TCP.** On by default, on loopback: `127.0.0.1:7890` (`--listen ADDR` or `TILR_LISTEN`),
 where the Tilr app, an SSH tunnel (`ssh -L 7890:127.0.0.1:7890`) and the
@@ -594,8 +604,11 @@ server runs with `--no-agent` (or `agent = false` in the configuration file).
 - Every pane gets a Unix socket of its own, `agent/<pid>/<pane id>.sock` in the runtime
   directory (`$XDG_RUNTIME_DIR/tilr`; on macOS `~/Library/Application Support/tilr`;
   `/tmp/tilr-<uid>` where that path is too long for a socket; `<pid>` the server's, so two
-  servers of one user keep theirs apart), and `SSH_AUTH_SOCK` pointing at it. The
-  directories and the socket are the user's only. A [reload](#reloading-without-closing-shells)
+  servers of one user keep theirs apart), and `SSH_AUTH_SOCK` pointing at it. The server
+  makes the socket when it learns of the pane from the pane provider (`pane.created`, or
+  `pane.list` after it starts or reloads): a program that asks for the agent in the pane's
+  first moments may find no socket, as with no client attached. The directories and the
+  socket are the user's only. A [reload](#reloading-without-closing-shells)
   makes the socket again at the same path (the pid stays), so a shell's `SSH_AUTH_SOCK` stays
   good; the socket goes when the pane does, the directory when the server stops. A program of
   another uid is refused, even where the permissions were opened by hand. The sockets a server
@@ -742,7 +755,9 @@ it is the same after a restart.
 
 Every greeted client receives `PaneActivity { pane_id, kind, at_ms }`, whether
 or not it watches the pane. `kind` is `BELL` or `COMMAND_FINISHED`; `at_ms` is
-Unix time in milliseconds. The client decides whether to notify.
+Unix time in milliseconds. The client decides whether to notify. A pane's activity
+comes in the order it happened, but in no set order with the pane's frames: a frame
+showing the output that rang the bell can come before the bell's `PaneActivity`.
 
 Bells come from the terminal parser: a BEL ending an OSC sequence is not a bell.
 A pane reports at most one bell per second; extra bells are dropped, not deferred.
@@ -813,7 +828,8 @@ computer, as it does over ssh in a terminal that takes OSC 52, and as in tmux.
    [FILE…]` or `wl-copy [-t TYPE] [TEXT…]`, which are the server's (`wl-copy` too is first
    on the pane's `PATH`).
 2. The copy becomes the server's clipboard, the one `xclip -o` / `wl-paste` in any pane
-   read, until `--clipboard-ttl`.
+   read, until `--clipboard-ttl`. An OSC 52 copy reaches it through the pane provider, which
+   hands it over with `clipboard.offer` (see [Services](#services)).
 3. The server sends it as `ClipboardWrite` (chunks of 256 KB on the bulk lane) to every
    client watching the pane that lists `clipboard-write` in `Hello.features`. `tilr`
    writes text to its terminal as OSC 52, so the user's terminal puts it on their clipboard
@@ -840,21 +856,27 @@ Rules:
 
 The server picks up a new executable without ending any shell only when explicitly
 requested with `SIGUSR1`. The internal `tilrd reload` command signals only this
-user's supervisors from its own installation and starts nothing if none is running.
+user's supervisors from its own installation and starts nothing if none is running; it never
+signals a pane provider or a pane process (the supervisor tells the pane provider itself).
 `tilr update` and the installer request reload after atomically
 installing the release. Replacing the executable alone leaves the running server alone.
 The server checks the executable at its installation path and execs that path; a
 replacement between the check and exec is an accepted risk.
 
 The supervisor execs the new executable in place, keeping its pid, the listening sockets
-(TCP, and the Unix socket with its lock) and the pane processes, then has every pane process
-do the same. Shells, their screens, scrollback and scroll position carry over: a line
-soft-wrapped from the history onto the screen stays one line, a cursor waiting to wrap at
+(TCP, and the Unix socket with its lock) and its [bus instances](#instances), processes and
+connections both. The pane provider, told `reloading` on its connection, checks the
+executable on disk as the supervisor does (below) and execs it in place too, keeping its pid
+and the pipes to the pane processes, says `Hello` to the new supervisor on the same
+connection and has every pane process exec itself in turn. Shells, their screens, scrollback
+and scroll position carry over: a line soft-wrapped from the history onto the screen stays one line, a cursor waiting to wrap at
 the last column still wraps with the next character, the cursor of a program using a
 scrolling region or left and right margins with origin mode is on the same cell, and kitty
 images keep their places,
 those scrolled into the history too. A pane being closed (`ClosePane`, its program not
-gone yet) is still killed at its deadline, 2 s after the close, by the successor.
+gone yet) is still killed at its deadline, 2 s after the close, by the pane provider's
+successor. A pane keeps its creator (`PaneInfo.created_by`), its profile and whether it is
+sandboxed.
 
 OSC 8 hyperlinks on the screen and in scrollback become plain text after a reload:
 libghostty's VT snapshot formatter does not preserve per-cell links. Their text and styles
@@ -863,8 +885,9 @@ remain; newly printed hyperlinks work normally.
 A process is exec'd with the arguments it was started with, so it looks the same in `ps`
 before and after. What it hands to its successor goes into a file in the runtime directory
 that the successor finds by name: `server-<pid>.state` for the supervisor (an exec keeps the
-pid), `panes/<pane id>.state` for a pane. The successor removes the file as it reads it. The
-files are readable by the user only: a pane's holds its screen and the input not yet
+pid; it lists the instances), `panes-<pid>.state` for the pane provider (the pane table with
+each pane's creator, profile and sandbox flag), `panes/<pane id>.state` for a pane. The
+successor removes the file as it reads it. The files are readable by the user only: a pane's holds its screen and the input not yet
 delivered. A state file is written whole or not at all (a temporary file next to it, synced
 and renamed): on a full disk the reload does not happen, that process carries on as it was,
 and nothing half-written is left.
@@ -896,9 +919,10 @@ What to know:
   execs only on `ok` within 10 s; otherwise it logs `not reloading: the new executable could
   not resume: <reason>` and carries on as it was. A new version that rejects the command
   line (`tilr` starts its server with `--socket`), refuses the configuration file or crashes
-  resuming is not reloaded into. Each pane process checks its successor the same way
-  (`panes/<pane id>.check.state`) and carries on with its code if the check fails. A new
-  version that passes its check and then crashes taking over still ends the server and its
+  resuming is not reloaded into. The pane provider checks its successor the same way and,
+  if the check fails, says `Hello` to the new supervisor with its old code, logs why and
+  keeps its panes; so does each pane process (`panes/<pane id>.check.state`), carrying on
+  with its code. A new version that passes its check and then crashes taking over still ends the server and its
   shells.
 - `SIGUSR1`, `SIGHUP`, `SIGTERM` and `SIGINT` that arrive during the exec or while the new
   executable starts are held across the exec and handled once it is up: one more reload,
@@ -948,7 +972,8 @@ What every sandboxed pane gets:
   run; `PATH`, unless the profile's `[env]` sets it, is their directories followed by
   `/usr/bin:/bin:/usr/sbin:/sbin`;
 - a private `TMPDIR`, `<runtime dir>/sandbox/<pane id>/` (0700), removed when the pane ends
-  (and at the next start of a server killed while the pane ran);
+  (and by the pane provider when it next starts, if it was killed while the pane ran; a
+  reload leaves the directories of running panes alone);
 - an environment made from scratch: `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `COLORTERM`,
   `TILR_PANE`, `TMPDIR`, `PATH`, the `env` names with the server's values, then the
   profile's `[env]`. No `TILR_*`, `SSH_AUTH_SOCK` or `SSH_AGENT_PID`, from `env` or from
@@ -1046,13 +1071,24 @@ is the participant of that token (see Rights). The answer, `HelloAck`, is the fi
 thing a participant hears: its identity (`owner`), the connection id, the server id and
 the frame limit. A participant is callable, and listed by `bus.methods`, from the moment
 it has its `HelloAck`. The broker sets `from` of every call and event to the sender's
-identity. Methods in the namespaces `bus`, `pane`, `server`, `fs`, `exec` and
-`clipboard` are tilrd's own and cannot be provided (`reserved`); tilrd answers
-`bus.ping`, the control methods of [Instances](#instances), the `pane.*` methods of
-[Panes](#panes) and the `server.*`, `fs.*`, `exec.*` and `clipboard.*` methods of
-[Services](#services). A call goes to the provider named by `target`, else round robin over the
-providers, or to the one that activated last for a method declared `LAST_ACTIVE`; calls
-between two participants keep their order. A newer connection with the same `client_id`
+identity. Methods in the namespaces `bus`, `server`, `fs`, `exec` and `clipboard` are
+tilrd's own and cannot be provided (`reserved`); tilrd answers `bus.ping`, the control
+methods of [Instances](#instances) and the `server.*`, `fs.*`, `exec.*` and `clipboard.*`
+methods of [Services](#services). A namespace named in `[namespaces]` of `bus.toml` is held
+by one participant: only it provides its methods (another `Hello` providing one is refused
+`reserved`, naming the holder) and emits its events, and a call of one while the holder is
+not connected is `unavailable` (`no provider of <method> is connected`). `pane` is held by
+the pane provider, which answers the `pane.*` methods of [Panes](#panes). A call to the
+holder of its namespace carries `Call.caller`, set by the broker: the caller's
+`connection_id`, `client_id`, `client_name`, transport (`unix`, `tcp` or `instance`) and,
+for the connection tilrd makes for a `tilr.v1` client, that client's address
+(`127.0.0.1:51234`, `unix (pid 42)`); on any other call it is unset, whatever the sender
+wrote. The holder learns that a connection ended from the event `bus.connection_ended
+{connection_id, superseded_by}` (`superseded_by` the connection of the same participant and
+`client_id` that took its place, else 0), and drops or hands on what it kept for it. A call
+goes to the provider named by `target`, else round robin over the providers, or to the one
+that activated last for a method declared `LAST_ACTIVE`; calls between two participants keep
+their order. A newer connection with the same `client_id`
 supersedes the older (close 4000).
 
 ### Streams and events
@@ -1095,8 +1131,38 @@ without history. A subscriber whose connection lags (a packet queued over 250 ms
 
 ### Panes
 
-tilrd serves the panes of `tilr.v1` on the bus too (schemas in `tilr.pane.v1`): a pane made
-by either protocol is seen, typed into and closed by both.
+The panes are served by the pane provider, `tilrd panes`: a process of its own that the
+server starts as the built-in [instance](#instances) `panes` (module `tilr-panes`) and that
+holds the namespace `pane` (schemas in `tilr.pane.v1`). It owns the pane processes, so a
+pane outlives the participant that created it; a crash of the pane provider ends its panes,
+and it is started again empty. The server takes no clients before the pane provider said
+`Hello` (for at most the 30 s an instance has for it; then it logs `taking clients without
+the pane provider: …` and goes on), so a client's first `pane.*` call finds the panes
+served. Without a pane provider (`[instances.panes] autostart = false`, stopped, or between
+its restarts) every `pane.*` call is `unavailable` (`no provider of pane.create is
+connected`) and everything else is served. Another participant can serve the panes instead:
+`[namespaces] pane = "<instance>"` (or `token:<name>`, `owner`) leaves the built-in
+instance out. A server built without the cargo feature `panes` has no built-in instance:
+`pane` stays held by `panes`, and its calls are `unavailable` unless `bus.toml` names a
+module for it.
+
+The panes of `tilr.v1` are the same panes: the server opens one bus connection of its own
+for each `tilr.v1` client (as `owner`, with the client's `client_id` and address) and
+translates the client's pane messages into `pane.*` calls and `pane.output` streams to the
+pane provider, the answers back into `tilr.v1` messages, in the order the client sent them.
+A pane made by either protocol is seen, typed into and closed by both. A `tilr.v1` client's
+`HelloAck` waits for the pane provider (at most 30 s) while it is on its way (an instance meant
+to run that is starting, restarting, reloading or held across a reload), so the pane messages it
+sends meanwhile wait as before. Without a provider on its way (`autostart = false`, stopped, a
+`token:` holder not connected, a build without `panes`, an instance that failed again after its
+first restart and is not up since) `HelloAck` goes at once and the pane
+messages are answered with an `Error` carrying the bus refusal (`unavailable: …`) until a holder
+provides `pane.create`; from then on they are forwarded on the same connection (without latency
+marks: `Frame.last_input_seq` stays 0 for that connection), and the client is first sent the
+holder's panes in a `PaneList` (`request_id` 0): a `Subscribe` refused meanwhile is the
+client's to send again. When the pane provider reloads, a call that meets it gone is
+made again once it is back, and a client's frames go on: its `pane.output` stream is opened
+again and starts with a full frame.
 
 | method | takes | answers |
 |---|---|---|
@@ -1105,7 +1171,7 @@ by either protocol is seen, typed into and closed by both.
 | `pane.close` | `pane_id` | `{exit_code}` once the program ended |
 | `pane.input` | `pane_id`, one of `key`, `mouse`, `paste`, `raw`, `scroll`, `clear`; `seq`, `input_seq` | `InputAck{pane_id, seq}` once applied: the pty took its last byte, or the scroll or clear took effect |
 | `pane.resize` | `pane_id`, `cols`, `rows`, `cell_width_px`, `cell_height_px` (0: keep), `seq`, `input_seq` | `InputAck` once the resize took effect |
-| `pane.applied` | nothing | within 5 s, the caller's applied `input_seq` per running pane it sent numbered input to; a pane process that does not answer by then is closed |
+| `pane.applied` | `pane_ids` (empty: the panes the caller sent numbered input to) | within 5 s, the caller's applied `input_seq` per accessible running pane; an unresponsive pane is omitted and is closed only if the same credential authorizes `pane.close` for it |
 | `pane.input_finalize` | nothing | ends the caller's numbered input session |
 | `pane.output` | `pane_id`, the caller's cell in pixels | a stream of frames (below) |
 | `pane.read` | `pane_id`, `since_seq`, `wait_ms`, `history_lines` | the screen as text (below) |
@@ -1114,17 +1180,18 @@ by either protocol is seen, typed into and closed by both.
 A `pane_id` naming no pane, or one the caller may not access, is `not_found`
 `no such pane: <id as sent>`, and the connection stays. `PaneInfo.created_by` is the
 identity that created the pane on the bus (`owner`, `instance:<name>`, `token:<name>`);
-a pane of `tilr.v1`, or one from before a reload, is `owner`'s. `PaneInfo.profile` names the
-profile a pane was created with (empty without one, and after a reload until profiles
-cross it), `PaneInfo.sandboxed` whether that profile has a `[sandbox]`. `PaneInfo.viewed_by` lists
-the open `pane.output` streams.
+a pane of `tilr.v1` is `owner`'s. `PaneInfo.profile` names the profile a pane was created
+with (empty without one), `PaneInfo.sandboxed` whether that profile has a `[sandbox]`; all
+three are kept across a reload. `PaneInfo.viewed_by` lists the open `pane.output` streams,
+those of `tilr.v1` clients with the client's address.
 
 Input and resizes of a connection are applied in the order it sent them; past the call's
 deadline the answer is `timeout`. `seq` (`HelloAck.connection_id << 32` plus a count) comes
 back in `Frame.last_input_seq`. `input_seq` > 0 is numbered input, applied at most once per
 `client_id` and pane across reconnects, as in `tilr.v1`: it needs a `client_id` in `Hello`
 (else `bad_request`), and a session not finalized is forgotten an hour after its last
-connection.
+connection. A `client_id` lives for one run of a client process: reusing it in another
+process is not supported (see `Hello.client_id` below).
 
 `pane.output` is an interactive stream: a full frame of the screen first, then each frame
 the pane process builds, as `PaneOutput{frame}` chunks; the caller is a viewer while it is
@@ -1187,6 +1254,7 @@ and events stay protobuf.
 | `exec.signal` | `exec_id`, `signal` | `{}` once its process group was signalled |
 | `clipboard.put` | `transfer_id`, `mime`, `total_size` (on the first chunk), `data`, `last` | `{transfer_id}` per chunk; the `last` once the panes' `xclip` and `wl-paste` read it |
 | `clipboard.get` | `transfer_id` of a `pane.copied` | a bulk stream of `ClipboardData` chunks, `pane_id`, `mime` and `total_size` on the first; `not_found` to a caller that may not access the pane |
+| `clipboard.offer` | `offer_id`, `pane_id`, `creator`, `mime`, `total_size` (on the first chunk), `data`, `last` | `{offer_id}` per chunk, with the copy's `transfer_id` on the `last`; the holder of `pane` only, else `denied` |
 
 Paths are as in `tilr.v1`: `~` is the home directory, a path outside the shared roots is
 refused, `*_bytes` carry names that are not UTF-8, and a read-only server refuses changes.
@@ -1210,9 +1278,15 @@ slowly holds the program's output back, and more than 4 MiB of `exec.input` sent
 answered kills it (`reason` `input overrun`).
 
 A copy made in a pane (OSC 52, or `xclip`/`wl-copy` there) is the event
-`pane.copied {pane_id, transfer_id, mime, total_size}` with scope `pane:<id>`;
-`clipboard.get` with its `transfer_id` streams the content until a newer copy replaces it,
-then answers `not_found`.
+`pane.copied {pane_id, transfer_id, mime, total_size}` with scope `pane:<id>`, delivered to
+the subscribers that may access the pane as its creator made it; `clipboard.get` with its
+`transfer_id` streams the content until a newer copy replaces it, then answers `not_found`.
+An OSC 52 copy is the pane provider's to hand over: it offers it to the clipboard with
+`clipboard.offer`, naming the pane's creator, and the server keeps it and tells it as above
+only with the clipboard on and within `--clipboard-max` (over it: `bad_request` and the log
+line of a copy over the limit). A copy from `xclip`/`wl-copy` comes to the server directly,
+which takes the pane's creator from `pane.list` (asked then, within 2 s, for a pane it has
+not listed yet; a pane the pane provider does not list is refused).
 
 `host.open` (for `tilr edit` and `tilr open` in a pane) and the SSH agent
 (`ssh_agent.request`, `ssh_agent.close`) are still served by `tilr.v1` only: they are
@@ -1223,8 +1297,9 @@ connection at a time.
 
 Components (Deno, Python, any program that speaks the bus) run as instances `tilrd` starts and
 supervises from its own file, `bus.toml` in the configuration directory beside `server.toml`
-(`$TILR_CONFIG_DIR`, else `$XDG_CONFIG_HOME/tilr`, else `~/.config/tilr`). No file means no
-instances. It is read at start and again on `bus.reload_config`, which applies the difference.
+(`$TILR_CONFIG_DIR`, else `$XDG_CONFIG_HOME/tilr`, else `~/.config/tilr`). No file means
+only the built-in instance `panes`, the [pane provider](#panes). It is read at start and again
+on `bus.reload_config`, which applies the difference.
 
 ```toml
 call_timeout_ms = 10000      # default 10000
@@ -1243,20 +1318,39 @@ call = ["math.*"]
 provide = ["ui.*"]
 [instances.deno-1.env]
 WORKERS = "2"
+[namespaces]                 # the one participant that provides and emits in a namespace
+ui = "deno-1"                # an instance's name, "token:<name>" or "owner"; default: pane = "panes"
+[instances.panes]            # the built-in pane provider: no module needed
+autostart = false            # no panes on this server
 ```
+
+While `pane` is held by `panes` (the default), the instance `panes` is there without being
+written: module `tilr-panes` (this executable as `tilrd panes`, or `tilrd --config <file> panes`
+when the server was given a configuration file with `--config` or `TILR_CONFIG`, so the
+provider reads the same profiles), `connect = "fd"`, and the
+rights it needs (provide `pane.*` and `metrics.text`, emit `pane.*`, call `bus.authorize` and
+`clipboard.offer`, subscribe to `bus.connection_ended`). An `[instances.panes]` entry without
+a `module` sets its `autostart`, `env` and `rights`; `[modules.tilr-panes]` replaces its
+command. An instance that holds `pane` gets the panes' surroundings (the server's sockets, the
+clipboard shims and limits, the agent directory) in a private file of `NAME=VALUE` entries
+separated by NUL bytes, named by `TILR_PANES_ENV`; a pane gets them in its environment.
+`[namespaces] pane = "<other>"` drops the built-in instance.
 
 The file is strict: an unknown key, a wrong type, an instance naming no module, an empty command,
 a reserved name (`owner`, `tilrd`, names starting with `bus`), a name with characters other
 than letters, digits, `.`, `_` and `-`, a socket path over the platform limit (104 bytes on
 macOS, 108 on Linux), and the first round's `calls` key (it says `rights` replaced it) are
-errors. A bad file at start is logged, naming the file and the reason, and the server serves
-panes with no instances; on `bus.reload_config` the answer is `bad_config` and nothing changes.
+errors, and so are a `[namespaces]` key that is not a namespace or is one of tilrd's
+(`bus`, `server`, `fs`, `exec`, `clipboard`) and a holder that is not an instance's name,
+`token:<name>` or `owner`. A bad file at start is logged, naming the file and the reason, the
+rest of it is ignored, and the server starts only the built-in `panes` with its defaults, so
+panes are served; on `bus.reload_config` the answer is `bad_config` and nothing changes.
 
 An instance is started in a session of its own, so a signal to its process group reaches what
 it started, with standard input from `/dev/null`, the server's environment (without the
 pane's variables) plus the module's `env`, the instance's `env`, `TILR_INSTANCE` and
-`TILR_CONFIG_DIR`, and no descriptor of the server but its bus connection. `connect = "fd"`
-hands the connection over as descriptor 3 (`TILR_BUS_FD=3`). `connect = "socket"` binds
+`TILR_CONFIG_DIR`, `TILR_PANES_ENV` for the holder of `pane` (above), and no descriptor of
+the server but its bus connection. `connect = "fd"` hands the connection over as descriptor 3 (`TILR_BUS_FD=3`). `connect = "socket"` binds
 `<runtime dir>/bus/<name>.sock` (0600, in a 0700 directory) and sets `TILR_BUS_SOCK` and
 `TILR_BUS_TOKEN`, 32 hex characters, new at each start: the first `Hello` with that token is
 the instance, any other connection is refused and closed, and one that says nothing within
@@ -1273,8 +1367,17 @@ stopped until `bus.start`. `bus.reload` restarts an instance, a module or all th
 at a time, each drained and waited for until its `Hello`, so a method with two providers has
 no gap. When `bus.start` or `bus.reload` answers, the instance's methods are callable and
 listed by `bus.methods`; a draining instance is offered no new calls by method from the
-moment `bus.instances` shows it `draining`. A caller that stops or reloads itself has its reply first. Until the server hands its
-instances over a reload, a reload stops every instance and the successor starts them again.
+moment `bus.instances` shows it `draining`. A caller that stops or reloads itself has its reply first.
+
+Instances keep running across a [reload](#reloading-without-closing-shells) of the server:
+before the exec each one is sent `ConnectionError{code: "reloading"}` on its connection,
+which stays open; calls in flight to it are answered `unavailable` and its streams end. The
+process and its connection cross the exec, and the instance says `Hello` again on that
+connection (and subscribes again): it is the same `instance:<name>`, with a new token and
+the rights `bus.toml` gives now. What it sent before that `Hello` is skipped. An instance the
+reload finds still starting is taken once it says `Hello`. One that ends its connection when
+told `reloading` (an SDK that does not resume) is started again with backoff, counted in
+`restarts`. The Rust client resumes (`ConnectOptions::resume_on_reload`).
 
 The control methods, called by the owner or by an instance with the matching `control`
 right (`list`, `start`, `stop`, `reload`, `reload_config`, each for one instance or all):
@@ -1282,7 +1385,7 @@ right (`list`, `start`, `stop`, `reload`, `reload_config`, each for one instance
 | method | does |
 |---|---|
 | `bus.instances` | every configured instance: name, module, transport, state (`down`, `starting`, `up`, `draining`, `stopped`), pid, restarts, provided methods; and the outside participants connected now |
-| `bus.methods` | every method with its kind, lane, selection and the live providers that are not draining |
+| `bus.methods` | every method with its kind, lane, selection and the live providers that are not draining; tilrd is not listed for a method of a namespace a participant holds |
 | `bus.start {instance}` | start a stopped instance; answers its pid once it said `Hello` (`spawn_failed`, `start_failed`, `start_timeout`) |
 | `bus.stop {instance, drain_ms?}` | drain, stop and keep stopped |
 | `bus.reload {instance \| module \| all}` | restart one at a time; the old and new pids |
@@ -1316,7 +1419,7 @@ and may do only what its token lists (least privilege; design R1-R9 in
   |---|---|---|
   | `call` | calls and streams | `m.x`, `m.*`, `*` (`*` reaches no control method) |
   | `provide` | methods in `Hello.provides` | as `call` |
-  | `emit` | events (never in `bus`, `pane`, `server`, `fs`, `exec`, `clipboard`) | as `call` |
+  | `emit` | events (never in `bus`, `server`, `fs`, `exec`, `clipboard`, nor in a namespace another participant holds) | as `call` |
   | `subscribe` | subscription patterns inside the right | `pane.*` (also `pane.bell`, `pane.>`), `*` |
   | `control` | `bus.instances`/`bus.methods` (`list`), `bus.start`, `bus.stop`, `bus.reload` (per instance), `bus.reload_config`, `bus.token`, `bus.revoke`, `bus.rotate_key`, `server.reload`, `server.update` | `list`, `reload:t-1`, `reload:t-*`, `*:t-1`, `server.reload`, `server.update`, `*` |
   | `pane` | pane creation and access (`bus-pane-rights`) | `profile:agent`, `profile:*`, `unrestricted`, `override`, `access:own`, `access:any` |
@@ -1338,6 +1441,32 @@ and may do only what its token lists (least privilege; design R1-R9 in
   included); revoking the minter's token (any token of its chain of renewals) ends the
   tokens it minted, renewing it does not; an instance's end ends what it minted, its 12 h
   renewal does not.
+- **Pane rights through the core.** Along with the call right, `pane.create` requires
+  `profile:<name>` or `profile:*` for a named profile, or `unrestricted` for a launch
+  without a profile. Supplying `command` or `cwd` also requires `override`. A missing
+  launch right yields `denied` before the provider reads the profile or starts a pane.
+
+  `access:own` is the default when neither access right is present. It limits `pane.list`,
+  direct operations and pane-scoped events to panes whose `created_by` equals the
+  participant's identity. `access:any` allows every pane, as does the owner without a
+  per-call credential. Calls by pane name treat inaccessible panes as missing with
+  `not_found` and `no such pane: <name as sent>`. `clipboard.get` also returns
+  `not_found` for a copy from an inaccessible pane.
+
+  The pane provider asks the core to decide pane rights for a call it is handling. It calls
+  `bus.authorize {call_id, request}` with `pane_create {profile, overrides}` or
+  `pane_access {pane_id, creator}`. The broker decides with the routed call's principal,
+  credential, method and target. The `pane_close {pane_id, creator}` check for a pending
+  `pane.applied` first authorizes the `pane.close` call on the same credential and then
+  checks pane access for `pane.close`. Both checks use the routed call's target. A failed
+  authorization returns `denied` and asking for `pane_close` on a different method returns
+  `bad_request`.
+  A call ID that was not routed to the asker or is already answered returns `not_found`.
+
+  The namespace holder and tilrd can set an event's `scope` (`pane:<id>`) and
+  `scope_owner` (the pane's creator). The broker clears both from other senders. For a matching
+  subscription, the broker checks access to the pane using that creator. It drops and audits
+  an event in a held namespace from any participant other than its holder or tilrd.
 - **A token is bound** to this server (`check if server(<id>)`, and the server id in its
   signed metadata, checked also where no Datalog runs: `Hello`, `CredentialUpdate`,
   `bus.renew`), to its expiry and, when
@@ -1391,12 +1520,13 @@ and may do only what its token lists (least privilege; design R1-R9 in
   at once, instances get new tokens, outside participants are closed with 4003.
 - **Limits.** A token's blocks are checked when it is first verified (above), so no token
   makes a decision costly; a decision makes at most 1000 facts in 100 iterations and 1000
-  steps (facts matched against a rule's body; and stops after 50 ms of wall clock as a
-  backstop), else it is `denied` with `authorization limit reached`; any error
-  is a denial. A call whose `target` is over 512 bytes is `denied` unread (no participant has
-  such a name); audit lines show at most 128 bytes of a target. Decisions are cached for 1 s,
+  steps (predicate matches and expression operations). Exceeding a work budget produces
+  `denied` with `authorization limit reached`. Descheduling leaves the work budgets
+  unchanged. Any authorization error is a denial. A call whose `target` is over 512 bytes
+  is `denied` unread (no participant has such a name). Audit lines show at most 128 bytes
+  of a target. Decisions are cached for 1 s,
   keyed by a SHA-256 of the request (a revocation drops those of the tokens it ends, a
-  rotation all; a denial by the wall clock is not cached), parsed tokens (1024) until rotation.
+  rotation all), with up to 1024 parsed tokens cached until rotation.
 - **Audit.** `bus audit:` lines on the log target `tilrd::bus::audit`: every denial (who, the
   first 16 hex digits of the token's revocation id, the kind, the method or subject, the
   target, the reason), every control call allowed, and every mint, renewal, revocation and
@@ -1471,6 +1601,14 @@ version of the server and `update_channel` (`stable` or `beta`, from `server.tom
 default `stable`), and is the first message the client gets: nothing else is sent to it
 before.
 
+Clients may send requests immediately after a valid `Hello`, including a repeated
+`Hello` on the same connection. While waiting for the pane provider (at most 30 s, only while it
+starts, restarts or reloads) and the pane probes, the server queues known messages up to 128
+packets and 64 MiB per connection. It sends `HelloAck` before
+processing those packets in arrival order. If either limit is exceeded, the
+server sends `Error { message: "too much data before HelloAck" }` and closes the
+connection.
+
 The server sends a WebSocket ping every third of `--client-timeout`. Browsers and WebSocket
 libraries answer on their own. A client is dropped, and its panes stop counting it as a
 viewer, when nothing came from it for the whole timeout (it dropped off the network without
@@ -1483,9 +1621,16 @@ WebSocket close code 4002 (`timeout`), or resets it if not even the close gets o
 
 A client is one instance of an app (a window, a tab, a process), and says so in
 `Hello.client_id`: a UUID v4 it makes up when it starts and sends on every connection it
-makes. When a `Hello` names the `client_id` of a connection still open, under the same
-access token and on the same transport (the Unix socket, or TCP: neither speaks for the
-other), the server closes that older connection at once with close code 4000
+makes. The id lives as long as that process: a restarted client makes up a new one, and
+starting another process with the id of an earlier one is not supported. This includes
+the `client_id` that `tilr-driver`'s `connect` takes in place of the driver's own id: a
+test uses it for another client within one run (a second tab, a spoof), never to stand in
+for an earlier process. Such a new process starts with an empty input queue; while a pane
+has accepted more of that identity's input than it applied, the new process numbers its
+input from the applied counter, and the pane can drop it as duplicates without an error:
+input is lost silently. When a `Hello` names the `client_id` of a connection still open,
+under the same access token and on the same transport (the Unix socket, or TCP: neither
+speaks for the other), the server closes that older connection at once with close code 4000
 (`superseded`): it is the same client come back (from another network, after a reload of
 its page), and the old connection is what the network it left still holds, a ghost viewer
 otherwise until the client timeout. The new connection subscribes again and receives a
@@ -1502,15 +1647,17 @@ connection closed as superseded
 supersedes nobody; an empty `client_id` neither supersedes
 nor is superseded. Numbered input without a stable `client_id` returns
 `Error "numbered input requires a stable client_id"` and is not applied.
+An unnumbered resize from a client without a stable `client_id` publishes
+the applied size change in `PaneList` without sending an `InputAck`.
 Numbered input naming no running pane receives `Error "no such pane: <name as sent>"`
 followed by `InputAck` for that exact pane string and delivery sequence. This is a
 terminal rejection: the client reclaims that pane's queued input through that sequence,
 and a lost acknowledgement is returned again on replay. It does not change any pane's
 applied counter or add a missing pane to `HelloAck.applied_input`. Unnumbered requests
 receive only the error.
-Hello probes each pane for applied counters. A pane that does not answer within
-five seconds (checked on each supervisor tick) is killed and closed; HelloAck
-waits for its link to close and retains counters from responsive panes. Pending
+Hello probes each pane for applied counters (`pane.applied` to the pane provider, naming
+every pane it lists). A pane that does not answer within five seconds is killed and
+closed; HelloAck waits for its link to close and retains counters from responsive panes. Pending
 probes are governed by this bound rather than the timeout for missing Hello.
 `PaneInfo.viewed_by` lists each viewer's `client_id`, name and address,
 and the log has them on connect, hello, supersede and drop.
@@ -1662,22 +1809,26 @@ curl -H "Authorization: Bearer $(tilr token)" http://127.0.0.1:7890/metrics
 | `tilrd_panes` | gauge | Running panes |
 | `tilrd_pane_frames_total{pane}` | counter | Frames the pane produced |
 | `tilrd_pane_frame_bytes_total{pane}` | counter | Their bytes as routed, once per frame whatever the number of clients |
-| `tilrd_pane_frames_sent_total{pane}` | counter | Frames handed to clients, one per frame and client |
-| `tilrd_pane_frames_skipped_total{pane}` | counter | Frames not sent to a client that lagged (it got the whole screen later), one per frame and client |
+| `tilrd_pane_frames_sent_total{pane}` | counter | Frames handed to watchers, one per frame and `pane.output` stream |
+| `tilrd_pane_frames_skipped_total{pane}` | counter | Frames not sent to a watcher that lagged (it got the whole screen later), one per frame and stream |
 | `tilrd_client_drops_total{reason}` | counter | Clients the server let go: `superseded` by a newer connection of the same client, `too_slow`, `silent`, `no_pong` (sent, but did not answer pings), `no_hello` (no Hello before the handshake deadline) |
 | `tilrd_pane_input_total{pane}` | counter | Input packets (key, mouse, paste, raw, scroll) passed to the pane |
 | `tilrd_pane_input_bytes_total{pane}` | counter | Their bytes |
 | `tilrd_bus_events_dropped_total{subject}` | counter | Bus events not delivered to a subscriber whose connection lagged, by subject (past 1000 subjects, the rest as `other`) |
-| `tilrd_route_seconds` | histogram | A pane's packet, from the supervisor reading it off the pane process's pipe to the WebSocket write to the client returning (the client's queue included) |
-| `tilrd_route_input_seconds` | histogram | A client's input packet, from the supervisor reading it off the WebSocket to the write to the pane process's pipe returning |
+| `tilrd_route_seconds` | histogram | A frame for a `tilr.v1` client, from the supervisor taking it off the pane provider's stream to the WebSocket write to the client returning (the client's queue included) |
+| `tilrd_route_input_seconds` | histogram | An input, from the pane provider taking the call to the write to the pane process's pipe returning |
 | `tilrd_supervisor_loop_lag_seconds` | histogram | How late the supervisor's event loop gets to a once-a-second tick. The tick comes from tokio's timer, which works in whole milliseconds: up to about 1 ms of every observation is the timer's, so the buckets under 1 ms say little |
-| `tilrd_process_cpu_seconds_total{role,pid,pane}` | counter | User and system CPU time of the supervisor (`role="supervisor"`, no `pane`) and of each pane process (`role="pane"`) |
+| `tilrd_process_cpu_seconds_total{role,pid,pane}` | counter | User and system CPU time of the supervisor (`role="supervisor"`, no `pane`) and of each pane process the pane provider lists (`role="pane"`) |
 | `tilrd_process_memory_bytes{role,pid,pane}` | gauge | Their memory: resident set on Linux, physical footprint on macOS |
 
-The histograms have buckets from 50 µs to 100 ms (0.00005, 0.0001, 0.00025, 0.0005, 0.001,
-0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, +Inf). The pane counters start from zero when the
-supervisor does, a reload included. CPU and memory are read when scraped. The pane process
-(the shell is its child) is what is measured, not the programs in the pane.
+The pane families (`tilrd_panes`, `tilrd_pane_*`, `tilrd_route_input_seconds`) are the pane
+provider's: it provides `metrics.text`, their text in the same format, and `/metrics`
+appends the `metrics.text` of every instance that provides it, asked all at once, each
+given 2 s: an instance that answers late or fails loses its own text only, and nothing waits
+for a pane provider; without one the pane families are missing. The histograms have buckets from 50 µs to 100 ms (0.00005, 0.0001, 0.00025,
+0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, +Inf). The pane counters start from
+zero when the pane provider does, a reload included. CPU and memory are read when scraped.
+The pane process (the shell is its child) is what is measured, not the programs in the pane.
 
 **Breaking change:** the following metric families were renamed. Replace the old names in
 Prometheus queries and alerts; the server emits only the new names.
@@ -1724,7 +1875,10 @@ Integration test servers use an internal ownership connection
 (`TILR_TEST_OWNER_SOCKET`) independent of their command socket. The harness registers
 a process exit watcher before acknowledging startup. Closing ownership, including
 when the test process receives SIGTERM or SIGKILL, requests normal shutdown of the
-server and its panes. Executable reloads reconnect to the same owner.
+server and its panes. Executable reloads reconnect to the same owner. During startup
+the signal thread finishes any in-flight recorder before tilrd swaps handlers
+and reads the recorded signals. This preserves a shutdown request even if
+the owner closes just as tilrd installs its runtime handlers.
 
 The normal `cleanup_stand` integration test runs panic, startup panic, signal and
 controlled timeout cases against both original and copied executables. To select
@@ -1745,7 +1899,7 @@ server running. The pgrep-failure selftest runs only on macOS, matching the stan
 platform check.
 
 The `failpoints` feature compiles in the places where a test can make an update or a reload
-go wrong halfway: fail a step, crash or kill the process there (`crates/tilrd/src/fail.rs`).
+go wrong halfway: fail a step, crash or kill the process there (`crates/tilrd-common/src/fail.rs`).
 Tests can also hold a point with `name=pause`: bind `TILR_FAILPOINTS_SOCKET` before
 triggering the operation, receive the point name plus newline, and send `r` to release
 that hit. `TILR_FAILPOINTS_FILE` supports names learned at runtime. The harness provides
@@ -1800,6 +1954,12 @@ checks their SHA-256 sums.
 ```sh
 cargo build --release --locked -p tilrd -p tilr
 ```
+
+The pane provider and the pane process (`crates/tilr-panes`) are built into `tilrd` by its
+cargo feature `panes`, on by default. Built with `--no-default-features`, `tilrd` has no
+`tilrd panes` or `tilrd pane`, no built-in instance `panes`, no shell wrappers, and no
+`sandbox` in `server.info`; its `pane.*` calls are `unavailable` unless `bus.toml` names a
+pane provider.
 
 **Shared Ghostty VT development build.** Install `pkg-config` and Python 3, then build once per
 machine and export the printed prefix's package directory:
@@ -1880,6 +2040,9 @@ scripts/linux-build.sh            # release binaries into dist/<platform>/
 TILR_LINUX_PLATFORM=linux/amd64 scripts/linux-build.sh
 ```
 
+Docker image build progress is written to standard error, leaving standard output
+for the command run in the container.
+
 Each physical worktree has its own persistent target cache, named
 `tilr-linux-target-<path hash><platform suffix>`. The hash is Git's hash-object of
 the physical absolute checkout path plus a newline; the platform suffix replaces
@@ -1949,8 +2112,10 @@ set `update_channel = "beta"` in `~/.config/tilr/server.toml` (or the configured
 server.toml path), then run `tilrd update`. With no file or key, or with
 `update_channel = "stable"`, it reads `latest`. Invalid values fail before CDN access.
 The command no longer accepts `--channel`. There is no channel environment variable.
-`tilr update` runs `tilrd update` on the server and follows its configured update channel;
-the installer and `fetch-release` continue to use stable.
+`tilr update` runs `tilrd update` on the server and reads the server's configuration
+file, including a file selected by `--config PATH`; so do the bus methods `server.update`
+and `server.command` with argv `update`. The installer and `fetch-release`
+continue to use stable.
 Missing beta fails without falling back to stable. Stable
 publication leaves beta unchanged: a stable release follows beta testing.
 

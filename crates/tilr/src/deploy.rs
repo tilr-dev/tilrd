@@ -169,10 +169,75 @@ service_made=
 service_started=
 service_kind=
 service_enabled=
+service_active=
+launch_job=
+launch_registered=
 linger_before=
 cron_before=
 cron_saved=
+remove_empty_dirs() {
+  dir=$1
+  while rmdir "$dir" 2>/dev/null; do
+    [ "$dir" != "$2" ] || break
+    dir=$(dirname "$dir")
+  done
+}
+process_stamp() {
+  started=$(LC_ALL=C TZ=UTC0 ps -p "$1" -o lstart= 2>/dev/null) && [ -n "$started" ] || return 1
+  checksum=$(printf '%s\n' "$started" | cksum) || return 1
+  printf '%s\n' "${checksum%% *}"
+}
+remove_leftovers() {
+  busy=
+  for old in "$bin"/.tilr-deploy.*; do
+    [ -d "$old" ] && [ ! -L "$old" ] || continue
+    [ "$old" != "$tmp" ] || continue
+    suffix=${old##*/.tilr-deploy.}
+    case "$suffix" in
+      *.*.*)
+        owner=${suffix%%.*}
+        stamp=${suffix#*.}
+        stamp=${stamp%%.*}
+        case "$owner" in
+          ''|0*|*[!0-9]*) continue ;;
+        esac
+        # If ps cannot identify a live process, leave its files alone.
+        current=$stamp
+        if [ "$stamp" != unknown ]; then
+          current=$(process_stamp "$owner") || current=$stamp
+        fi
+        if [ "$current" = "$stamp" ] && kill -0 "$owner" 2>/dev/null; then
+          busy=1
+          continue
+        fi
+        ;;
+    esac
+    rm -rf "$old"
+  done
+  if [ -n "$busy" ]; then
+    echo 'another tilr deploy is running' >&2
+    return 1
+  fi
+}
 restore_service() {
+  # Stop a newly started job before changing the service definition or binaries.
+  if [ -z "$service_active" ]; then
+    case "$service_kind" in
+      systemd) systemctl --user stop tilr.service >&2 || : ;;
+      launchd)
+        # A registered but idle agent can survive a refused install untouched.
+        # Only a successful bootstrap identifies its replacement.
+        if [ -z "$launch_registered" ] ||
+          grep -Fq ': tilrd starts at login and again if it fails (launchd);' "$tmp/service.out"; then
+          launchctl bootout "$launch_job" >/dev/null 2>&1 || :
+        fi
+        ;;
+    esac
+  fi
+  # The cron fallback reports when it started a standalone daemon.
+  if grep -Fxq 'tilr: tilrd started' "$tmp/service.out"; then
+    "$bin/tilr" kill-server >&2 || :
+  fi
   if [ -n "$service_path" ]; then
     if [ -e "$tmp/service.old" ] || [ -L "$tmp/service.old" ]; then
       mv -f "$tmp/service.old" "$service_path"
@@ -194,30 +259,30 @@ restore_service() {
       ;;
   esac
   if [ -n "$service_made" ]; then
-    dir=$service_parent
-    while rmdir "$dir" 2>/dev/null; do
-      [ "$dir" != "$service_made" ] || break
-      dir=$(dirname "$dir")
-    done
+    remove_empty_dirs "$service_parent" "$service_made"
   fi
 }
 cleanup() {
   result=$?
   trap - EXIT HUP INT TERM
+  set +e
+  if [ -n "$service_started" ] && [ -z "$committed" ]; then restore_service; fi
   if [ -n "$swapped" ] && [ -z "$committed" ]; then
     for name in tilr tilrd; do
       if [ -e "$tmp/$name.old" ] || [ -L "$tmp/$name.old" ]; then mv -f "$tmp/$name.old" "$bin/$name"; else rm -f "$bin/$name"; fi
     done
   fi
-  if [ -n "$service_started" ] && [ -z "$committed" ]; then restore_service; fi
   [ -z "$tmp" ] || rm -rf "$tmp"
-  if [ -z "$committed" ] && [ -n "$made" ]; then rm -rf "$made"; fi
+  if [ -z "$committed" ] && [ -n "$made" ]; then remove_empty_dirs "$bin" "$made"; fi
   exit "$result"
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 mkdir -p "$bin"
-tmp=$(mktemp -d "$bin/.tilr-deploy.XXXXXXXX")
+# Publish our staging directory before looking for concurrent installers.
+owner_stamp=$(process_stamp "$$") || owner_stamp=unknown
+tmp=$(mktemp -d "$bin/.tilr-deploy.$$.$owner_stamp.XXXXXXXX")
+remove_leftovers
 cat > "$tmp/archive.tar.gz"
 mkdir "$tmp/release"
 for name in tilr tilrd; do
@@ -247,12 +312,21 @@ mv -f "$tmp/release/tilrd" "$bin/tilrd"
 if [ -n '@SERVICE@' ]; then
   case "$(uname -s)" in
     Darwin)
+      service_kind=launchd
       service_path="$HOME/Library/LaunchAgents/sh.tilr.tilrd.plist"
+      launch_job="gui/$(id -u)/sh.tilr.tilrd"
+      if launch_status=$(launchctl print "$launch_job" 2>/dev/null); then
+        launch_registered=1
+        if printf '%s\n' "$launch_status" | grep -Eq '^[[:space:]]*pid = [1-9][0-9]*$'; then
+          service_active=1
+        fi
+      fi
       ;;
     *)
       service_path="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/tilr.service"
       if systemctl --user show-environment >/dev/null 2>&1; then
         service_kind=systemd
+        if systemctl --user is-active tilr.service >/dev/null 2>&1; then service_active=1; fi
         if systemctl --user is-enabled tilr.service >/dev/null 2>&1; then service_enabled=1; fi
         linger_before=$(loginctl show-user "$(id -un)" --property=Linger --value 2>/dev/null) || :
       else
@@ -276,7 +350,10 @@ if [ -n '@SERVICE@' ]; then
   while [ ! -e "$dir" ]; do service_made=$dir; dir=$(dirname "$dir"); done
   if [ -e "$service_path" ] || [ -L "$service_path" ]; then cp -pP "$service_path" "$tmp/service.old"; fi
   service_started=1
-  "$bin/tilr" service install >&2
+  service_result=0
+  "$bin/tilr" service install > "$tmp/service.out" 2>&1 || service_result=$?
+  cat "$tmp/service.out" >&2
+  [ "$service_result" -eq 0 ]
 fi
 # Do not launch a fresh daemon before a service manager can refuse the install.
 if [ -z "$token" ]; then token=$("$bin/tilr" token); fi

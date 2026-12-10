@@ -575,37 +575,60 @@ async fn a_cancel_during_the_drain_ends_the_exec_at_once() {
     assert!(took < Duration::from_secs(1), "{took:?}");
 }
 
+#[cfg(feature = "failpoints")]
 #[tokio::test]
 async fn an_exec_given_up_at_a_reload_ends_with_its_exec_exit() {
-    let server = Server::start(&[]);
+    let server = Server::start_full(
+        Server::scratch_dir(),
+        Path::new(env!("CARGO_BIN_EXE_tilrd")),
+        &[],
+        "client-before-first-bulk-write=pause;reload-before-client-flush=pause",
+        &[("RUST_LOG", "tilrd=debug")],
+    );
+    let pauses = PauseController::bind(&server.dir);
     let mut client = Client::connect(&server).await;
-    // Output that does not compress, so that it fills the lane.
-    let (exec_id, _) = start(&mut client, argv(&["cat", "/dev/urandom"])).await;
-    // The client reads nothing: its bulk lane fills, and the exec's readers
-    // wait for room. The second only sets the scene: /dev/urandom fills the
-    // lane in milliseconds, and were it not full yet, the exec would still
-    // be running at the reload and end the same way; nothing below passes
-    // because of the window.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Let ExecStarted arrive before the writer pauses on the first output.
+    let (exec_id, _) = start(
+        &mut client,
+        ExecStart {
+            stdin: true,
+            ..argv(&["sh", "-c", "read -r go && exec cat /dev/urandom"])
+        },
+    )
+    .await;
+    client
+        .send(Msg::ExecInput(ExecInput {
+            exec_id,
+            data: Bytes::from_static(b"go\n"),
+            eof: true,
+        }))
+        .await;
+    // Hold the writer so that once the lane fills, the output pump cannot
+    // regain credit before reload gives up waiting for it.
+    let writer = pauses.wait("client-before-first-bulk-write").await;
+    server.wait_logged("bulk send waiting for credit").await;
     server.signal("-USR1");
-    // The reload gives up waiting for the exec after a second, and waits a
-    // second more for the clients to read what they were sent.
+    // The stand-in is queued. Hold reload here while the client drains, so
+    // its ability to read the backlog is independent of the flush deadline.
+    let paused = pauses.wait("reload-before-client-flush").await;
     server.wait_logged("exec ended without its status").await;
-    let mut last = None;
+    writer.release().await;
+    let ran = finish(&mut client, exec_id).await;
+    assert!(!ran.stdout.is_empty());
+    assert_eq!(ran.exit.reason, "reload");
+    assert_eq!(ran.exit.signal, 0, "expected the stand-in exit");
+    paused.release().await;
+
     while let Some(msg) = client.next().await {
         match msg {
             server_message::Msg::ExecOutput(output) if output.exec_id == exec_id => {
-                last = Some(Err(output.data.len()));
+                panic!("received {} output bytes after ExecExit", output.data.len());
             }
             server_message::Msg::ExecExit(exit) if exit.exec_id == exec_id => {
-                last = Some(Ok(exit));
+                panic!("received a second ExecExit: {exit:?}");
             }
             _ => {}
         }
-    }
-    match last {
-        Some(Ok(exit)) => assert_eq!(exit.reason, "reload"),
-        other => panic!("the exec's last message was not its ExecExit: {other:?}"),
     }
 }
 

@@ -8,43 +8,25 @@
 //! stream it as `exec.run` does (`super::exec::stream_exec`). `server.update`
 //! is `tilrd update`, which reloads the server once it installed a release.
 
+use std::path::Path;
+
 use tilr_bus::bus::Lane;
 use tilr_bus::server::{
     CommandRequest, InfoReply, InfoRequest, ReloadReply, ReloadRequest, UpdateRequest,
 };
 use tilr_bus::{BusError, methods};
 
-use super::common::{asked, json_message, queue, unary};
+use super::common::{asked, queue, unary};
 use super::json;
 use super::{Core, Registry};
 use crate::bus::authz::{AuthzRequest, ForCall};
 use crate::bus::identity::{CallCtx, Identity, Transport};
 use crate::bus::streams::NativeMethod;
-use crate::exec::Program;
+use crate::exec::{Program, update_config};
 use crate::supervisor::{
     Event, FEATURE_AGENT, FEATURE_CLIPBOARD, FEATURE_EXEC, FEATURE_FILES, FEATURE_HOST_EVENTS,
     Supervisor,
 };
-
-json_message!(InfoRequest {});
-json_message!(InfoReply {
-    server_version: string "serverVersion",
-    features: strings "features",
-    clipboard_max_bytes: u64 "clipboardMaxBytes",
-    server_id: string "serverId",
-    fs_max_bytes: u64 "fsMaxBytes",
-    update_channel: string "updateChannel",
-});
-json_message!(ReloadRequest {});
-json_message!(ReloadReply {});
-json_message!(UpdateRequest {});
-json_message!(CommandRequest {
-    argv: strings "argv",
-    cwd: string "cwd",
-    env: strings "env",
-    stdin: bool "stdin",
-    timeout_ms: u32 "timeoutMs",
-});
 
 // ---------------------------------------------------------------------------
 // server.*
@@ -94,6 +76,7 @@ pub fn register(registry: &mut Registry, core: &Core) {
                 }
                 let program = Program {
                     argv: vec![exe(), "update".into()],
+                    server_config: core.config_path.clone(),
                     ..Program::default()
                 };
                 super::exec::stream_exec(core, ctx, program, out).await;
@@ -120,10 +103,13 @@ pub fn register(registry: &mut Registry, core: &Core) {
                         "server commands are taken on the Unix socket only",
                     ));
                 }
+                let server_config = update_config(&request.argv, core.config_path.as_deref())
+                    .map(Path::to_path_buf);
                 let mut argv = vec![exe()];
                 argv.extend(request.argv);
                 let program = Program {
                     argv,
+                    server_config,
                     cwd: request.cwd,
                     env: request.env,
                     stdin: request.stdin,
@@ -163,6 +149,15 @@ fn may_reload(broker: &crate::bus::BrokerHandle, ctx: &CallCtx) -> Result<(), Bu
 /// The `server.info` feature of a server that enforces a profile's `[sandbox]`.
 const FEATURE_SANDBOX: &str = "sandbox";
 
+/// Whether sandboxed profiles start: the pane provider's start-up check passed.
+/// A server built without it has no sandboxed panes.
+fn sandbox_starts() -> bool {
+    #[cfg(feature = "panes")]
+    return crate::sandbox::features().is_ok();
+    #[cfg(not(feature = "panes"))]
+    false
+}
+
 /// `server.info`: as `tilr.v1`'s `HelloAck`.
 fn info(s: &mut Supervisor) -> Result<InfoReply, BusError> {
     let clipboard_max_bytes = s.clipboard.as_ref().map(|c| c.max_bytes());
@@ -174,7 +169,7 @@ fn info(s: &mut Supervisor) -> Result<InfoReply, BusError> {
         (FEATURE_AGENT, s.agent.is_some()),
         (FEATURE_EXEC, s.exec),
         // Sandboxed profiles start (S9): the start-up check passed.
-        (FEATURE_SANDBOX, crate::sandbox::features().is_ok()),
+        (FEATURE_SANDBOX, sandbox_starts()),
     ];
     Ok(InfoReply {
         server_version: crate::VERSION.into(),

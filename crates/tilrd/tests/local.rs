@@ -1,6 +1,9 @@
 //! Use cases: the Unix socket for local clients (`tilr`): private to the
 //! user, one server per socket, what is found at its path, reloads.
 
+#[path = "common/cdn.rs"]
+#[allow(dead_code, reason = "this test only needs the recording CDN")]
+mod cdn;
 mod common;
 
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -394,7 +397,12 @@ fn rust_log_sets_the_log_level() {
     }
 
     let invalid = log_of_a_failed_handshake(Some("tilrd=[bad"), false);
-    assert_eq!(invalid.matches("RUST_LOG ignored:").count(), 1, "{invalid}");
+    // Once by the server; the pane provider, its child, says so in its own log.
+    let ignored = invalid
+        .lines()
+        .filter(|line| line.contains("RUST_LOG ignored:") && !line.contains("bus panes:"))
+        .count();
+    assert_eq!(ignored, 1, "{invalid}");
     assert!(
         invalid.contains("Unix socket for local clients"),
         "{invalid}"
@@ -632,7 +640,9 @@ async fn a_reload_keeps_the_socket_and_its_lock() {
     let pane = create_pane(&mut ws).await;
     drop(ws);
     daemon.signal(libc::SIGUSR1);
-    wait_logged(&daemon, "resumed after reload with 1 pane(s)");
+    wait_log(&daemon, "1 pane resumed after a reload", |log| {
+        log.lines().any(|line| says_panes_resumed(line, 1))
+    });
     assert!(daemon.running(), "the same process");
     let mut ws = connect(&daemon.socket).await;
     assert!(panes(&mut ws).await.iter().any(|p| p.pane_id == pane));
@@ -791,6 +801,48 @@ async fn server_commands_run_for_local_clients_only() {
     );
 }
 
+#[tokio::test]
+async fn server_update_uses_the_server_config_path() {
+    let scratch = Scratch::new();
+    let config = scratch.0.join("custom server.toml");
+    std::fs::write(&config, "update_channel = \"beta\"\n").unwrap();
+    let inherited = scratch.0.join("inherited.toml");
+    std::fs::write(&inherited, "update_channel = \"stable\"\n").unwrap();
+    let mut daemon = Daemon::spawn_env(
+        Path::new(env!("CARGO_BIN_EXE_tilrd")),
+        &scratch.0,
+        &["--no-listen", "--config", config.to_str().unwrap()],
+        &[("TILR_CONFIG", &inherited)],
+    );
+    daemon.wait_ready();
+
+    let (url, requests) = cdn::serve_files_with_requests(scratch.0.join("empty-cdn"));
+    let mut ws = connect(&daemon.socket).await;
+    send(
+        &mut ws,
+        Msg::ExecStart(tilr_proto::ExecStart {
+            request_id: 1,
+            argv: vec!["update".into(), "--cdn".into(), url],
+            server_command: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    loop {
+        match next(&mut ws).await.expect("connection") {
+            server_message::Msg::ExecStarted(started) => assert_eq!(started.error, ""),
+            server_message::Msg::ExecExit(exit) => {
+                assert_ne!(exit.code, 0, "the CDN has no releases");
+                break;
+            }
+            _ => {}
+        }
+    }
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(requests[0].ends_with("/beta"), "{requests:?}");
+}
+
 /// An executable that reads the state but not the socket (no `unix-socket
 /// 1`) in place of `exe`.
 fn replace_with_one_that_cannot_take_the_socket(scratch: &Scratch, exe: &Path) {
@@ -822,11 +874,17 @@ fn replace_with_one_that_cannot_take_the_socket(scratch: &Scratch, exe: &Path) {
 /// log reaches the test through a thread some time after the server wrote
 /// it.
 fn wait_logged(daemon: &Daemon, needle: &str) {
+    wait_log(daemon, needle, |log| log.contains(needle));
+}
+
+/// Wait up to [`TIMEOUT`] for the server's log to satisfy `done`; fails with
+/// `what` and the log if it does not.
+fn wait_log(daemon: &Daemon, what: &str, done: impl Fn(&str) -> bool) {
     let deadline = std::time::Instant::now() + TIMEOUT;
-    while !daemon.log_text().contains(needle) {
+    while !done(&daemon.log_text()) {
         assert!(
             std::time::Instant::now() < deadline,
-            "not logged: {needle}\n{}",
+            "not logged: {what}\n{}",
             daemon.log_text()
         );
         std::thread::sleep(Duration::from_millis(20));
