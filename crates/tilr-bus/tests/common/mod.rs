@@ -195,6 +195,7 @@ impl Peer {
                     return Some(envelope);
                 }
                 if stream.read_buf(buf).await.unwrap() == 0 {
+                    assert!(buf.is_empty(), "connection closed mid-frame");
                     return None;
                 }
             },

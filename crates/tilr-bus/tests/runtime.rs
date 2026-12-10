@@ -34,6 +34,16 @@ fn runtime_path() -> &'static Path {
     .as_path()
 }
 
+#[test]
+#[should_panic(expected = "stale test runtime")]
+fn an_old_runtime_build_is_rejected() {
+    let dir = TestDir::new("stale-runtime");
+    let path = dir.0.join(fixture::executable_name());
+    std::fs::write(&path, "tilr-test-runtime-build:0000000000000000").unwrap();
+
+    fixture::checked_path(path);
+}
+
 struct Runtime {
     child: Child,
     dir: TestDir,
