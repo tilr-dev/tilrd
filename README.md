@@ -1857,6 +1857,18 @@ python3 scripts/test_server_cleanup_stand_selftest.py  # check the stand itself
 python3 scripts/test_server_cleanup_stand.py           # signal/timeout cleanup diagnostic
 ```
 
+For standalone bus test runs, build the runtime example in the same target directory
+and profile as the tests:
+
+```sh
+cargo build --locked -p tilr-bus --example test_runtime
+cargo test --locked -p tilr-bus --test runtime
+cargo nextest run --locked -p tilrd --features tilrd/failpoints --test bus
+```
+
+The test harnesses report the rebuild command if the example is missing or its
+embedded build identity does not match the test suite.
+
 The tests in `crates/tilrd/tests/` start the real server and drive it as a client would;
 `crates/tilr/tests/` run `tilr` against the `tilrd` built next to it (so they are tests of
 the workspace, not of `tilr` alone). [USE_CASES.md](USE_CASES.md) lists the use cases they

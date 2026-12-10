@@ -7,7 +7,11 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::time::Duration;
+
+#[path = "../../../tilr-bus/test-support/runtime_path.rs"]
+mod fixture;
 
 use bytes::Bytes;
 use futures_util::{FutureExt, SinkExt, StreamExt};
@@ -72,15 +76,16 @@ pub enum TcpAuth {
 /// --workspace`); the test does not run cargo itself, whose builds from inside a
 /// test see the test's environment and rebuild what the outer build made.
 pub fn test_runtime_path() -> PathBuf {
-    let profile_dir = Path::new(env!("CARGO_BIN_EXE_tilrd")).parent().unwrap();
-    let name = format!("test_runtime{}", std::env::consts::EXE_SUFFIX);
-    let path = profile_dir.join("examples").join(&name);
-    assert!(
-        path.is_file(),
-        "no {}: cargo build -p tilr-bus --example test_runtime (a workspace test run builds it)",
-        path.display()
-    );
-    path
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let profile_dir = Path::new(env!("CARGO_BIN_EXE_tilrd")).parent().unwrap();
+        fixture::checked_path(
+            profile_dir
+                .join("examples")
+                .join(fixture::executable_name()),
+        )
+    })
+    .clone()
 }
 
 impl BusServer {
