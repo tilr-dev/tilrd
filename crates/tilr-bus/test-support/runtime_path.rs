@@ -12,6 +12,11 @@ pub fn executable_name() -> String {
 }
 
 pub fn checked_path(path: PathBuf) -> PathBuf {
+    assert!(
+        path.is_file(),
+        "no regular test runtime executable at {}: {REBUILD}",
+        path.display()
+    );
     match has_build_id(&path) {
         Ok(true) => path,
         Ok(false) => panic!("stale test runtime at {}: {REBUILD}", path.display()),

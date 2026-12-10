@@ -2,12 +2,33 @@
 //! The compiled identity also works when Dagger copies the binaries into a
 //! separate container with no Cargo build cache.
 
+// Keep this list in sync with the runtime example, its in-workspace libraries,
+// and the schema inputs in tilr-bus/build.rs.
 const INPUTS: &[&[u8]] = &[
+    include_bytes!("../../../Cargo.toml"),
+    include_bytes!("../../../Cargo.lock"),
+    include_bytes!("../Cargo.toml"),
+    include_bytes!("../build.rs"),
     include_bytes!("../examples/test_runtime.rs"),
     include_bytes!("../src/client.rs"),
     include_bytes!("../src/codec.rs"),
+    include_bytes!("../src/credential.rs"),
     include_bytes!("../src/lib.rs"),
+    include_bytes!("../src/methods.rs"),
+    include_bytes!("../src/names.rs"),
     include_bytes!("../proto/bus.proto"),
+    include_bytes!("../proto/tilr/agent/v1/agent.proto"),
+    include_bytes!("../proto/tilr/bus/v1/methods.proto"),
+    include_bytes!("../proto/tilr/clipboard/v1/clipboard.proto"),
+    include_bytes!("../proto/tilr/exec/v1/exec.proto"),
+    include_bytes!("../proto/tilr/fs/v1/fs.proto"),
+    include_bytes!("../proto/tilr/host/v1/host.proto"),
+    include_bytes!("../proto/tilr/pane/v1/frame.proto"),
+    include_bytes!("../proto/tilr/pane/v1/input.proto"),
+    include_bytes!("../proto/tilr/pane/v1/pane.proto"),
+    include_bytes!("../proto/tilr/server/v1/server.proto"),
+    include_bytes!("../../tilr-websocket/Cargo.toml"),
+    include_bytes!("../../tilr-websocket/src/lib.rs"),
 ];
 
 const fn build_id() -> [u8; 40] {
