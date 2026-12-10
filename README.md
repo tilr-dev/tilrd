@@ -1863,7 +1863,7 @@ and profile as the tests:
 ```sh
 cargo build --locked -p tilr-bus --example test_runtime
 cargo test --locked -p tilr-bus --test runtime
-cargo nextest run --locked -p tilrd --test bus
+cargo nextest run --locked -p tilrd --features tilrd/failpoints --test bus
 ```
 
 The test harnesses report the rebuild command if the example is missing or its
