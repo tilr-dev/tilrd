@@ -109,10 +109,10 @@ class BuildTest(unittest.TestCase):
                                          {"tilr-bus/runtime", "tilrd/runtime"})
                         # Mirror the Rust runtime's second mount of the example.
                         example = root / "out/examples/test_runtime"
-                        if example.exists():
-                            runtime_example = root / "target/debug/examples/test_runtime"
-                            runtime_example.parent.mkdir(parents=True, exist_ok=True)
-                            shutil.copy2(example, runtime_example)
+                        self.assertTrue(example.is_file(), f"build did not export {example}")
+                        runtime_example = root / "target/debug/examples/test_runtime"
+                        runtime_example.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(example, runtime_example)
                         suites.extend(runtime_suites)
                         for suite in suites:
                             run = subprocess.run([suite["exe"]], cwd=source,
