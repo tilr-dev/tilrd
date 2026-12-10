@@ -1898,7 +1898,11 @@ fn launch(
     let child_raw = child_fd.as_ref().map(AsRawFd::as_raw_fd);
     // Before the spawn, so a SIGCHLD of this process is not missed.
     let sigchld = signal(SignalKind::child()).ok();
+    // The points of this start are `<point>:<name>` (tilrd-common's fail.rs).
+    let _spawning = crate::fail::spawning(name);
     let close = open_descriptors();
+    // A test holds the start here, with the list taken.
+    let _ = crate::fail::spawn_point("spawn");
     // SAFETY: the closure runs between fork and exec and calls only async-signal-safe
     // functions (setsid, dup2, fcntl, close) on descriptors it owns in the child; it
     // allocates nothing.
