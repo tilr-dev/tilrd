@@ -478,7 +478,12 @@ fn hold_forever() -> ! {
     }
 }
 
+#[path = "../test-support/runtime_build.rs"]
+mod runtime_build;
+
 fn main() {
+    // Keep the build identity in the executable for the harness to verify.
+    std::hint::black_box(&runtime_build::BUILD_ID);
     let _ = FDS_AT_START.set(open_fds());
     let client_name = std::env::var("TEST_CLIENT_NAME")
         .or_else(|_| std::env::var(tilr_bus::env::INSTANCE))

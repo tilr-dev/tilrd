@@ -2,9 +2,12 @@
 //! instance socket by a partner in the test that plays the broker.
 
 mod common;
+#[path = "../test-support/runtime_path.rs"]
+mod fixture;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 
 use bytes::Bytes;
 use common::{Peer, TestDir, ack, within};
@@ -15,20 +18,20 @@ use tokio::process::{Child, Command};
 /// `target/<profile>/examples/test_runtime`: the nearest `examples/test_runtime` above this
 /// test's executable, which is `target/<profile>/deps/` before Cargo 1.100 and
 /// `target/<profile>/build/tilr-bus/<hash>/out/` from 1.100 on.
-fn runtime_path() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let name = format!("test_runtime{}", std::env::consts::EXE_SUFFIX);
-    exe.ancestors()
-        .skip(1)
-        .map(|dir| dir.join("examples").join(&name))
-        .find(|path| path.is_file())
-        .unwrap_or_else(|| {
-            panic!(
-                "no examples/{name} above {}: cargo build -p tilr-bus --example test_runtime \
-                 (cargo nextest run -p tilr-bus builds it)",
-                exe.display()
-            )
-        })
+fn runtime_path() -> &'static Path {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let exe = std::env::current_exe().unwrap();
+        let name = fixture::executable_name();
+        let path = exe
+            .ancestors()
+            .skip(1)
+            .map(|dir| dir.join("examples").join(&name))
+            .find(|path| path.is_file())
+            .unwrap_or_else(|| fixture::missing_above(&exe));
+        fixture::checked_path(path)
+    })
+    .as_path()
 }
 
 struct Runtime {
