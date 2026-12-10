@@ -6,6 +6,9 @@
 //!
 //! Each change appends its tests as one block at the end of this file.
 
+#[path = "common/cdn.rs"]
+#[allow(dead_code, reason = "this test only needs the recording CDN")]
+mod cdn;
 mod common;
 
 use std::collections::HashSet;
@@ -65,7 +68,7 @@ async fn numbered(
 }
 
 async fn applied(bus: &Bus) -> Vec<(String, u64)> {
-    call::<_, AppliedReply>(bus, "pane.applied", &AppliedRequest {})
+    call::<_, AppliedReply>(bus, "pane.applied", &AppliedRequest::default())
         .await
         .expect("pane.applied")
         .applied
@@ -177,7 +180,7 @@ async fn pane_changes_are_events() {
             .unwrap_or_else(|_| panic!("no {until} in time; saw {seen:?}"))
             .expect("the subscription ended");
         assert_eq!(event.scope, scope, "{}", event.subject);
-        assert_eq!(event.from, "tilrd");
+        assert_eq!(event.from, "instance:panes");
         seen.push(event.subject.clone());
         if event.subject == until {
             return event;
@@ -871,7 +874,7 @@ async fn a_replayed_input_still_pending_is_written_once() {
     send_call(&mut client, 1, "pane.input", &big).await;
     // The same input again while its bytes wait for the pty.
     send_call(&mut client, 2, "pane.input", &big).await;
-    send_call(&mut client, 3, "pane.applied", &AppliedRequest {}).await;
+    send_call(&mut client, 3, "pane.applied", &AppliedRequest::default()).await;
     // Neither is answered before the counters, which say nothing is applied.
     let (id, counters) = next_reply(&mut client).await;
     assert_eq!(id, 3, "an input was answered before it was applied");
@@ -1209,7 +1212,7 @@ async fn a_finished_command_is_a_pane_event() {
     let event = within(events.next()).await.expect("the subscription ended");
     assert_eq!(event.subject, "pane.command_finished");
     assert_eq!(event.scope, format!("pane:{}", info.pane_id));
-    assert_eq!(event.from, "tilrd");
+    assert_eq!(event.from, "instance:panes");
     let finished = PaneActivity::decode(event.payload).unwrap();
     assert_eq!(finished.pane_id, info.pane_id);
     assert_eq!(finished.kind, PaneActivityKind::CommandFinished as i32);
@@ -1328,6 +1331,122 @@ async fn a_frame_over_the_window_goes_whole_to_a_reader_short_of_credit() {
 mod failpoints {
     use super::*;
     use common::PauseController;
+
+    /// A copy the clipboard shims make in a pane the core has not heard of yet
+    /// (`forward-pane-created` held) is kept, owned by the pane's creator as the
+    /// pane provider lists it; one naming a pane that does not exist is refused.
+    #[tokio::test]
+    async fn a_copy_made_before_the_core_heard_of_its_pane_is_kept() {
+        use common::bus_rights::{Rights, mint, participant};
+        let server = BusServer::start(BusOptions {
+            failpoints: "forward-pane-created=pause".into(),
+            ..Default::default()
+        });
+        let pauses = PauseController::bind(&server.dir);
+        let owner = server.owner().await;
+        let mut events = owner.subscribe("pane.copied").await.unwrap();
+        let (token, _) = mint(
+            &owner,
+            "web",
+            Rights {
+                pane: vec!["unrestricted".into(), "override".into()],
+                ..Rights::default().call(&["pane.*", "clipboard.*"])
+            },
+        )
+        .await;
+        let web = participant(&server, &token, "web").await;
+        let info = create_shell(&web).await;
+        let held = pauses.wait("forward-pane-created").await;
+        let typed = |line: &str, done: &'static str| {
+            let (web, pane_id, line) = (&web, info.pane_id.clone(), line.to_owned());
+            async move {
+                raw(web, &pane_id, &line).await.unwrap();
+                wait_text(web, &pane_id, |lines| {
+                    lines.iter().any(|line| line.starts_with(done))
+                })
+                .await
+                .lines
+                .into_iter()
+                .find(|line| line.starts_with(done))
+                .unwrap()
+            }
+        };
+        let early = typed("printf early | wl-copy; echo early rc=$?\n", "early rc=").await;
+        assert_eq!(early, "early rc=0");
+        let event = loop {
+            let event = within(events.next()).await.expect("subscribed");
+            if event.subject == "pane.copied" {
+                break event;
+            }
+        };
+        assert_eq!(event.scope, format!("pane:{}", info.pane_id));
+        assert_eq!(event.scope_owner, "token:web");
+        let planted = typed(
+            "printf planted | TILR_PANE=00000000-0000-0000-0000-000000000001 wl-copy; echo planted rc=$?\n",
+            "planted rc=",
+        )
+        .await;
+        assert_ne!(planted, "planted rc=0");
+        held.release().await;
+    }
+
+    #[tokio::test]
+    async fn an_applied_probe_needs_close_authorization_to_kill_a_pane() {
+        use common::bus_rights::{Rights, connect, mint};
+
+        let server = start();
+        let pauses = PauseController::bind(&server.dir);
+        let owner = server.owner().await;
+        let (token, _) = mint(
+            &owner,
+            "web",
+            Rights {
+                pane: vec!["unrestricted".into(), "override".into()],
+                ..Rights::default().call(&["pane.*"])
+            },
+        )
+        .await;
+        let web = connect(
+            &server,
+            &token,
+            ConnectOptions::new("web").client_id("probe"),
+        )
+        .await
+        .unwrap();
+        let healthy = create_shell(&web).await;
+        numbered(&web, &healthy.pane_id, 1, "true\n").await.unwrap();
+        let stuck = create_shell(&web).await;
+        let point = format!("input-before-probe:{}", stuck.pane_id);
+        std::fs::write(server.dir.join("failpoints"), format!("{point}=pause")).unwrap();
+
+        let (limited, _) = mint(&owner, "limited", Rights::default().call(&["pane.applied"])).await;
+        let request = AppliedRequest {
+            pane_ids: vec![healthy.pane_id.clone(), stuck.pane_id.clone()],
+        };
+        let probe = web.call_typed::<_, AppliedReply>(
+            "pane.applied",
+            &request,
+            CallOptions::default().credential(limited),
+        );
+        let (reply, held) = tokio::join!(probe, pauses.wait(&point));
+        let assert_healthy = |reply: AppliedReply| {
+            assert_eq!(reply.applied.len(), 1);
+            assert_eq!(reply.applied[0].pane_id, healthy.pane_id);
+            assert_eq!(reply.applied[0].seq, 1);
+        };
+        assert_healthy(reply.unwrap());
+        assert!(
+            list(&web)
+                .await
+                .iter()
+                .any(|pane| pane.pane_id == stuck.pane_id)
+        );
+
+        let reply = call(&web, "pane.applied", &request).await.unwrap();
+        assert_healthy(reply);
+        assert_eq!(list(&web).await.len(), 1);
+        drop(held); // The authorized recovery closed the pane while it was paused.
+    }
 
     /// What each pane call naming `pane_id` is answered: its error's code and
     /// message.
@@ -1616,14 +1735,20 @@ mod services {
             "pane.read",
             "pane.applied",
             "pane.input_finalize",
+            "pane.profiles",
             "pane.output",
         ];
-        for method in panes.into_iter().chain(SERVICES) {
+        // The pane methods are the built-in pane provider's, the services tilrd's.
+        let provided = panes
+            .into_iter()
+            .map(|method| (method, "instance:panes"))
+            .chain(SERVICES.iter().map(|method| (*method, "tilrd")));
+        for (method, provider) in provided {
             let info = listed
                 .iter()
                 .find(|info| info.method == method)
                 .unwrap_or_else(|| panic!("{method} is not listed"));
-            assert_eq!(info.providers, ["tilrd"], "{method}");
+            assert_eq!(info.providers, [provider], "{method}");
         }
         let streams = [
             ("fs.read", Lane::Bulk),
@@ -2094,6 +2219,33 @@ mod services {
             "{:?}",
             String::from_utf8_lossy(&version.stdout)
         );
+    }
+
+    /// `server.command update` reads the `--config` file, not the inherited
+    /// `TILR_CONFIG`, as `tilr update` does on `tilr.v1`.
+    #[tokio::test]
+    async fn server_command_update_uses_the_server_config_path() {
+        let scratch = common::bus_rights::Scratch(common::Server::scratch_dir());
+        let config = scratch.0.join("custom server.toml");
+        std::fs::write(&config, "update_channel = \"beta\"\n").unwrap();
+        let inherited = scratch.0.join("inherited.toml");
+        std::fs::write(&inherited, "update_channel = \"stable\"\n").unwrap();
+        let server = BusServer::start(BusOptions {
+            args: vec!["--config".into(), config.display().to_string()],
+            env: vec![("TILR_CONFIG".into(), inherited.display().to_string())],
+            ..Default::default()
+        });
+        let (url, requests) = cdn::serve_files_with_requests(scratch.0.join("empty-cdn"));
+        let owner = server.owner().await;
+        let command = CommandRequest {
+            argv: vec!["update".into(), "--cdn".into(), url],
+            ..Default::default()
+        };
+        let update = ran(stream_all(&owner, "server.command", &command, 0).await);
+        assert_ne!(update.exit.code, 0, "the CDN has no releases");
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(requests[0].ends_with("/beta"), "{requests:?}");
     }
 
     #[tokio::test]
@@ -2994,4 +3146,766 @@ mod services {
                 .unwrap();
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// panes-out-of-core: the pane provider (`tilrd panes`) configured by hand
+// ---------------------------------------------------------------------------
+
+mod pane_provider {
+    use super::*;
+    use common::bus_rights::{Rights, mint, participant};
+
+    /// The next event of `events` with `subject`.
+    async fn next_of(events: &mut tilr_bus::Subscription, subject: &str) -> tilr_bus::Event {
+        loop {
+            let event = tokio::time::timeout(TIMEOUT, events.next())
+                .await
+                .unwrap_or_else(|_| panic!("no {subject} in time"))
+                .expect("the subscription ended");
+            if event.subject == subject {
+                return event;
+            }
+        }
+    }
+
+    /// A pane of the pane provider outlives the `tilr.v1` client that made it: the
+    /// next client lists it and sees its screen.
+    #[tokio::test]
+    async fn a_pane_of_the_pane_provider_outlives_the_client_that_created_it() {
+        let server = BusServer::start(BusOptions::default());
+        let owner = server.owner().await;
+        let mut client = Client::connect(&server).await;
+        let pane_id = client.open_pane().await;
+        client.subscribe(pane_id).await;
+        client.type_line(pane_id, "echo made-$((40+2))").await;
+        client.wait_screen("made-42").await;
+        drop(client);
+        server.wait_logged("client disconnected").await;
+
+        let mut next = Client::connect(&server).await;
+        let panes = next.list_panes().await;
+        assert_eq!(panes.len(), 1);
+        assert_eq!(panes[0].pane_id, pane_id.to_string());
+        assert_eq!(list(&owner).await[0].pane_id, pane_id.to_string());
+        next.subscribe(pane_id).await;
+        next.wait_screen("made-42").await;
+        assert_eq!(next.run(pane_id, "true").await, 0);
+    }
+
+    /// With `[namespaces] pane = "panes"` and the instance `panes` running `tilrd
+    /// panes`, the pane provider serves `pane.*` to a caller it asks the broker
+    /// about (`bus.authorize`): the pane is the caller's, its events come from the
+    /// provider scoped to the pane and owned by its creator, it is read, watched and
+    /// counted in `metrics.text`.
+    #[tokio::test]
+    async fn the_pane_provider_serves_the_panes_and_their_events() {
+        let server = BusServer::start(BusOptions {
+            ..Default::default()
+        });
+        let owner = server.owner().await;
+        let mut events = owner.subscribe("pane.*").await.unwrap();
+        let (token, _) = mint(
+            &owner,
+            "web",
+            Rights {
+                pane: vec!["unrestricted".into(), "override".into()],
+                ..Rights::default().call(&["pane.*"])
+            },
+        )
+        .await;
+        let web = participant(&server, &token, "web").await;
+        let info = create(&web, 80, 24, sh("echo hello; read a; exit 5")).await;
+        assert_eq!(info.created_by, "token:web");
+
+        let created = next_of(&mut events, "pane.created").await;
+        assert_eq!(created.from, "instance:panes");
+        assert_eq!(created.scope, format!("pane:{}", info.pane_id));
+        assert_eq!(created.scope_owner, "token:web");
+        assert_eq!(list(&web).await.len(), 1);
+        assert_eq!(list(&owner).await.len(), 1);
+        wait_text(&web, &info.pane_id, |lines| {
+            lines.first().is_some_and(|line| line == "hello")
+        })
+        .await;
+        let mut watching = Watching::open(&web, &info.pane_id).await.unwrap();
+        let first = watching.next_frame().await.unwrap().unwrap();
+        assert!(first.full, "the first chunk is a full frame");
+
+        let metrics = owner
+            .call("metrics.text", Bytes::new(), CallOptions::default())
+            .await
+            .unwrap();
+        let text = String::from_utf8(metrics.payload.to_vec()).unwrap();
+        assert!(text.lines().any(|line| line == "tilrd_panes 1"), "{text}");
+
+        raw(&web, &info.pane_id, "\n").await.unwrap();
+        let exited = next_of(&mut events, "pane.exited").await;
+        let exited = PaneExited::decode(exited.payload).unwrap();
+        assert_eq!(
+            (exited.pane_id.as_str(), exited.exit_code),
+            (info.pane_id.as_str(), 5)
+        );
+        assert!(list(&owner).await.is_empty());
+    }
+
+    /// A copy made in a pane of the pane provider reaches the core by
+    /// `clipboard.offer`: `pane.copied` comes from tilrd, scoped to the pane and
+    /// owned by its creator, and the creator reads the content with
+    /// `clipboard.get`.
+    #[tokio::test]
+    async fn a_copy_in_a_pane_of_the_pane_provider_is_offered_to_the_core() {
+        use common::bus_services::{Streamed, stream_all};
+        use tilr_bus::clipboard::{ClipboardData, GetRequest};
+        use tilr_bus::pane::Copied;
+        let server = BusServer::start(BusOptions {
+            ..Default::default()
+        });
+        let owner = server.owner().await;
+        let mut events = owner.subscribe("pane.copied").await.unwrap();
+        let (token, _) = mint(
+            &owner,
+            "web",
+            Rights {
+                pane: vec!["unrestricted".into(), "override".into()],
+                ..Rights::default().call(&["pane.*", "clipboard.*"])
+            },
+        )
+        .await;
+        let web = participant(&server, &token, "web").await;
+        // OSC 52 with "hello".
+        let info = create(
+            &web,
+            80,
+            24,
+            sh("printf '\\033]52;c;aGVsbG8=\\007'; exec sleep 1000"),
+        )
+        .await;
+        let event = next_of(&mut events, "pane.copied").await;
+        assert_eq!(event.from, "tilrd");
+        assert_eq!(event.scope, format!("pane:{}", info.pane_id));
+        assert_eq!(event.scope_owner, "token:web");
+        let copied: Copied = event.decode().unwrap();
+        assert_eq!(
+            (copied.pane_id.as_str(), copied.total_size),
+            (info.pane_id.as_str(), 5)
+        );
+        let get = GetRequest {
+            transfer_id: copied.transfer_id,
+        };
+        let Streamed { chunks, end } = stream_all(&web, "clipboard.get", &get, 0).await;
+        end.unwrap();
+        let content: Vec<u8> = chunks
+            .into_iter()
+            .flat_map(|chunk| ClipboardData::decode(chunk).unwrap().data.to_vec())
+            .collect();
+        assert_eq!(content, b"hello");
+        let (foreign, _) = mint(&owner, "other", Rights::default().call(&["clipboard.get"])).await;
+        let foreign = participant(&server, &foreign, "other").await;
+        let hidden = stream_all(&foreign, "clipboard.get", &get, 0).await;
+        assert!(hidden.chunks.is_empty());
+        assert_eq!(hidden.end.unwrap_err().code, codes::NOT_FOUND);
+
+        let (any, _) = mint(
+            &owner,
+            "any",
+            Rights {
+                pane: vec!["access:any".into()],
+                ..Rights::default().call(&["clipboard.get"])
+            },
+        )
+        .await;
+        let any = participant(&server, &any, "any").await;
+        stream_all(&any, "clipboard.get", &get, 0)
+            .await
+            .end
+            .unwrap();
+
+        // Only the holder of `pane` offers.
+        let error = web
+            .call_typed::<_, tilr_bus::clipboard::OfferReply>(
+                "clipboard.offer",
+                &tilr_bus::clipboard::OfferRequest::default(),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, codes::DENIED, "{error}");
+    }
+    /// A copy the clipboard shims make in a pane of the pane provider names only
+    /// its pane: the core owns it by the pane's creator, read with `pane.list`
+    /// (D7), so `pane.copied` is owned by the creator and the creator reads the
+    /// content with `clipboard.get`.
+    #[tokio::test]
+    async fn a_copy_of_the_clipboard_shims_is_owned_by_the_panes_creator() {
+        use common::bus_services::{Streamed, stream_all};
+        use tilr_bus::clipboard::{ClipboardData, GetRequest};
+        use tilr_bus::pane::Copied;
+        let server = BusServer::start(BusOptions::default());
+        let owner = server.owner().await;
+        let mut events = owner.subscribe("pane.copied").await.unwrap();
+        let (token, _) = mint(
+            &owner,
+            "web",
+            Rights {
+                pane: vec!["unrestricted".into(), "override".into()],
+                ..Rights::default().call(&["pane.*", "clipboard.*"])
+            },
+        )
+        .await;
+        let web = participant(&server, &token, "web").await;
+        let info = create_shell(&web).await;
+        // Right after the pane started: the core may not have heard of it yet,
+        // and asks the pane provider who created it.
+        raw(
+            &web,
+            &info.pane_id,
+            "printf shimmed | wl-copy; echo copied rc=$?\n",
+        )
+        .await
+        .unwrap();
+        let text = wait_text(&web, &info.pane_id, |lines| {
+            lines.iter().any(|line| line.starts_with("copied rc="))
+        })
+        .await;
+        assert!(
+            text.lines.iter().any(|line| *line == "copied rc=0"),
+            "{:?}",
+            text.lines
+        );
+        let event = next_of(&mut events, "pane.copied").await;
+        assert_eq!(event.from, "tilrd");
+        assert_eq!(event.scope, format!("pane:{}", info.pane_id));
+        assert_eq!(event.scope_owner, "token:web");
+        let copied: Copied = event.decode().unwrap();
+        let get = GetRequest {
+            transfer_id: copied.transfer_id,
+        };
+        let Streamed { chunks, end } = stream_all(&web, "clipboard.get", &get, 0).await;
+        end.unwrap();
+        let content: Vec<u8> = chunks
+            .into_iter()
+            .flat_map(|chunk| ClipboardData::decode(chunk).unwrap().data.to_vec())
+            .collect();
+        assert_eq!(content, b"shimmed");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// panes-out-of-core: who serves the panes
+// ---------------------------------------------------------------------------
+
+/// On a server with default options the built-in instance `panes` alone provides
+/// the pane methods, tilrd none of them, and they answer as they did when the core
+/// served them: a pane is created, watched with `pane.output` (its frames on the
+/// bus plain, as the core sent them, though the pane process compressed them), typed
+/// into and read, with `pane.created` and `pane.exited` scoped to the pane.
+#[tokio::test]
+async fn the_pane_methods_are_provided_by_the_pane_provider() {
+    use common::bus_instances::method_list;
+    use tilr_bus::bus::{Kind, Lane};
+    let server = start();
+    let owner = server.owner().await;
+    let listed = method_list(&owner).await.methods;
+    let unary = [
+        "pane.create",
+        "pane.list",
+        "pane.close",
+        "pane.resize",
+        "pane.input",
+        "pane.read",
+        "pane.applied",
+        "pane.input_finalize",
+        "pane.profiles",
+    ];
+    for method in unary.into_iter().chain(["pane.output"]) {
+        let info = listed
+            .iter()
+            .find(|info| info.method == method)
+            .unwrap_or_else(|| panic!("{method} is not listed"));
+        assert_eq!(info.providers, ["instance:panes"], "{method}");
+    }
+    for info in listed
+        .iter()
+        .filter(|info| info.method.starts_with("pane."))
+    {
+        assert!(
+            !info.providers.iter().any(|provider| provider == "tilrd"),
+            "tilrd provides {}",
+            info.method
+        );
+    }
+    let output = listed
+        .iter()
+        .find(|info| info.method == "pane.output")
+        .unwrap();
+    assert_eq!(
+        (output.kind(), output.lane()),
+        (Kind::Stream, Lane::Interactive)
+    );
+
+    let mut events = owner.subscribe("pane.*").await.unwrap();
+    // Twenty long lines first: the full frame is over the size the pane process
+    // compresses from.
+    let info = create(
+        &owner,
+        100,
+        30,
+        sh(
+            "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do \
+            echo \"line $i of a screen full of text\"; done; read a; echo \"$a\"; read b",
+        ),
+    )
+    .await;
+    let created = next_event(&mut events, "pane.created").await;
+    assert_eq!(created.scope, format!("pane:{}", info.pane_id));
+    wait_text(&owner, &info.pane_id, |lines| {
+        lines
+            .iter()
+            .any(|line| line == "line 20 of a screen full of text")
+    })
+    .await;
+    let request = OutputRequest {
+        pane_id: info.pane_id.clone(),
+        ..Default::default()
+    };
+    let mut stream = within(owner.stream(
+        "pane.output",
+        request.encode_to_vec(),
+        tilr_bus::StreamOptions::default().window(4 << 20),
+    ))
+    .await
+    .unwrap();
+    let mut screen = Screen::default();
+    let mut largest = 0;
+    raw(&owner, &info.pane_id, "hi\n").await.unwrap();
+    while !screen.rows.iter().any(|row| row == "hi") {
+        let chunk = within(stream.next())
+            .await
+            .expect("pane.output ended")
+            .unwrap();
+        assert_eq!(chunk.content_encoding, "", "a frame goes on the bus plain");
+        largest = largest.max(chunk.payload.len());
+        screen.apply_chunk(&chunk.payload);
+    }
+    assert!(largest >= 256, "the full frame was {largest} bytes");
+    let text = wait_text(&owner, &info.pane_id, |lines| {
+        lines.iter().any(|line| line == "hi")
+    })
+    .await;
+    assert!(text.alive);
+    raw(&owner, &info.pane_id, "\n").await.unwrap();
+    let exited = next_event(&mut events, "pane.exited").await;
+    assert_eq!(exited.scope, format!("pane:{}", info.pane_id));
+    let exited = PaneExited::decode(exited.payload).unwrap();
+    assert_eq!(exited.pane_id, info.pane_id);
+}
+
+/// The next event of `events` with `subject`.
+async fn next_event(events: &mut tilr_bus::Subscription, subject: &str) -> tilr_bus::Event {
+    loop {
+        let event = within(events.next()).await.expect("the subscription ended");
+        if event.subject == subject {
+            return event;
+        }
+    }
+}
+
+/// A `tilr.v1` client's pane is the pane provider's, through the forwarding
+/// (D6): it is created (the bus lists it, made by the owner), takes input,
+/// shows its output in frames, is resized and closed, with the events of the
+/// provider pushed as `PaneList` and `PaneExited`.
+#[tokio::test]
+async fn a_pane_of_tilr_v1_is_served_by_the_pane_provider() {
+    use tilr_proto::{ClosePane, Resize, client_message::Msg as V1, server_message};
+    let server = BusServer::start(BusOptions {
+        ..Default::default()
+    });
+    let owner = server.owner().await;
+    let mut client = Client::connect(&server).await;
+    let pane_id = client.open_pane().await;
+    let listed = list(&owner).await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].pane_id, pane_id.to_string());
+    assert_eq!(listed[0].created_by, "owner");
+    assert_eq!(client.run(pane_id, "echo forwarded").await, 0);
+    assert!(client.screen.text().contains("forwarded"));
+
+    client
+        .send(V1::Resize(Resize {
+            pane_id: pane_id.to_string(),
+            cols: 90,
+            rows: 20,
+            ..Default::default()
+        }))
+        .await;
+    loop {
+        let panes = client.pushed_pane_list().await;
+        if panes[0].cols == 90 && panes[0].rows == 20 {
+            break;
+        }
+    }
+    assert_eq!(list(&owner).await[0].cols, 90);
+
+    client
+        .send(V1::ClosePane(ClosePane {
+            pane_id: pane_id.to_string(),
+        }))
+        .await;
+    client
+        .wait_for(|msg| match msg {
+            server_message::Msg::PaneExited(exited) if exited.pane_id == pane_id.to_string() => {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+    assert!(list(&owner).await.is_empty());
+    assert!(client.list_panes().await.is_empty());
+}
+
+/// Who serves the panes is a matter of `bus.toml` (panes-out-of-core D4): the
+/// built-in pane provider turned off leaves `pane.*` without a provider, and
+/// another participant named the holder of `pane` serves them instead of tilrd.
+/// `[instances.panes] autostart = false`: tilrd starts without the pane
+/// provider, `pane.create` is refused `unavailable`, naming the method, and
+/// `server.info` answers on the same connection.
+#[tokio::test]
+async fn without_a_pane_provider_pane_calls_are_refused() {
+    use common::bus_instances::listing;
+    use tilr_bus::server::{InfoReply, InfoRequest};
+    let server = BusServer::start(BusOptions {
+        bus_toml: Some(
+            "[namespaces]\npane = \"panes\"\n[instances.panes]\nautostart = false\n".into(),
+        ),
+        ..Default::default()
+    });
+    let owner = server.owner().await;
+    let error = call::<_, PaneInfo>(&owner, "pane.create", &CreateRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, codes::UNAVAILABLE, "{error}");
+    assert!(
+        error
+            .message
+            .contains("no provider of pane.create is connected"),
+        "{error}"
+    );
+    let panes = listing(&owner).await;
+    let panes = panes
+        .instances
+        .iter()
+        .find(|instance| instance.name == "panes")
+        .expect("the built-in instance is listed");
+    assert_eq!(panes.state, "stopped");
+    assert_eq!(panes.module, "tilr-panes");
+    // Every other method is served, on the same connection.
+    let info: InfoReply = call(&owner, "server.info", &InfoRequest {})
+        .await
+        .expect("server.info");
+    assert!(!info.server_id.is_empty());
+}
+
+/// `[namespaces] pane = "token:my-panes"`: that participant provides
+/// `pane.list` and gets the calls; tilrd provides no `pane.*`, and there is no
+/// built-in instance.
+#[tokio::test]
+async fn another_participant_provides_the_panes() {
+    use common::bus_instances::{listing, method_list};
+    use common::bus_rights::{Rights, connect, mint};
+    use tilr_bus::bus::MethodSpec;
+    use tilr_bus::pane::ListReply;
+    use tilr_bus::{Handler, Request};
+    let server = BusServer::start(BusOptions {
+        bus_toml: Some("[namespaces]\npane = \"token:my-panes\"\n".into()),
+        ..Default::default()
+    });
+    let owner = server.owner().await;
+    let (token, _) = mint(&owner, "my-panes", Rights::default().provide(&["pane.*"])).await;
+    let mine = PaneInfo {
+        pane_id: "mine".into(),
+        ..Default::default()
+    };
+    let reply = ListReply {
+        panes: vec![mine.clone()],
+    }
+    .encode_to_vec();
+    let provider = within(connect(
+        &server,
+        &token,
+        ConnectOptions::new("my-panes").provide(
+            MethodSpec::unary("pane.list"),
+            Handler::unary(move |_: Request| {
+                let reply = reply.clone();
+                async move { Ok(Bytes::from(reply)) }
+            }),
+        ),
+    ))
+    .await
+    .expect("the holder provides pane.list");
+    assert_eq!(list(&owner).await, [mine]);
+    let methods = method_list(&owner).await;
+    for method in methods
+        .methods
+        .iter()
+        .filter(|method| method.method.starts_with("pane."))
+    {
+        assert!(
+            !method.providers.iter().any(|p| p == "tilrd"),
+            "tilrd provides {}: {:?}",
+            method.method,
+            method.providers
+        );
+    }
+    let list_providers = &methods
+        .methods
+        .iter()
+        .find(|method| method.method == "pane.list")
+        .expect("pane.list is listed")
+        .providers;
+    assert_eq!(list_providers, &["token:my-panes"]);
+    let error = call::<_, PaneInfo>(&owner, "pane.create", &CreateRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, codes::UNAVAILABLE, "{error}");
+    assert!(
+        !listing(&owner)
+            .await
+            .instances
+            .iter()
+            .any(|instance| instance.name == "panes")
+    );
+    drop(provider);
+}
+
+/// The answer of a `tilr.v1` client's `ListPanes`: its panes or the error.
+async fn v1_list_or_error(client: &mut Client) -> Result<Vec<tilr_proto::PaneInfo>, String> {
+    use tilr_proto::{ListPanes, client_message::Msg as V1, server_message};
+    client
+        .send(V1::ListPanes(ListPanes { request_id: 9 }))
+        .await;
+    client
+        .wait_for(|msg| match msg {
+            server_message::Msg::PaneList(list) if list.request_id == 9 => {
+                Some(Ok(list.panes.clone()))
+            }
+            server_message::Msg::Error(error) => Some(Err(error.message.clone())),
+            _ => None,
+        })
+        .await
+}
+
+/// `[instances.panes] autostart = false`: nothing holds `pane` or is on its
+/// way, so a `tilr.v1` client's `Hello` is answered at once (the harness waits
+/// 20 s, the forwarding waited 30 s), without panes; its pane messages are
+/// refused `unavailable` and the rest is served.
+#[tokio::test]
+async fn a_v1_hello_is_answered_at_once_when_no_pane_provider_is_on_its_way() {
+    let server = BusServer::start(BusOptions {
+        bus_toml: Some(
+            "[namespaces]\npane = \"panes\"\n[instances.panes]\nautostart = false\n".into(),
+        ),
+        ..Default::default()
+    });
+    let mut client = Client::connect_silent(&server).await;
+    client.client_id = "without-provider".into();
+    let hello = client.hello().await;
+    assert!(hello.applied_input.is_empty());
+    assert!(server.logged("the holder of pane is not up nor on its way"));
+    let refused = v1_list_or_error(&mut client).await.unwrap_err();
+    assert!(refused.starts_with("unavailable"), "{refused}");
+    client.ping(5).await;
+    client
+        .wait_for(|msg| match msg {
+            tilr_proto::server_message::Msg::Pong(pong) if pong.nonce == 5 => Some(()),
+            _ => None,
+        })
+        .await;
+}
+
+/// The holder of `pane` is an instance that keeps crashing: past its first
+/// restart it is not on its way, so a `tilr.v1` client's `Hello` is answered
+/// at once rather than after the forwarding's 30 s (the harness waits 20 s).
+#[tokio::test]
+async fn a_v1_hello_is_answered_at_once_while_the_pane_provider_keeps_crashing() {
+    use common::bus_instances::{instance_with, script_module};
+    let server = BusServer::start(BusOptions {
+        bus_toml: Some(format!(
+            "[namespaces]\npane = \"crashing\"\n{}{}",
+            script_module("crash", "exit 1", &[]),
+            instance_with("crashing", "crash", "", &[], &[])
+        )),
+        ..Default::default()
+    });
+    // Failed again after its first restart: a crash loop.
+    server
+        .wait_logged("instance crashing starts again in 400 ms")
+        .await;
+    let mut client = Client::connect_silent(&server).await;
+    client.client_id = "crash-loop".into();
+    let hello = client.hello().await;
+    assert!(hello.applied_input.is_empty());
+    assert!(server.logged("the holder of pane is not up nor on its way"));
+    let refused = v1_list_or_error(&mut client).await.unwrap_err();
+    assert!(refused.starts_with("unavailable"), "{refused}");
+}
+
+/// `pane` given to a token whose participant is not connected: the `Hello` is
+/// answered at once. Once the participant connects, the client's pane messages
+/// go to it, on the same connection.
+#[tokio::test]
+async fn a_v1_client_greeted_before_the_holder_of_pane_connects_is_served_once_it_does() {
+    use common::bus_rights::{Rights, connect, mint};
+    use tilr_bus::bus::MethodSpec;
+    use tilr_bus::pane::ListReply;
+    use tilr_bus::{Handler, Request};
+    let server = BusServer::start(BusOptions {
+        bus_toml: Some("[namespaces]\npane = \"token:late-panes\"\n".into()),
+        ..Default::default()
+    });
+    let owner = server.owner().await;
+    let mut client = Client::connect_silent(&server).await;
+    client.client_id = "early".into();
+    let hello = client.hello().await;
+    assert!(hello.applied_input.is_empty());
+    assert!(server.logged("the holder of pane is not up nor on its way"));
+    let refused = v1_list_or_error(&mut client).await.unwrap_err();
+    assert!(refused.starts_with("unavailable"), "{refused}");
+
+    let (token, _) = mint(&owner, "late-panes", Rights::default().provide(&["pane.*"])).await;
+    let mine = PaneInfo {
+        pane_id: "late".into(),
+        ..Default::default()
+    };
+    let reply = Bytes::from(
+        ListReply {
+            panes: vec![mine.clone()],
+        }
+        .encode_to_vec(),
+    );
+    let listed = reply.clone();
+    let provider = within(connect(
+        &server,
+        &token,
+        ConnectOptions::new("late-panes")
+            .provide(
+                MethodSpec::unary("pane.list"),
+                Handler::unary(move |_: Request| {
+                    let listed = listed.clone();
+                    async move { Ok(listed) }
+                }),
+            )
+            .provide(
+                MethodSpec::unary("pane.create"),
+                Handler::unary(|_: Request| async {
+                    Err::<Bytes, _>(BusError::unavailable("not in this test"))
+                }),
+            ),
+    ))
+    .await
+    .expect("the holder connects");
+    // The client saw no panes: it is told the holder's without asking.
+    let pushed = client
+        .wait_for(|msg| match msg {
+            tilr_proto::server_message::Msg::PaneList(list) => Some(list.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(pushed.request_id, 0);
+    assert_eq!(
+        pushed
+            .panes
+            .iter()
+            .map(|pane| pane.pane_id.as_str())
+            .collect::<Vec<_>>(),
+        ["late"]
+    );
+    let panes = v1_list_or_error(&mut client).await.expect("served now");
+    assert_eq!(
+        panes
+            .iter()
+            .map(|pane| pane.pane_id.as_str())
+            .collect::<Vec<_>>(),
+        ["late"]
+    );
+    drop(provider);
+}
+
+/// A participant of token `name` that provides `metrics.text` with `answer`:
+/// `None` never answers, and says on `asked` that it was asked.
+async fn metrics_participant(
+    server: &BusServer,
+    owner: &Bus,
+    name: &str,
+    answer: Option<&'static str>,
+    asked: tokio::sync::mpsc::UnboundedSender<()>,
+) -> Bus {
+    use common::bus_rights::{Rights, connect, mint};
+    use tilr_bus::bus::MethodSpec;
+    use tilr_bus::{Handler, Request};
+    let (token, _) = mint(owner, name, Rights::default().provide(&["metrics.text"])).await;
+    within(connect(
+        server,
+        &token,
+        ConnectOptions::new(name).provide(
+            MethodSpec::unary("metrics.text"),
+            Handler::unary(move |_: Request| {
+                let asked = asked.clone();
+                async move {
+                    let _ = asked.send(());
+                    match answer {
+                        Some(text) => Ok(Bytes::from_static(text.as_bytes())),
+                        None => std::future::pending::<Result<Bytes, BusError>>().await,
+                    }
+                }
+            }),
+        ),
+    ))
+    .await
+    .expect("the participant connects")
+}
+
+/// `GET /metrics` without a pane provider (`autostart = false`): nothing waits
+/// for one, and another participant's `metrics.text` is in the scrape.
+#[tokio::test]
+async fn metrics_carry_an_instances_text_without_a_pane_provider() {
+    let server = BusServer::start(BusOptions {
+        bus_toml: Some(
+            "[namespaces]\npane = \"panes\"\n[instances.panes]\nautostart = false\n".into(),
+        ),
+        ..Default::default()
+    });
+    let owner = server.owner().await;
+    let (asked, _) = tokio::sync::mpsc::unbounded_channel();
+    let _fast = metrics_participant(
+        &server,
+        &owner,
+        "fast-metrics",
+        Some("fast_metric 1\n"),
+        asked,
+    )
+    .await;
+    let url = format!("/metrics?token={}", server.token());
+    let (status, text) = common::scrape::http_get(&server, &url, &[]).await;
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains("fast_metric 1"), "{text}");
+    assert!(!text.contains("tilrd_panes "), "{text}");
+}
+
+/// An instance whose `metrics.text` does not answer loses its own text only:
+/// the pane provider's families are in the scrape all the same.
+#[tokio::test]
+async fn a_stalled_instance_does_not_take_the_others_metrics_away() {
+    let server = BusServer::start(BusOptions::default());
+    let owner = server.owner().await;
+    let (asked, mut was_asked) = tokio::sync::mpsc::unbounded_channel();
+    let _stalled = metrics_participant(&server, &owner, "stalled-metrics", None, asked).await;
+    let url = format!("/metrics?token={}", server.token());
+    let ((status, text), asked) = tokio::join!(
+        common::scrape::http_get(&server, &url, &[]),
+        within(was_asked.recv())
+    );
+    asked.expect("the stalled participant is asked");
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains("tilrd_panes "), "{text}");
 }

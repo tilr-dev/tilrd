@@ -9,7 +9,7 @@ the `tilrd` built next to it).
 Run: `cargo nextest run --workspace --features tilrd/failpoints --locked`; on Linux from
 another OS, `scripts/linux.sh`. Use cases with a failure halfway through
 (marked †) make something go wrong at a given place in the code through
-failpoints (`src/fail.rs`) and are compiled only with that feature.
+failpoints (`crates/tilrd-common/src/fail.rs`) and are compiled only with that feature.
 
 The test's name is the statement of the use case.
 
@@ -49,7 +49,7 @@ real Linux containers with the same FIFO barrier.
 | HelloAck reports stable with no channel key and stable/beta from server.toml, keeping the protocol and build versions | `hello_reports_the_configured_update_channel` |
 | A pane whose command does not exist reports a create-pane error only to its creator, stays out of pane lists and allows another creation | `a_pane_whose_command_cannot_start_is_reported_to_its_creator` |
 | A bell reaches greeted clients that do not watch the pane | `a_bell_in_an_unwatched_pane_is_reported` |
-| Bells within a second are dropped, and the next second permits a bell | `bells_are_reported_once_a_second` (`failpoints`) |
+| Bells within a second are dropped, and the next second permits a bell; a bell's `PaneActivity` late after the frame that shows its output (failpoint `forward-pane-activity`) still comes | `bells_are_reported_once_a_second` (`failpoints`) |
 | BEL ending an OSC title sequence is not reported as activity | `a_bel_ending_an_osc_is_not_reported` |
 | Shell readiness ignores a prompt frame from another subscribed pane and waits for the intended pane | `reconnect::shell_readiness_ignores_prompts_from_other_panes` |
 | Opening a fresh test pane waits for the first shell prompt, even when startup is explicitly held; the first command produces an exact output row | `reconnect::opening_a_fresh_pane_waits_for_the_first_shell_prompt` |
@@ -123,7 +123,17 @@ real Linux containers with the same FIFO barrier.
 | Use case | Test |
 | --- | --- |
 | A numbered Resize publishes its applied dimensions while earlier PTY input is blocked; cumulative delivery stays pending until the program reads | `input_delivery::a_numbered_resize_updates_the_pane_list_while_pty_input_waits` |
+| A resized pane's frame of the new size comes after the pushed PaneList with that size, also when the list is late | `input_delivery::a_resized_panes_frame_comes_after_the_pane_list_with_its_size` |
+| A late frame of a pane dragged through sizes B, C, D goes at once when the list already says D (failpoint `forward-frame-resized`) | `input_delivery::a_resized_panes_frame_does_not_wait_for_a_pane_list_ahead_of_it` |
+| A late frame of B, the pane back at A before the core listed B (failpoints `forward-frame-resized`, `forward-pane-changed`), waits only for the core's next `pane.list` | `input_delivery::a_resized_panes_frame_does_not_wait_for_a_size_the_pane_left` |
 | Numbered input before Hello receives the handshake error and closes the connection even when a liveness Ping precedes Close | `input_delivery::numbered_input_before_hello_is_refused_and_closed` |
+| Unit: a tilr.v1 `Subscribe` that failed (no such pane, no holder) leaves no watcher behind for a pane made later with that id; one that failed after the client subscribed again keeps the later one (`src/bus/forward.rs`) | `bus::forward::tests::a_failed_subscribe_leaves_no_watcher_behind` |
+| Unit: the pane provider that declined its own reload ends its callers' sessions as `bus.connection_ended` would, their numbered identities kept as disconnected ones (`crates/tilr-panes/src/provider/serve.rs`) | `provider::serve::tests::sessions_end_when_the_provider_carries_on_after_a_reload` |
+| A tilr.v1 Hello is answered at once when no pane provider runs or is on its way; pane messages are refused unavailable | `bus_terminal::a_v1_hello_is_answered_at_once_when_no_pane_provider_is_on_its_way` |
+| A tilr.v1 Hello is answered at once while the instance holding pane keeps crashing (failed again after its first restart); pane messages are refused unavailable | `bus_terminal::a_v1_hello_is_answered_at_once_while_the_pane_provider_keeps_crashing` |
+| A tilr.v1 client greeted before the holder of pane connects is sent its PaneList unasked and served by it once it does, without reconnecting | `bus_terminal::a_v1_client_greeted_before_the_holder_of_pane_connects_is_served_once_it_does` |
+| A tilr.v1 Hello during the pane provider's own reload waits for it and gets its applied counters | `reload::a_v1_hello_waits_for_the_pane_provider_on_its_way_back` |
+| An unnumbered resize from an anonymous client publishes the new pane dimensions without an input acknowledgement | `input_delivery::anonymous_unnumbered_resize_updates_the_pane_list_without_input_ack` |
 | Numbered input without a stable client id returns an explicit error | `input_delivery::numbered_input_requires_a_stable_client_id` |
 | All six numbered input variants naming an absent UUID or malformed pane name receive an error and terminal acknowledgement; lost acknowledgements are repeated after reconnect, reclaiming entries without discarding another pane's pending input, while unnumbered input and controls receive only errors | `input_delivery::missing_pane_input_is_rejected_and_reclaimed_across_reconnect` |
 | A pane held before its Hello probe is killed; concurrent handshakes retain healthy counters and input applies once | `input_delivery::a_stuck_pane_does_not_block_other_panes_hello` |
@@ -161,6 +171,7 @@ real Linux containers with the same FIFO barrier.
 | Deploy validates a release, installs both programs over SSH and prints connection commands and the remote token; unsupported platforms and damaged archives change nothing | `deploy_through_a_stub_ssh_installs_both_and_prints_how_to_connect`, `deploy_names_a_platform_without_a_release`, `deploy_refuses_a_damaged_archive_before_sending_it` |
 | Deploy requests reload even without a default-socket server; a request that fails after installation keeps both new programs and exits non-zero | `deploy_requests_reload_without_a_default_server_and_keeps_a_refused_installation`, `deploy_reloads_a_server_on_a_custom_socket` |
 | Deploy obtains the persistent token before replacing an installed client whose protocol differs from the new release; a failed service install restores its previous configuration | `deploy_gets_the_token_before_replacing_an_old_protocol_client`, `deploy_restores_service_configuration_when_the_manager_refuses_it`, `deploy_restores_the_crontab_after_a_service_failure`, `deploy_does_not_start_a_daemon_before_a_failing_service_install` |
+| Deploy stops a newly started service when token retrieval fails, preserves other files in shared directories, and clears abandoned staging directories | `deploy_rolls_back_service_start_when_token_fails`, `deploy_rollback_preserves_other_files_in_created_directories`, `deploy_removes_staging_left_by_an_interrupted_install` |
 | Fetch-release checks a foreign-platform archive and rejects a bad checksum without executing its programs | `fetch_release_writes_a_checked_archive`, `fetch_release_refuses_a_bad_checksum` |
 | Copying a private installation keeps destination writers out of unrelated forked children (FIFO-controlled Linux regression) | `copying_a_program_does_not_leak_its_writer_into_an_unrelated_fork` |
 | `tilr update --cdn` runs in the local server against a loopback release feed, updates an isolated installation, and waits for a connection after reload | `tilr_update_runs_the_update_in_the_local_server_and_waits_for_the_reload` |
@@ -173,6 +184,7 @@ real Linux containers with the same FIFO barrier.
 | A second connection says `Hello` with an attached `tilr`'s client id (read from `PaneInfo.viewed_by`) on the same socket: `tilr` is closed as superseded (4000), prints `[superseded by another connection of this client]`, restores the terminal and exits 0 without reconnecting; the pane stays | `an_attach_superseded_by_its_own_client_id_ends` |
 | `kill -TERM` of an attached `tilr`: it ends by SIGTERM, the terminal back in cooked mode (`icanon`, `echo`), cursor shown, main screen, nothing printed; the pane stays | `a_terminated_attach_restores_the_terminal` |
 | A reconnect that connects but loses the connection before the pane list comes (a stand-in server on a TCP port): a failed attempt on the status line, the next one attaches and typing gets through | `an_error_right_after_a_reconnect_is_retried` |
+| A reconnect to a server that closes on Subscribe before any frame (a stand-in server on a TCP port): each is a failed attempt, the waits double from 0.1 s and the attempt number counts on until a frame comes | `a_server_closing_on_subscribe_is_retried_with_backoff` |
 | Ctrl+] d while a reconnect attempt waits on a server that accepts and never answers: detached at once, not after the 5 s connect timeout | `detach_works_while_a_reconnect_attempt_hangs` |
 | Unit: a text copy made in the attached pane goes to the terminal as `ESC ] 52 ; c ; <base64> ESC \`, once its last chunk came; a copy cut short by a newer one, an image, and one with more data than announced are not (`src/attach.rs`) | `attach::tests::copied_text_goes_to_the_terminal_as_osc_52` |
 | `tilr cloud login --help` names the same default Cloud as tilrd, `https://wss.tilr.dev` | `cloud_login_help_names_the_default_of_tilrd` |
@@ -233,6 +245,13 @@ Cloud repository.
 | † Starting `cloudflared` panics (failpoint `spawn-unblocked`): the next reload is not held up by it and goes through; the successor starts its own | `a_panic_starting_cloudflared_does_not_hold_up_the_next_reload` |
 | Unit: only a process running this runtime directory's `config.yml` is taken for a leftover `cloudflared` (`src/cloud.rs`) | `cloud::tests::only_a_process_running_this_configuration_is_taken_for_a_leftover` |
 
+## Client liveness with controlled time — `src/supervisor.rs`
+
+| Use case | Test |
+|---|---|
+| A client still sends (its own `Ping`s) but no longer hears the server: it does not read and does not answer the server's pings (the direction to the client is cut); the server drops it as unresponsive, not as silent | `a_client_that_still_sends_but_no_longer_hears_the_server_is_dropped` |
+| A client's Ping sender stalls for one full timeout and the server drops it as silent | `a_client_whose_ping_sender_stalls_is_dropped_as_silent` |
+
 ## Reconnecting — `tests/reconnect.rs`
 
 | Use case | Test |
@@ -246,14 +265,13 @@ Cloud repository.
 | Dropping a read-pause handle without resume fails the next read | `a_dropped_read_pause_fails_the_next_read` |
 | Many reconnects leave no "ghost" viewers | `many_reconnects_leave_no_viewers_behind` |
 | A client vanished silently (connection open, no answer to pings): the server drops it on its own, the others get an updated list; once back, the client reconnects to its pane | `a_client_that_vanishes_without_closing_is_dropped` |
-| A client still sends (its own `Ping`s) but no longer hears the server: it does not read and does not answer the server's pings (the direction to the client is cut); the server drops it as unresponsive, not as silent | `a_client_that_still_sends_but_no_longer_hears_the_server_is_dropped` |
 | A client is silent but still there (answers pings): the connection stays | `an_idle_client_that_is_still_there_stays_connected` |
 | With `--client-timeout 0` silent clients are not dropped | `a_silent_client_is_kept_when_the_timeout_is_off` |
 | The server vanished silently: the client sends `Ping`, no `Pong` comes back, and the client sees it; the server comes back to life and the answer arrives | `a_client_can_tell_that_the_server_vanished_without_closing` |
 | The same client (`Hello.client_id`, the same token) comes on a new connection while its old one is still open: the old one is closed at once, with code 4000 `superseded`, before the new one's `HelloAck`, without waiting for a timeout; two tabs (different `client_id`s) both live; `PaneInfo.viewed_by` holds the `client_id` and address of each viewer | `a_client_back_on_a_new_connection_supersedes_its_old_one_at_once` |
 | The same `client_id` with another token: on a server with a token, refused, the old connection alive; on a server without one (`--no-auth`) another token is another user, nobody is superseded | `the_same_client_id_under_another_token_supersedes_nobody` |
 | A client lags under heavy output (a small receive buffer, not reading) and the pane then goes quiet: once it reads again it gets a full frame and ends up with the pane's last screen, with nothing more printed | `a_lagging_client_gets_the_last_screen_without_new_output` |
-| Unit: a delta already on its way when a client subscribes is not sent to it: its first frame is full and carries its own input echo, a second Subscribe meanwhile keeps that echo, other viewers keep getting frames; the wait is not counted as skipped frames and does not ask the pane for a second full frame (`src/supervisor.rs`) | `supervisor::tests::a_subscriber_gets_full_before_delta_and_keeps_its_own_input_echo` |
+| A delta already on its way when a client subscribes is not sent to it: its first frame is full and carries its own input echo (the pane provider's `pane.output`, which the `tilr.v1` forwarding opens on `Subscribe`) | `a_test_controls_output_accept_subscribe_and_full_frame_on_reconnect` (`failpoints`), `provider::serve::tests::a_frame_after_lag_carries_the_consumers_seq`, `provider::serve::tests::a_full_frame_queued_before_a_missed_frame_does_not_end_the_lag` |
 | A server started from an SSH session (`tilrd &`) whose connection dropped: the terminal is closed and the process group got SIGHUP; the server, the pane processes and the shells live on, the client connects to the same pane; stopping the server still ends the shells | `a_server_started_from_a_terminal_outlives_the_terminal_hanging_up` |
 
 ## Clearing a pane — `tests/clear_pane.rs`
@@ -369,11 +387,12 @@ state format; platforms other than `linux-aarch64`.
 | Reload on a signal: the shell is the same, the screen intact, the server keeps running | `panes_survive_a_reload_asked_for_with_a_signal` |
 | Replacing the executable keeps the connection until an explicit reload request; the shells survive | `replacement_waits_for_an_explicit_request_and_keeps_the_shells` |
 | Explicit reload selects only its installation, including TCP-only servers, renamed binaries and paths with spaces; Linux needs no ps | `an_explicit_request_selects_only_its_installation_without_a_socket` |
+| Explicit reload from another working directory reaches a server started by a relative path (`./tilrd`) | `an_explicit_request_from_another_directory_reaches_a_server_started_by_a_relative_path` |
 | Explicit reload with no server starts nothing, including on Linux without ps | `an_explicit_request_with_no_server_starts_nothing` |
 | The obsolete auto-reload option is rejected | `the_obsolete_auto_reload_option_is_rejected` |
 | A broken new executable: no reload, the server carries on with the old code | `a_broken_executable_is_not_reloaded_into` |
 | `state-formats` prints this build's formats; a new executable that reads another pane state format is not reloaded into, shells intact; a suitable executable is picked up after that | `an_executable_that_reads_another_state_format_is_not_reloaded_into` |
-| Unit: a successor that reads another supervisor or pane state format, cannot show it can resume (no `reload-check 1`), names no format or an unparseable one is refused with that reason; one with the same formats is accepted (`src/reload.rs`) | `reload::tests::check_formats_rejects_every_format_mismatch`, `reload::tests::an_executable_reading_the_same_formats_can_take_over` |
+| Unit: a successor that reads another supervisor or pane state format, cannot show it can resume (no `reload-check 1`), names no format or an unparseable one is refused with that reason; one with the same formats is accepted (`crates/tilrd-common/src/reload.rs`) | `reload::tests::check_formats_rejects_every_format_mismatch`, `reload::tests::an_executable_reading_the_same_formats_can_take_over` |
 | After a reload the server and pane processes look the same in `ps` as before; the files with the handed-over state are read and removed | `a_reload_shows_in_no_command_line_and_leaves_no_file_behind` |
 | A reload with no panes | `a_reload_with_no_panes_open_works` |
 | A second server of the same user (on `<server_id>-<pid>.sock`) keeps its host socket across a reload: `tilr edit` in a pane from before reaches its clients | `a_second_server_keeps_its_host_socket_across_a_reload` |
@@ -409,6 +428,17 @@ state format; platforms other than `linux-aarch64`.
 | † The supervisor's exec fails in `execvp` (failpoint `reload-exec-missing`), then its stderr reader goes away: the next log line does not end it (SIGPIPE ignored again), the same connection, pane and shell | `a_broken_pipe_after_a_failed_exec_does_not_kill_the_server` |
 | † SIGUSR1 every 20 ms for 3 seconds across reloads, followed by an exec-fenced sentinel: keep the same pid and shell | `a_storm_of_reload_signals_costs_no_shell` |
 | † 150 acknowledged SIGUSR1 signals during paused successor restoration: wait for the queued reload, keeping the same pid and shell | `signals_during_restoration_wait_for_the_queued_reload` |
+| The pane provider reloads after the server: same process, the pane's shell and screen kept, its creator and profile too, and its creator, connected again, still has it | `reload::a_pane_keeps_its_creator_and_profile_across_a_reload` |
+| New code in the pane provider: the executable on disk replaced, the server reloads; the pane provider reloads after it into the new executable (its inode) with the same pid, the pane's shell and its variables kept | `reload::the_pane_provider_reloads_after_the_server` |
+| A pane provider started afresh with the pid of one that died before its exec removes the stale `panes-<pid>.state` instead of taking it; one exec'd by its predecessor (`TILR_PANES_RESUME`, its pid) takes it once (unit tests, `crates/tilr-panes/src/provider/reload.rs`) | `provider::reload::tests::a_provider_started_afresh_removes_a_stale_state_file_of_its_pid`, `provider::reload::tests::a_provider_execd_by_its_predecessor_takes_its_state` |
+| Stuck pane processes hold up the pane provider's reload for one 5 s deadline together (and the reap of the killed ones for one more), not 10 s each (unit test, `crates/tilr-panes/src/provider/reload.rs`) | `provider::reload::tests::stuck_panes_are_waited_for_within_one_deadline_together` |
+| † The pane provider's successor fails its check (failpoint `panes-resume`): no exec, `Hello` again with the old code, the pane kept | `reload::failpoints::a_pane_provider_whose_successor_fails_its_check_keeps_its_panes` |
+| The sandbox directories of the pane provider's panes are its own: a reload of the server keeps the one of a running pane; the provider, reloading after it, removes the stale one | `reload::pane_provider::the_sandbox_directory_of_a_pane_of_the_pane_provider_outlives_a_reload_of_the_server` |
+| The panes are the built-in pane provider's by default: a reload of the server keeps them (same shell, screen and size), the provider taking them over after it | `panes_of_the_built_in_pane_provider_survive_a_reload_of_the_server` |
+| † The server's reload fails before the exec (failpoint `reload-before-exec`); the pane provider, told `reloading`, reloads on its own: a `tilr.v1` client that kept its connection gets a full frame, then the shell's output (the forwarding opens `pane.output` again) | `a_client_keeps_its_frames_when_the_pane_provider_reloads_on_its_own` |
+| A pane printing all the time (`yes`, a 400x200 pane) while the server reloads five times: the pane provider is kept every time, the pane and its shell too | `a_pane_printing_all_the_time_keeps_its_shell_across_reloads` |
+| A program in a pane gets neither the pane provider's bus connection (no socket above descriptor 2) nor the runner's variables (`TILR_INSTANCE`, `TILR_PANES_ENV`, `TILR_BUS_*`), `TILR_CONFIG_DIR` the server's; also after a reload of the server, in the old pane and a new one | `a_program_in_a_pane_gets_neither_the_bus_connection_nor_its_variables` |
+| † The same after the pane provider's own reload (failpoint `reload-before-exec`) | `a_pane_opened_after_the_providers_own_reload_gets_no_bus_connection` |
 
 ## Clipboard — `tests/clipboard.rs`
 
@@ -445,7 +475,7 @@ through the server's socket.
 | A client that answers only the latest of the pings it has read (as RFC 6455 allows), with `--client-timeout 1` so liveness pings come between the bulk window's marks: a 16 MiB file still arrives whole, the bulk window does not stall | `a_client_answering_only_the_latest_ping_gets_the_whole_file` |
 | A directory is created; renaming a file and a directory, over an existing one: refused; deleting a link does not touch its target; a non-empty directory is deleted only with `recursive` | `directories_are_made_entries_renamed_and_deleted` |
 | Watching a directory: creation, change and deletion arrive as `FsChanged`; a save through the protocol is one change of the file, the temporary file is not seen; subdirectories are not watched; after `FsUnwatch` no changes | `a_watched_directory_reports_what_changes_in_it` |
-| A watched save is held after its durable rename until the watcher queues MODIFY: the test retains that notification while awaiting the later write acknowledgement | `a_watched_save_can_be_reported_before_its_ack` (`failpoints`) |
+| A watched save's `FsChanged` MODIFY and its write acknowledgement may arrive in either order, the change even before the acknowledgement: the client receives both | `a_watched_save_can_be_reported_before_its_ack` (`failpoints`) |
 | Nothing outside `roots`: `..`, a link leading out (listing, reading, writing, watching), a foreign path: "outside", not even existence outside is revealed; a root cannot be deleted or moved; a link inside itself can | `nothing_outside_the_shared_directories_is_served` |
 | `readonly = true`: looking and reading are allowed; write, mkdir, rename, delete are refused, nothing changes on disk | `a_read_only_server_shows_files_but_changes_nothing` |
 | `--no-files` and `[files] enabled = false`: no feature, `fs_max_bytes` 0, requests get no answer and have no effect, the connection is alive | `files_can_be_turned_off` |
@@ -491,6 +521,7 @@ client's side in a `StreamOpen` / `StreamData` / `StreamClose` stream.
 | Two clients with `agent`: the stream goes to the one that subscribed last (a client without `agent` does not count); it unsubscribed: the first gets it | `the_client_that_subscribed_last_serves_the_agent` |
 | Reload: an open stream ends, the socket at the same path accepts again and leads to the reconnected client | `the_panes_socket_works_after_a_reload` |
 | Agent sockets left by a server killed with SIGKILL are removed when the next one starts; the live sockets of another server stay | `the_sockets_a_killed_server_left_are_removed_when_the_next_starts` |
+| A client subscribed to a pane before the core heard of it from the pane provider (failpoint `forward-pane-created`: no socket yet); once the core takes the pane in, the socket is made and that client serves the agent | `a_client_that_subscribed_before_the_agent_socket_was_made_serves_it` (failpoints) |
 | The owner closes during server startup while the old SIGTERM handler is in flight, and the server exits normally | `the_owner_can_stop_a_server_while_signal_handlers_are_installed` (failpoints) |
 | A second server of the user starts next to a live one: it does not connect to the live one's agent sockets (no stream for its client, no refused connection logged) nor remove them | `a_server_starting_leaves_the_agent_sockets_of_a_live_one_alone` |
 
@@ -539,12 +570,14 @@ pane process. The server's counters are at `GET /metrics`.
 | Reconnecting (a page reload): the new `seq_base` is greater than the old one; the full frame carries the old connection's number, not its own; input of the new one carries its number | `a_client_that_reconnects_tells_its_input_from_before` |
 | Two clients on one pane: each has its own `seq_base`, both see the numbers of both, in order | `two_clients_on_one_pane_each_see_their_own_input` |
 | `Scroll` is credited at once, although keyboard input is still waiting for the pty (1 MiB in a pty with no reader) | `a_scroll_is_credited_while_key_input_waits_for_the_pty` |
-| Server reload: `last_input_seq` and input waiting for the pty survive it, the input is credited after, `input_us` counts from receipt to the reload; connection numbers carry on | `the_last_input_and_input_still_waiting_survive_a_reload` |
+| Server reload: `last_input_seq` and input waiting for the pty survive it, the input is credited after, `input_us` counts from receipt, the time the reload is held between the state snapshot and the successor taking over included; connection numbers carry on | `the_last_input_and_input_still_waiting_survive_a_reload` |
 | `/metrics` with no token, with a wrong one (in `?token=` and in `Authorization`): 401; a foreign origin: 403; with the token either way: 200, `text/plain; version=0.0.4`; the main protocol on the same port as before | `metrics_ask_for_the_access_token` |
 | A server with `--no-auth` asks for no token for `/metrics` when `Host` is localhost, `127.0.0.1`, `[::1]` (with or without a port) and `Sec-Fetch-Site` is not cross-site | `metrics_need_no_token_on_a_server_without_one` |
 | Without a token: `Sec-Fetch-Site: cross-site`, a foreign `Host` (DNS rebinding) or no `Host`: 403; with a token, the token decides | `without_a_token_metrics_are_for_this_machine_only` |
 | A request that arrives in pieces (the request line and the empty line split) | `a_metrics_request_may_come_in_pieces` |
 | After input and frames: the pane's frame, byte and input counters, the routing and loop-lag histograms, CPU and memory of the supervisor and the pane process | `metrics_count_frames_input_and_routing` |
+| `/metrics` without a pane provider does not wait for one and carries another instance's `metrics.text` | `bus_terminal::metrics_carry_an_instances_text_without_a_pane_provider` |
+| An instance whose `metrics.text` never answers loses its own text only: the pane provider's families are in the scrape | `bus_terminal::a_stalled_instance_does_not_take_the_others_metrics_away` |
 | An old connection superseded by the same client is counted in `tilrd_client_drops_total{reason="superseded"}` | `metrics_count_the_clients_let_go_and_why` |
 | A wrong-token Hello is refused without a drop | `metrics_count_the_clients_let_go_and_why` |
 | A lagging client (a small receive buffer, not reading, a stream of output in the pane): its frames are skipped (`tilrd_pane_frames_skipped_total`); once it has read up it gets a full frame and the end of the output; its input, whose echo was in a skipped frame, arrives in the full frame's `last_input_seq`; it is not dropped | `a_client_that_lags_skips_to_the_latest_screen_and_still_gets_its_echo` |
@@ -557,7 +590,8 @@ pane process. The server's counters are at `GET /metrics`.
 | Test-process panic (including before startup output is parsed), SIGTERM and forced timeout stop owned supervisors, panes and shells, for original and copied executables | `cleanup_stand::owned_servers_exit_after_panic_signal_and_timeout` |
 | A panicking client test stops its copied daemon even after its command socket is removed | `client::a_panicking_test_stops_its_copied_daemon_without_a_command_socket` |
 | Dropping a live terminal client, normally or during panic, terminates and reaps it | `client::terminal_drop_reaps_its_client_even_during_panic` |
-| An executed child inherits no extra tty descriptors while another test terminal exists | `client::terminal_children_do_not_inherit_pty_descriptors` |
+| An executed child inherits no extra tty descriptors while another test PTY is open | `client::terminal_children_do_not_inherit_pty_descriptors` |
+| A hung descriptor probe is killed and reaped at its deadline, with its output preserved | `client::hung_pty_descriptor_probe_is_killed_and_reaped` |
 
 ## Not covered
 
@@ -731,7 +765,7 @@ the client tests drive a partner in the test that plays the broker (`tests/commo
 | Envelope variants and fields of a later version are ignored | `codec::tests::unknown_envelope_variants_are_ignored` |
 | Methods and subjects are two or more segments of `[a-z0-9_-]` | `names::tests::methods_and_subjects_have_two_or_more_segments` |
 | Patterns match as NATS subjects (`*` one segment, a trailing `>` one or more) | `names::tests::patterns_match_as_nats_subjects`, `names::tests::a_pattern_is_segments_stars_and_a_trailing_tail` |
-| `bus`, `pane`, `server`, `fs`, `exec` and `clipboard` are the core's namespaces | `names::tests::the_core_namespaces_are_reserved`, `methods::tests::every_core_method_is_a_valid_name_in_a_reserved_namespace` |
+| `bus`, `server`, `fs`, `exec` and `clipboard` are the core's namespaces; `pane` is the core's while `[namespaces]` names no holder | `names::tests::the_core_namespaces_are_reserved`, `methods::tests::every_core_method_is_a_valid_name_in_a_reserved_namespace_or_pane` |
 | The bulk streams are `server.update`, `server.command`, `fs.read`, `exec.run` and `clipboard.get`; `pane.output` is interactive | `methods::tests::bulk_streams_are_the_ones_design_t3_names` |
 | The core's event subjects are valid | `methods::tests::event_subjects_are_valid` |
 | A `tilr.v1` `Frame` decodes as `tilr.pane.v1.Frame` and encodes back to the same bytes | `schema::a_tilr_v1_frame_decodes_as_a_pane_frame` |
@@ -838,7 +872,8 @@ Helpers: `tests/common/bus_panes.rs`.
 | A read the pane process does not answer is `unavailable`; one waiting when the pane ends says it ended, with its exit code | `bus_terminal::a_read_the_pane_process_does_not_answer_ends` |
 | A watcher behind when the pane exits gets the last screen before `End` | `bus_terminal::a_watcher_behind_when_the_pane_exits_gets_its_last_screen` |
 | An input applied whose reply was lost with its connection is reported applied after reconnecting and not applied again | `bus_terminal::failpoints::an_input_whose_reply_was_lost_is_applied_once` |
-| `pane.applied` closes a pane it sent numbered input to that does not answer within 5 s and leaves panes it did not alone | `bus_terminal::failpoints::a_stuck_pane_is_closed_by_pane_applied` |
+| `pane.applied` closes a pane it sent numbered input to that does not answer within 5 s when the caller can close it | `bus_terminal::failpoints::a_stuck_pane_is_closed_by_pane_applied` |
+| `pane.applied` leaves an unresponsive pane running when the credential lacks the close right and returns the other counters | `bus_terminal::failpoints::an_applied_probe_needs_close_authorization_to_kill_a_pane` |
 | A reader of `pane.output` that stops reading holds up no other reader of its pane, no other pane and no input; reading again, it gets the screen as it is then | `bus_terminal::a_slow_reader_of_pane_output_holds_up_no_other_pane_or_reader` |
 | A pane call past its deadline is answered `timeout` and its handler stopped: an input that is never applied, a `pane.output` whose caller is then no viewer | `bus_terminal::a_pane_call_past_its_deadline_is_answered_timeout_and_cancelled` |
 | A finished foreground command is the event `pane.command_finished`, scoped to the pane, from `tilrd` | `bus_terminal::a_finished_command_is_a_pane_event` |
@@ -846,18 +881,31 @@ Helpers: `tests/common/bus_panes.rs`.
 | A pane the caller may not access is answered `not_found` `no such pane: <id>` by every pane call, as a missing pane is, and is not listed | `bus_terminal::failpoints::a_pane_the_caller_may_not_access_is_answered_as_a_missing_one` |
 | Payloads pass byte for byte, whatever their content type | `bus::payloads_pass_byte_for_byte` |
 | The core's methods answer JSON to JSON (proto3 JSON: lowerCamel names, 64-bit integers as strings) and protobuf to protobuf | `bus::core_methods_answer_json_to_json` |
-| Unit: a frame goes on the bus as the pane encoded it, only its wrapping tag changed | `supervisor::bus::core::panes::tests::a_frame_goes_on_the_bus_as_the_pane_encoded_it` |
-| Unit: the full frame after a lag carries the consumer's latest skipped seq | `supervisor::bus::core::panes::tests::a_frame_after_lag_carries_the_consumers_seq` |
-| Unit: a frame over the largest chunk sends its images first | `supervisor::bus::core::panes::tests::a_frame_over_max_frame_sends_its_images_first` |
-| Unit: a frame is split to the stream's window, images first; a frame of text over it is `too_large` | `supervisor::bus::core::panes::tests::a_frame_is_split_to_the_streams_window` |
-| Unit: a full frame queued before a frame that did not fit the stream's queue is sent but does not end the lag; every delta sent follows the frame before it | `supervisor::bus::core::panes::tests::a_full_frame_queued_before_a_missed_frame_does_not_end_the_lag` |
-| Unit: a `pane.read` reply over `max_frame` as JSON (control characters escaped) is `too_large`, though it fits as protobuf | `supervisor::bus::core::panes::tests::a_text_reply_over_max_frame_as_json_is_too_large` |
-| Unit: a consumer's own seqs are told apart by connection | `supervisor::bus::core::panes::tests::own_seqs_are_told_apart_by_connection` |
-| Unit: numbered input identities differ by identity and client id | `supervisor::bus::core::panes::tests::numbered_identities_differ_by_identity_and_client_id` |
-| Unit: bytes in proto3 JSON are written padded and read in any base64 form | `supervisor::bus::core::json::tests::bytes_are_written_padded_and_read_in_any_base64_form` |
-| Unit: the pane messages map to proto3 JSON and back | `supervisor::bus::core::json::tests::pane_messages_map_to_proto3_json_and_back` |
+| Unit: a frame goes on the bus as the pane encoded it, only its wrapping tag changed | `provider::serve::tests::a_frame_goes_on_the_bus_as_the_pane_encoded_it` |
+| Unit: the full frame after a lag carries the consumer's latest skipped seq | `provider::serve::tests::a_frame_after_lag_carries_the_consumers_seq` |
+| Unit: a frame over the largest chunk sends its images first | `provider::serve::tests::a_frame_over_max_frame_sends_its_images_first` |
+| Unit: a frame is split to the stream's window, images first; a frame of text over it is `too_large` | `provider::serve::tests::a_frame_is_split_to_the_streams_window` |
+| Unit: a full frame queued before a frame that did not fit the stream's queue is sent but does not end the lag; every delta sent follows the frame before it | `provider::serve::tests::a_full_frame_queued_before_a_missed_frame_does_not_end_the_lag` |
+| Unit: a `pane.read` reply over `max_frame` as JSON (control characters escaped) is `too_large`, though it fits as protobuf | `provider::serve::tests::a_text_reply_over_max_frame_as_json_is_too_large` |
+| Unit: a consumer's own seqs are told apart by connection | `provider::serve::tests::own_seqs_are_told_apart_by_connection` |
+| Unit: numbered input identities differ by identity and client id | `provider::serve::tests::numbered_identities_differ_by_identity_and_client_id` |
+| Unit: bytes in proto3 JSON are written padded and read in any base64 form | `json::tests::bytes_are_written_padded_and_read_in_any_base64_form` |
+| Unit: the pane messages map to proto3 JSON and back | `json::tests::pane_messages_map_to_proto3_json_and_back` |
 | Unit: the screen reads as text with its history, cursor and title (`crates/tilr-screen`) | `ghostty::tests::the_screen_reads_as_text_with_its_history` |
 | Unit: the text of a screen is bounded: history past the bound left out, a viewport over it an error (`crates/tilr-screen`) | `ghostty::tests::the_text_of_a_screen_is_bounded` |
+| The pane provider (`tilrd panes`, the built-in instance `panes` that `[namespaces] pane = "panes"` brings) serves a token's pane: created by it, `pane.created` from `instance:panes` scoped to the pane and owned by its creator, listed, read, watched, counted in `metrics.text`, `pane.exited` with its code | `bus_terminal::pane_provider::the_pane_provider_serves_the_panes_and_their_events` |
+| Unit: the pane provider's pane environment (`TILR_PANES_ENV`) is NUL-separated `NAME=VALUE` and names the agent directory | `provider::tests::the_pane_environment_is_nul_separated_and_names_the_agent_directory` |
+| Unit: the pane provider's `metrics.text` keeps the server's pane family names | `provider::metrics::tests::the_pane_families_keep_the_servers_names` |
+| The built-in pane provider turned off (`[instances.panes] autostart = false`): tilrd starts, the instance is listed stopped, `pane.create` is `unavailable` "no provider of pane.create is connected", `server.info` answers on the same connection | `bus_terminal::without_a_pane_provider_pane_calls_are_refused` |
+| Another participant named the holder of `pane` (`[namespaces] pane = "token:<name>"`) provides `pane.list` and gets its calls; tilrd provides no `pane.*`; no built-in instance | `bus_terminal::another_participant_provides_the_panes` |
+| A server with default options: the built-in instance `panes` alone provides the pane methods (`pane.output` an interactive stream), tilrd none; a pane is created, watched with `pane.output` (its frames on the bus plain, `content_encoding` empty, though the pane process compressed them), typed into and read, `pane.created` and `pane.exited` scoped to the pane | `bus_terminal::the_pane_methods_are_provided_by_the_pane_provider` |
+| Unit: `[namespaces] pane = "panes"` brings the built-in instance `panes` of the module `tilr-panes` with its rights; `[instances.panes]` may name no module; another holder leaves it out | `bus::config::tests::the_holder_panes_of_pane_is_the_built_in_pane_provider` |
+| A copy made in a pane of the pane provider reaches the core by `clipboard.offer` (the holder of `pane` alone): `pane.copied` from `tilrd`, scoped to the pane and owned by its creator, the content read by the creator and a participant with `access:any`, and `not_found` to a participant with default own access | `bus_terminal::pane_provider::a_copy_in_a_pane_of_the_pane_provider_is_offered_to_the_core` |
+| A copy the clipboard shims (`wl-copy`) make in a pane of the pane provider names only its pane: the core owns it by the pane's creator, read with `pane.list` (D7); `pane.copied` owned by the creator, who reads it with `clipboard.get` | `bus_terminal::pane_provider::a_copy_of_the_clipboard_shims_is_owned_by_the_panes_creator` |
+| A copy the clipboard shims make before the server listed the new pane is kept, owned by the creator the pane provider lists; one naming a pane that does not exist is refused | `bus_terminal::failpoints::a_copy_made_before_the_core_heard_of_its_pane_is_kept` |
+| Such copies asked about while the server's `pane.list` for them runs share the next one, on one connection, and none is refused for their number | `asks_of_creators_while_a_pane_list_runs_share_the_next_one` |
+| A `tilr.v1` client's pane is the pane provider's, through the forwarding: created (the bus lists it, made by the owner), takes input, shows its output in frames, is resized and closed, with the provider's events pushed as `PaneList` and `PaneExited` | `bus_terminal::a_pane_of_tilr_v1_is_served_by_the_pane_provider` |
+| A pane of the pane provider outlives the `tilr.v1` client that made it: after it disconnected, the next client lists the pane and sees its screen | `bus_terminal::pane_provider::a_pane_of_the_pane_provider_outlives_the_client_that_created_it` |
 
 ## The bus's bounds — `tests/bus.rs`
 
@@ -911,6 +959,7 @@ and the test runtime (`crates/tilr-bus/examples/test_runtime.rs`) as the module;
 | Use case | Test |
 |---|---|
 | An instance of `bus.toml` is started, listed `up`, answers calls and is `instance:<name>`; `autostart = false` is listed `stopped` until `bus.start` | `bus::an_instance_from_bus_toml_is_started_and_answers` |
+| No `bus.toml`: the built-in pane provider `panes` (module `tilr-panes`) is the only instance, up and providing the pane methods | `bus::the_built_in_pane_provider_runs_without_bus_toml` |
 | A bad `bus.toml` at start (a misspelt key, the old `calls` key naming `rights`) is logged with the file, the server serves panes with no instances | `bus::a_bad_bus_toml_leaves_panes_working` |
 | A bad `bus.toml` on `bus.reload_config` is `bad_config` and changes nothing: the instance keeps its pid | `bus::reloading_a_bad_bus_toml_changes_nothing` |
 | A socket path over the platform limit is a configuration error, naming the file | `bus::a_socket_path_that_is_too_long_is_a_config_error` |
@@ -946,8 +995,10 @@ and the test runtime (`crates/tilr-bus/examples/test_runtime.rs`) as the module;
 | The same call works over descriptor 3, an instance socket and a WebSocket | `bus::every_transport_speaks_the_same_envelopes` |
 | A length prefix over 16 MiB closes an instance's connection and the instance is restarted | `bus::a_frame_over_the_limit_closes_the_connection` |
 | An instance that provides a method of a reserved namespace is refused `reserved` and started again | `bus::reserved_namespaces_cannot_be_provided` |
-| A reload stops the instances before the exec and the successor starts them again from `bus.toml` | `bus::a_reload_stops_instances_and_the_successor_starts_them` |
-| A reload whose exec fails leaves the server running, and it starts the instances it stopped | `bus::a_failed_reload_starts_the_instances_again` |
+| A reload keeps the instances that are up: same process, connection held across the exec and greeted again, subscriptions made again; one stopped by hand is started by the successor from `bus.toml` | `bus::an_instance_keeps_its_process_across_a_reload_of_the_server` |
+| An instance that exits when told `reloading` is started again with backoff, and `restarts` counts it | `bus::an_instance_that_exits_on_reloading_is_restarted` |
+| A reload whose exec fails leaves the server running with its instances, each greeted again on its connection | `bus::a_failed_reload_keeps_the_instances` |
+| † An instance in the middle of writing an envelope as the server reloads (failpoint `bus-partial-read:<name>` holds the reader once part of it is read): what was read goes to the successor, which reads on from it; the instance is kept (same pid, no restart) | `bus::an_instance_writing_an_envelope_as_the_server_reloads_is_kept` |
 | A reload of the server does not wait for an instance's drain: a `bus.stop` draining a long call ends at once; `drain_ms` over 30000 is `bad_request` | `bus::a_reload_of_the_server_does_not_wait_for_a_long_drain` |
 | The control methods take and answer proto3 JSON | `bus::the_control_methods_answer_json` |
 | `call_timeout_ms` of `bus.toml` bounds every call, read at start and applied on `bus.reload_config`: a call without a deadline gets it, a longer one is held to it, 0 is none and a call keeps a shorter one it names | `bus::call_timeout_ms_of_bus_toml_bounds_every_call` |
@@ -961,7 +1012,7 @@ Change `bus-core-services`: `server.*`, `fs.*`, `exec.*`, `clipboard.*` and `pan
 
 | Use case | Test |
 |---|---|
-| `tilrd` is the provider of the pane and service methods; the streams among them are on the bulk lane | `bus_terminal::services::tilrd_provides_the_terminal_methods` |
+| The built-in instance `panes` is the provider of the pane methods, `tilrd` of the service methods; the service streams are on the bulk lane | `bus_terminal::services::tilrd_provides_the_terminal_methods` |
 | `server.info` says what `tilr.v1`'s HelloAck says, in protobuf and JSON; a feature turned off is not listed and its methods are `not_found`, server commands still run | `bus_terminal::services::server_info_describes_the_server` |
 | Files are made, written in chunks (there only after the last), listed, looked at, renamed and deleted by calls; a watch emits `fs.changed.<id>` until `fs.unwatch`; a path outside the roots is refused with a message for the user; JSON for scripts | `bus_terminal::services::files_are_listed_changed_and_watched_on_the_bus` |
 | `fs.read` streams a 4 MiB file whole, each chunk within a 256 KiB window, or a part of it; a failed read ends the stream with the error; a refused upload gets the error for that chunk and each later one, the file stays | `bus_terminal::services::file_content_moves_in_chunks` |
@@ -1019,6 +1070,9 @@ server minted for it.
 | A per-call credential authorizes its call alone, for a narrow caller and against a wide one; `from` stays the caller; the audit names both | `bus_acl::a_per_call_credential_is_a_bearer` |
 | `pane.*` is decided by `call` rights like every core method; a per-call credential decides it alone, the pane checks of `pane.create` and of a pane included | `bus_acl::pane_calls_follow_call_rights_and_a_per_call_credential` |
 | An appended check sees the call in each pane check made for it: a token narrowed to `check if method("pane.list")` lists the panes and creates none; a per-call credential narrowed to `pane.create` creates a pane and cannot close it | `bus_acl::pane_checks_see_the_call_they_are_made_for` |
+| Pane creation requires a named or wildcard profile right, or `unrestricted` when the request omits a profile. Supplying a command or working directory also requires `override` | `bus_acl::the_pane_provider_asks_for_the_callers_pane_rights` |
+| The default access right filters `pane.list` by creator and gives `not_found` with the original name for direct operations on a foreign pane. The owner and `access:any` can access it | `bus_acl::pane_access_is_limited_to_the_creator_by_default` |
+| A pane-scoped event reaches subscribers with `access:any` and the creator using default or explicit own access | `bus_acl::a_pane_event_reaches_only_who_may_access_the_pane` |
 | `pane.create` with a profile is authorized before the profile is read: a token narrowed to `pane.list`, or one whose `PaneCreate` check refuses the profile, is `denied` without the file's error; that token creates a pane without a profile; the owner's call reads the file | `bus_acl::a_profile_is_read_only_after_pane_create_is_authorized` |
 | An appended block narrows (one target); one that adds a fact is denied; over 8 blocks or 16 KiB is denied | `bus_acl::an_attenuated_token_only_narrows` |
 | A block of facts and a 5-way join, or of a rule, is denied at once, per call and at Hello, also when its symbol names make it print as checks on `kind`; the token it came from still works | `bus_acl::authorization_that_runs_too_long_is_denied` |
@@ -1059,7 +1113,8 @@ server minted for it.
 | A token renewed by whoever holds it dies when the owner revokes the one it gave out (the token or its id), also after a restart; the old tokens are refused once renewed, the reply names the first id | `supervisor::bus::acl::tests::a_renewal_dies_with_the_token_it_renewed` |
 | Renewing a minter (`bus.renew`, an instance's 12 h renewal) keeps what it minted; revoking it, or an instance's end, ends them | `supervisor::bus::acl::tests::renewing_a_minter_keeps_its_children` |
 | `bus.renew` in the second half of a token's life only, never past its minter's expiry | `supervisor::bus::acl::tests::renewal_is_for_the_second_half_and_stops_at_the_minters_expiry` |
-| A decision the wall-clock backstop ends is denied and not cached; the limits are 1000 facts, 100 iterations, 50 ms | `supervisor::bus::acl::tests::a_timeout_is_denied_and_never_cached` |
+| A valid instance request remains authorized after a pause during Datalog evaluation | `supervisor::bus::acl::tests::descheduling_does_not_deny_a_valid_request` |
+| The decision is bounded by 1000 facts, 100 iterations and 1000 steps. Checks that exhaust the step budget produce `authorization limit reached` | `supervisor::bus::acl::tests::token_checks_exceeding_the_step_budget_are_denied` |
 | Concurrent revocations all reach the file and survive a restart; no staged file is left | `supervisor::bus::acl::tests::concurrent_revocations_all_survive_a_restart` |
 | A revocation file that does not read is never overwritten, by a revocation or a rotation; a restart still refuses | `supervisor::bus::acl::tests::a_broken_revocation_file_is_never_overwritten` |
 | A call whose target is longer than any participant's name is denied unread and not cached; cache keys are length-prefixed hashes | `supervisor::bus::acl::tests::a_target_longer_than_a_name_is_denied_unread` |
@@ -1072,12 +1127,13 @@ server minted for it.
 | A request from an instance's own connection marks its seat open | `supervisor::bus::acl::tests::an_instance_acting_on_its_connection_is_seen` |
 | `mint` never makes a token `verify` refuses (over 16 KiB, too many rights) | `supervisor::bus::acl::tests::mint_never_makes_a_token_verify_refuses` |
 
-## Launch profiles (`pane-profiles`) - `tests/profiles.rs`, `src/profile.rs`, `src/bus/core/profiles.rs`
+## Launch profiles (`pane-profiles`) - `tests/profiles.rs`, `crates/tilr-panes/src/profile.rs`, `crates/tilr-panes/src/provider/serve.rs`
 
 | Use case | Test |
 |---|---|
 | A profile is the file `<name>.toml` in the configuration directory's `profiles/`; a pane created with it reports its name and command in the reply, in the `pane.created` event and in `pane.list`, a pane without one names none; tilrd provides `pane.profiles` | `profiles::a_pane_starts_with_the_profile_from_the_config_directory` |
 | `profiles_dir` in `server.toml` names another directory, and the default one is not read | `profiles::profiles_dir_names_another_directory` |
+| A server given `--config` elsewhere: the pane provider reads that file's `profiles_dir` (`pane.profiles`, `pane.create {profile}`), also after a reload | `profiles::the_pane_provider_reads_the_configuration_file_the_server_was_given` |
 | `profiles_dir` defaults to `profiles/` next to the configuration file in use, must be absolute or `~`, and is the key's value otherwise | `config::tests::profiles_dir_defaults_next_to_the_configuration_file` |
 | The default profiles directory next to a relative configuration file is made absolute | `config::tests::a_relative_configuration_file_gives_an_absolute_profiles_dir` |
 | A profile file or directory that group or others can write, or that another user owns, does not load, and the error names the file; root may own them | `profiles::a_profile_others_can_write_is_refused`, `profile::tests::a_profile_others_can_write_does_not_load`, `profile::tests::only_the_user_or_root_may_own_a_profile_or_a_directory_above_it` |
@@ -1085,16 +1141,16 @@ server minted for it.
 | Every directory above the profiles directory is checked up to `/` or the home directory (the home itself included), as sshd does | `profiles::a_group_writable_directory_above_the_profiles_is_refused`, `profile::tests::the_directories_above_are_checked_up_to_the_home_directory` |
 | A profile larger than 64 KiB is refused, naming the file | `profiles::a_profile_larger_than_the_bound_is_refused`, `profile::tests::a_profile_is_read_up_to_its_bound` |
 | A FIFO in place of a profile is refused at once, without waiting for a writer | `profiles::a_fifo_in_place_of_a_profile_is_refused_without_hanging` |
-| A profile name is never a path: traversal, absolute and hidden names are refused before any file is read | `profiles::a_profile_name_is_never_a_path`, `profile::tests::names_never_are_paths`, `supervisor::bus::core::profiles::tests::a_bad_name_is_refused_before_any_file_is_touched` |
+| A profile name is never a path: traversal, absolute and hidden names are refused before any file is read | `profiles::a_profile_name_is_never_a_path`, `profile::tests::names_never_are_paths`, `provider::serve::tests::a_bad_name_is_refused_before_any_file_is_touched` |
 | An unknown profile or a missing directory is `no such profile` and the connection stays open; a profiles directory that cannot be read is an error of `pane.profiles`, not an empty listing | `profiles::an_unknown_profile_is_an_error`, `profile::tests::a_missing_profile_or_directory_is_no_such_profile` |
-| A misspelt key makes the profile invalid; the error names the file and the key; strict TOML for every `[sandbox]` key | `profiles::a_misspelt_key_makes_the_profile_invalid`, `profile::tests::every_sandbox_key_is_parsed`, `supervisor::bus::core::profiles::tests::an_unknown_or_invalid_profile_is_bad_request_with_its_file` |
+| A misspelt key makes the profile invalid; the error names the file and the key; strict TOML for every `[sandbox]` key | `profiles::a_misspelt_key_makes_the_profile_invalid`, `profile::tests::every_sandbox_key_is_parsed`, `provider::serve::tests::an_unknown_or_invalid_profile_is_bad_request_with_its_file` |
 | Paths in a profile are absolute or `~`; relative ones are refused; `~` is the home directory; `.` and `..` fold | `profile::tests::relative_paths_are_refused`, `profile::tests::tilde_is_the_home_directory` |
 | `[env]` and `[sandbox] env` names cannot be empty, contain `=`, or start with `TILR_` | `profile::tests::tilr_variables_cannot_be_set` |
-| The request's command and an existing directory win over the profile's, the profile's `[env]` stays and `TERM` is the server's | `profiles::request_fields_override_the_profile`, `supervisor::bus::core::profiles::tests::the_request_wins_and_the_profiles_environment_stays` |
-| Without a directory of its own a profile pane starts in the home directory, with the login shell | `supervisor::bus::core::profiles::tests::a_profile_without_a_directory_falls_back_to_home` |
-| A request that names no profile is left to `pane.create` | `supervisor::bus::core::profiles::tests::no_profile_is_left_to_pane_create` |
+| The request's command and an existing directory win over the profile's, the profile's `[env]` stays and `TERM` is the server's | `profiles::request_fields_override_the_profile`, `provider::serve::tests::the_request_wins_and_the_profiles_environment_stays` |
+| Without a directory of its own a profile pane starts in the home directory, with the login shell | `provider::serve::tests::a_profile_without_a_directory_falls_back_to_home` |
+| A request that names no profile is left to `pane.create` | `provider::serve::tests::no_profile_is_left_to_pane_create` |
 | A profile is read on every create: an edit applies to the next pane only | `profiles::an_edited_profile_applies_to_the_next_pane_only` |
-| A profile with `[sandbox]` is refused where the server cannot enforce it, and its program never starts; the start path itself refuses a sandbox it does not apply | `profiles::a_sandboxed_profile_is_refused_where_it_cannot_be_enforced`, `supervisor::bus::core::profiles::tests::prepare_create_refuses_a_sandbox_it_cannot_enforce`, `supervisor::bus::core::panes::tests::the_start_path_refuses_a_sandbox_it_does_not_apply` |
+| A profile with `[sandbox]` is refused where the server cannot enforce it, and its program never starts; the start path itself refuses a sandbox it does not apply | `profiles::a_sandboxed_profile_is_refused_where_it_cannot_be_enforced`, `provider::serve::tests::prepare_create_refuses_a_sandbox_it_cannot_enforce`, `provider::serve::tests::the_start_path_refuses_a_sandbox_it_does_not_apply` |
 | `pane.profiles` lists the profiles sorted by name with their errors, skips other files, cuts long texts, answers in protobuf and JSON; `sandboxed` is said of an invalid profile with a `[sandbox]` table too | `profiles::profiles_are_listed_with_their_errors`, `profile::tests::the_listing_is_sorted_with_errors_and_skips_other_files`, `profile::tests::only_a_sandbox_table_counts_as_a_sandbox` |
 
 ## The bus SDKs — `sdk/deno`, `sdk/python`
@@ -1123,9 +1179,9 @@ made to act as (one that misbehaves, or holds a reply back), a fake broker; the 
 | Writes that wait for a stream socket to drain share one wait: no `close` or `drain` listener is left per write | `sdk/deno/test/bus_test.ts::backpressured_writes_add_no_listeners` |
 | A closed connection fails every pending call and stream `unavailable` and completes the closed signal; the latest `CredentialUpdate` is the credential; a `ConnectionError` and then the close keep both the error and the close code | `sdk/deno/test/bus_test.ts::a_closed_connection_ends_pending_calls`, `sdk/python/tests/test_bus.py::test_a_closed_connection_ends_pending_calls` |
 
-## Sandboxed panes on Linux (`sandbox-linux`) - `src/sandbox/`
+## Sandboxed panes on Linux (`sandbox-linux`) - `crates/tilr-panes/src/sandbox/`
 
-The sandbox below the bus: `src/sandbox/tests.rs` makes the restriction of a pane and,
+The sandbox below the bus: `crates/tilr-panes/src/sandbox/tests.rs` makes the restriction of a pane and,
 on Linux, starts real programs under it on a pty (`pty::spawn_with`, as the pane process
 does) and checks what they can and cannot do. Landlock ABI 4 or later is required. Over
 the bus, `tests/sandbox.rs` creates panes from sandboxed profiles on a real server and
@@ -1184,5 +1240,5 @@ reads what their programs did from a FIFO in a granted directory (helpers:
 | A sandbox that cannot be installed (failpoint `sandbox-apply`) is `bad_request` `create pane: sandbox: …`; the program does not run, no pane is listed | `sandbox::a_sandbox_that_cannot_be_applied_starts_nothing` |
 | Raw mode, job control (Ctrl+Z, `jobs`, `fg`, Ctrl+C) and `pane.command_finished` work in a sandboxed pane, on `pane.output` | `sandbox::raw_mode_and_job_control_work_in_a_sandboxed_pane` |
 | `less` pages a file and `vi` edits one in a sandboxed pane, on `pane.output` | `sandbox::a_pager_and_an_editor_work_in_a_sandboxed_pane` |
-| A sandboxed profile's `[env]` goes in the request only, not into the pane process's environment; an unsandboxed one's goes there | `supervisor::bus::core::panes::tests::a_sandboxed_profiles_env_stays_out_of_the_pane_process` |
+| A sandboxed profile's `[env]` goes in the request only, not into the pane process's environment; an unsandboxed one's goes there | `provider::serve::tests::a_sandboxed_profiles_env_stays_out_of_the_pane_process` |
 | A sandboxed pane's directory and request go when the pane is closed; those of a pane killed with its server go when the server starts again | `sandbox::a_sandboxed_panes_leftovers_are_removed` |

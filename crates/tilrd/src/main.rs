@@ -5,29 +5,27 @@ mod cloud;
 mod config;
 mod durable;
 mod exec;
-mod fail;
 mod files;
 mod host;
 mod identity;
-mod link;
 mod local;
 mod metrics;
 mod notify;
 mod outbox;
-mod pane;
-mod profile;
 mod ps;
-mod pty;
-mod reload;
 mod reload_request;
-mod sandbox;
-mod shell;
 mod socks;
 mod supervisor;
 mod test_owner;
-mod time;
-mod title;
 mod update;
+
+// The pane process, launch profiles and the pane sandbox (crate tilr-panes) and
+// what the server shares with them (tilrd-common), under the paths the server uses.
+#[cfg(feature = "panes")]
+use tilr_panes::{pane, profile, sandbox, shell};
+pub use tilrd_common::exe;
+use tilrd_common::pane_env;
+use tilrd_common::{fail, reload, time};
 
 /// The bus broker, declared in `supervisor` (see `bus/mod.rs`).
 use supervisor::bus;
@@ -35,7 +33,6 @@ use supervisor::bus;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
@@ -94,7 +91,7 @@ struct Cli {
     /// The configuration file, see config.rs. Default:
     /// $XDG_CONFIG_HOME/tilr/server.toml (~/.config/tilr/server.toml), which
     /// may be missing; a file named here must exist.
-    #[arg(long, env = "TILR_CONFIG")]
+    #[arg(long, env = config::CONFIG_ENV)]
     config: Option<PathBuf>,
 
     /// Let anyone who can reach the server use it, without the access token.
@@ -156,8 +153,14 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Internal: per-pane process started by the supervisor.
+    #[cfg(feature = "panes")]
     #[command(hide = true)]
     Pane(pane::Args),
+    /// Internal: the pane provider, an instance of the bus (`bus.toml`) that
+    /// holds the namespace `pane` and runs the pane processes.
+    #[cfg(feature = "panes")]
+    #[command(hide = true)]
+    Panes,
     /// Internal: print the versions of the reload state this executable
     /// reads. A running server asks before reloading into it. Kept for the
     /// Tilr app; see the daemon-lifecycle spec.
@@ -246,19 +249,15 @@ enum CloudCommand {
     Status,
 }
 
-/// Path this process was started from. Asked once at startup: on Linux the
-/// answer goes stale as soon as the file is replaced, which is exactly when
-/// a reload needs it.
-pub fn exe() -> &'static Path {
-    static EXE: OnceLock<PathBuf> = OnceLock::new();
-    EXE.get_or_init(|| std::env::current_exe().expect("locate own executable"))
-}
-
 fn main() -> anyhow::Result<ExitCode> {
     #[cfg(feature = "failpoints")]
     {
         if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("state-formats")) {
-            fail::point("state-formats-before-startup")?;
+            // The child of the pane provider's check has a point of its own.
+            match std::env::var(fail::SCOPE_ENV) {
+                Ok(scope) => fail::point(&format!("{scope}-state-formats-before-startup"))?,
+                Err(_) => fail::point("state-formats-before-startup")?,
+            }
         }
         fail::state_formats_started()?;
     }
@@ -308,7 +307,13 @@ fn main() -> anyhow::Result<ExitCode> {
 
     let cli = Cli::parse();
     match cli.command {
+        #[cfg(feature = "panes")]
         Some(Command::Pane(args)) => pane::run(args)?,
+        #[cfg(feature = "panes")]
+        Some(Command::Panes) => {
+            pane_provider_dirs(cli.config.as_deref())?;
+            tilr_panes::provider::run()?
+        }
         Some(Command::Reload) => reload_request::request(exe)?,
         Some(Command::StateFormats) => print!("{}", reload::formats()),
         Some(Command::Ps {
@@ -387,16 +392,23 @@ fn server_options(cli: Cli) -> anyhow::Result<supervisor::Options> {
         lock_fd: cli.lock_fd,
     });
     let config = config::load(cli.config.as_deref())?;
-    let allow_origins = config::allow_origins(cli.allow_origins, &config);
-    if let Some(dir) = config::profiles_dir(cli.config.as_deref(), &config)? {
-        profile::set_dir(dir);
+    if let Some(file) = cli.config.as_deref() {
+        config::set_server_file(file);
     }
-    sandbox::set_server_dirs(cli.config.as_deref(), profile::dir());
+    let allow_origins = config::allow_origins(cli.allow_origins, &config);
+    #[cfg(feature = "panes")]
+    {
+        if let Some(dir) = config::profiles_dir(cli.config.as_deref(), &config)? {
+            profile::set_dir(dir);
+        }
+        sandbox::set_server_dirs(cli.config.as_deref(), profile::dir());
+    }
     Ok(supervisor::Options {
         listen,
         local,
         allow_origins,
         update_channel: config.update_channel,
+        config_path: cli.config.map(std::path::absolute).transpose()?,
         clipboard: (!cli.no_clipboard).then(|| clipboard::Limits {
             max_bytes: cli.clipboard_max,
             ttl: (cli.clipboard_ttl > 0).then(|| Duration::from_secs(cli.clipboard_ttl)),
@@ -409,6 +421,18 @@ fn server_options(cli: Cli) -> anyhow::Result<supervisor::Options> {
         agent: config::agent(cli.no_agent, &config),
         exec: config::exec(cli.no_exec, &config),
     })
+}
+
+#[cfg(feature = "panes")]
+/// Where the pane provider finds the profiles and puts what its sandboxes need:
+/// where the server would, from the same configuration file.
+fn pane_provider_dirs(config_file: Option<&Path>) -> anyhow::Result<()> {
+    let config = config::load(config_file)?;
+    if let Some(dir) = config::profiles_dir(config_file, &config)? {
+        profile::set_dir(dir);
+    }
+    sandbox::set_server_dirs(config_file, profile::dir());
+    Ok(())
 }
 
 /// The check child of a reload (see [`reload`]): take the command line and
@@ -425,8 +449,13 @@ fn check_resume(state: &Path) -> anyhow::Result<()> {
     })?;
     match cli.command {
         None => supervisor::check(&server_options(cli)?, state),
+        #[cfg(feature = "panes")]
         Some(Command::Pane(args)) => pane::check(&args, state),
-        Some(_) => anyhow::bail!("not the command line of a server or a pane process"),
+        #[cfg(feature = "panes")]
+        Some(Command::Panes) => tilr_panes::provider::check(state),
+        Some(_) => {
+            anyhow::bail!("not the command line of a server, a pane process or the pane provider")
+        }
     }
 }
 

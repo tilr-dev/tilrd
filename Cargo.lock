@@ -1924,10 +1924,34 @@ dependencies = [
  "regex",
  "serde_json",
  "sha2",
+ "tilr-bus",
  "tilr-proto",
  "tilr-websocket",
  "tokio",
  "tokio-tungstenite",
+ "uuid",
+]
+
+[[package]]
+name = "tilr-panes"
+version = "0.2.1"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "clap",
+ "landlock",
+ "libc",
+ "prost",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tilr-bus",
+ "tilr-proto",
+ "tilr-screen",
+ "tilrd-common",
+ "tokio",
+ "toml",
+ "tracing",
  "uuid",
 ]
 
@@ -1979,7 +2003,6 @@ dependencies = [
  "flate2",
  "futures-util",
  "getrandom 0.4.3",
- "landlock",
  "libc",
  "notify",
  "prost",
@@ -1989,9 +2012,11 @@ dependencies = [
  "sha2",
  "tar",
  "tilr-bus",
+ "tilr-panes",
  "tilr-proto",
  "tilr-screen",
  "tilr-websocket",
+ "tilrd-common",
  "tokio",
  "tokio-tungstenite",
  "toml",
@@ -2000,6 +2025,23 @@ dependencies = [
  "ureq",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "tilrd-common"
+version = "0.2.1"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "bytes",
+ "libc",
+ "prost",
+ "serde_json",
+ "tilr-bus",
+ "tilr-proto",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

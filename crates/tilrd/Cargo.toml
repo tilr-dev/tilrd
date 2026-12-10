@@ -12,8 +12,12 @@ keywords = ["terminal", "server", "websocket", "pty", "tilr"]
 categories = ["command-line-utilities", "network-programming"]
 
 [features]
-# Fault injection for the tests, see src/fail.rs.
-failpoints = []
+default = ["panes"]
+# The pane provider (`tilrd panes`, the built-in instance `panes`) and the pane
+# process (`tilrd pane`): without it the server serves no panes of its own.
+panes = ["dep:tilr-panes"]
+# Fault injection for the tests, see tilrd-common's fail.rs.
+failpoints = ["tilrd-common/failpoints", "tilr-panes?/failpoints"]
 
 [dependencies]
 tilr-websocket.workspace = true
@@ -21,6 +25,9 @@ tilr-proto.workspace = true
 # `attenuate`: `Credential::attenuate`, which the bus tests use.
 tilr-bus = { path = "../tilr-bus", features = ["attenuate"] }
 tilr-screen.workspace = true
+tilrd-common = { path = "../tilrd-common" }
+# The pane provider, the pane process, profiles and the pane sandbox (feature `panes`).
+tilr-panes = { path = "../tilr-panes", optional = true }
 anyhow.workspace = true
 # Bus rights (design R1): exact version, without PEM and full regex. 7.0.0-rc.1, not 6.0.0:
 # 6.0.0 pins ed25519-dalek 2 and with it curve25519-dalek 4 (RUSTSEC-2026-0620, fixed in
@@ -53,10 +60,6 @@ uuid = { version = "1", features = ["v4"] }
 # The root key's text is wiped from memory (already in the tree through biscuit-auth's ed25519-dalek).
 zeroize = "1.9"
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# The pane sandbox (src/sandbox/linux.rs): Landlock rulesets. The seccomp filter is
-# assembled by hand on libc's definitions.
-landlock = "0.4.7"
-
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
+tilr-panes = { path = "../tilr-panes", features = ["test-support"] }

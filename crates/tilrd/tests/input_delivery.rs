@@ -210,6 +210,120 @@ async fn a_pending_hello_is_superseded_before_the_pane_answers() {
     assert_eq!(new.list_panes().await.len(), 1);
 }
 
+// @spec protocol/messages-after-hello-are-processed-in-order
+#[tokio::test]
+async fn pipelined_requests_wait_for_each_hello_ack() {
+    let server = server();
+    let pauses = PauseController::bind(&server.dir);
+    let mut owner = Client::connect(&server).await;
+    let pane = owner.open_pane().await;
+    let point = format!("input-before-probe:{pane}");
+    let mut client = Client::connect_silent(&server).await;
+    client.client_id = "pipelined".into();
+
+    // Exercise both the first Hello and a repeated Hello on this connection.
+    for first_nonce in [42, 44] {
+        pause(&server, &point);
+        client.hello_as(PROTOCOL_VERSION).await;
+        let held = pauses.wait(&point).await;
+        client.ping(first_nonce).await;
+        client.ping(first_nonce + 1).await;
+
+        // The WebSocket's automatic Pong proves its reader has queued both
+        // preceding binary frames on the supervisor event channel. A probe
+        // reply sent after release therefore cannot overtake either request.
+        let mark = Bytes::from_static(b"pipelined requests received");
+        client.ws.send(Message::Ping(mark.clone())).await.unwrap();
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                match client.ws.next().await {
+                    Some(Ok(Message::Pong(payload))) if payload == mark => break,
+                    Some(Ok(Message::Binary(packet))) => {
+                        let reply = tilr_proto::decode::<ServerMessage>(&packet).unwrap().msg;
+                        assert!(
+                            !matches!(
+                                reply,
+                                Some(
+                                    server_message::Msg::HelloAck(_)
+                                        | server_message::Msg::Pong(_)
+                                        | server_message::Msg::Error(_)
+                                )
+                            ),
+                            "unexpected reply while the probe is held: {reply:?}"
+                        );
+                    }
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    other => panic!("expected WebSocket Pong, got {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("WebSocket did not acknowledge the pipelined requests");
+        clear(&server);
+        held.release().await;
+
+        let reply = client.next().await;
+        assert!(
+            matches!(
+                reply,
+                Some(server_message::Msg::HelloAck(ref ack))
+                    if ack.applied_input.iter().any(|entry| entry.pane_id == pane.to_string())
+            ),
+            "expected HelloAck from the held probe, got {reply:?}"
+        );
+        for nonce in [first_nonce, first_nonce + 1] {
+            let reply = client.next().await;
+            assert!(
+                matches!(reply, Some(server_message::Msg::Pong(ref pong)) if pong.nonce == nonce),
+                "expected Pong {nonce}, got {reply:?}"
+            );
+        }
+    }
+}
+
+// @spec protocol/messages-after-hello-are-processed-in-order
+#[tokio::test]
+async fn pipelined_requests_are_bounded_while_hello_waits() {
+    let server = server();
+    let pauses = PauseController::bind(&server.dir);
+    let mut owner = Client::connect(&server).await;
+    let pane = owner.open_pane().await;
+    let point = format!("input-before-probe:{pane}");
+    pause(&server, &point);
+
+    let mut client = Client::connect_silent(&server).await;
+    client.client_id = "pipelined".into();
+    client.hello_as(PROTOCOL_VERSION).await;
+    let held = pauses.wait(&point).await;
+    for nonce in 0..128 {
+        client.ping(nonce).await;
+    }
+
+    // Unknown field 99 is ignored even with a full queue. The malformed
+    // packet still gets its own error and leaves the connection open.
+    for packet in [
+        Bytes::from_static(&[0, 0x9a, 0x06, 0x00]),
+        Bytes::from_static(&[9]),
+    ] {
+        client.ws.send(Message::Binary(packet)).await.unwrap();
+    }
+    assert!(client.error().await.starts_with("bad packet: "));
+    client.ping(128).await;
+
+    let reply = client.next().await;
+    assert!(
+        matches!(
+            reply,
+            Some(server_message::Msg::Error(ref error))
+                if error.message == "too much data before HelloAck"
+        ),
+        "expected the pending Hello queue refusal, got {reply:?}"
+    );
+    assert!(client.next().await.is_none());
+    clear(&server);
+    held.release().await;
+}
+
 // @spec protocol/hello-input-probes-are-bounded
 #[tokio::test]
 async fn a_stuck_pane_does_not_block_other_panes_hello() {
@@ -541,8 +655,10 @@ async fn a_numbered_resize_updates_the_pane_list_while_pty_input_waits() {
     resize.seq = hello.seq_base + 1;
     let resize = queue.push(resize).unwrap();
     send(&mut client, &resize).await;
-    // The frame proves Resize was applied. Size notifications are flushed
-    // before frames on the same pane-to-supervisor stream.
+    // The frame proves Resize was applied. The PaneList of the new size comes
+    // before the first frame of that size: the pane tells its size before its
+    // frames, and the forwarding holds a frame of a new size until the core
+    // pushed the list (`a_resized_panes_frame_comes_after_the_pane_list_with_its_size`).
     let mut pushed_size = None;
     client
         .wait_for(|msg| {
@@ -569,7 +685,12 @@ async fn a_numbered_resize_updates_the_pane_list_while_pty_input_waits() {
     let info = client.list_panes().await;
     assert_eq!((info[0].cols, info[0].rows), (120, 40));
     drop(client);
-    let (mut client, hello) = identify(&server).await;
+    // Back, the client replays what it holds, as clients SHALL (protocol
+    // "Input is acknowledged after application", client-liveness: "reconcile
+    // HelloAck counters and replay in order"): the acknowledgement answers the
+    // replayed input, which waits behind the original pending bytes ("Pending
+    // duplicate"). The bus answers a call only to the connection that made it.
+    let (mut client, hello) = resume(&server, &mut queue).await;
     assert_eq!(
         hello
             .applied_input
@@ -581,6 +702,221 @@ async fn a_numbered_resize_updates_the_pane_list_while_pty_input_waits() {
     );
     release_activity_fifo(&mut release);
     ack(&mut client, pane, 2).await;
+}
+
+/// The core's `PaneList` comes by its watch of the pane events, the frames by
+/// the client's stream: when the list is late (`forward-pane-changed`), the
+/// frame of the new size still comes after it.
+// @spec panes/applied-resize-dimensions-precede-delayed-input-acknowledgement
+#[tokio::test]
+async fn a_resized_panes_frame_comes_after_the_pane_list_with_its_size() {
+    let server = server();
+    let mut client = Client::connect(&server).await;
+    let pane_id = client.open_pane().await;
+    client
+        .type_line(pane_id, "printf 'settled-%s\\n' here")
+        .await;
+    client.wait_screen("settled-here").await;
+    std::fs::write(
+        server.dir.join("failpoints"),
+        "forward-pane-changed=sleep:300",
+    )
+    .unwrap();
+    client
+        .send(Msg::Resize(Resize {
+            pane_id: pane_id.to_string(),
+            cols: 120,
+            rows: 40,
+            ..Default::default()
+        }))
+        .await;
+    let mut listed = false;
+    client
+        .wait_for(|msg| match msg {
+            server_message::Msg::PaneList(list) => {
+                listed |= list.panes.iter().any(|pane| {
+                    pane.pane_id == pane_id.to_string() && (pane.cols, pane.rows) == (120, 40)
+                });
+                None
+            }
+            server_message::Msg::Frame(frame) if (frame.cols, frame.rows) == (120, 40) => Some(()),
+            _ => None,
+        })
+        .await;
+    assert!(listed, "the frame of the new size came before the PaneList");
+}
+
+/// A resize to `size`, not numbered.
+fn resize_to(pane_id: PaneId, (cols, rows): (u32, u32)) -> Msg {
+    Msg::Resize(Resize {
+        pane_id: pane_id.to_string(),
+        cols,
+        rows,
+        ..Default::default()
+    })
+}
+
+/// Read until a `PaneList` lists `pane_id` at `size`.
+async fn wait_listed(client: &mut Client, pane_id: PaneId, size: (u32, u32)) {
+    client
+        .wait_for(|msg| match msg {
+            server_message::Msg::PaneList(list)
+                if list.panes.iter().any(|pane| {
+                    pane.pane_id == pane_id.to_string() && (pane.cols, pane.rows) == size
+                }) =>
+            {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+}
+
+/// Read until a frame of `size`.
+async fn wait_frame_of(client: &mut Client, size: (u32, u32)) {
+    client
+        .wait_for(|msg| match msg {
+            server_message::Msg::Frame(frame) if (frame.cols, frame.rows) == size => Some(()),
+            _ => None,
+        })
+        .await;
+}
+
+/// A pane dragged through sizes B, C and D while its frame of B is late
+/// (`forward-frame-resized`): the core's list says D, ahead of that frame,
+/// which goes at once rather than wait for a list of another size than D.
+// @spec panes/applied-resize-dimensions-precede-delayed-input-acknowledgement
+#[tokio::test]
+async fn a_resized_panes_frame_does_not_wait_for_a_pane_list_ahead_of_it() {
+    let server = server();
+    let pauses = PauseController::bind(&server.dir);
+    let mut client = Client::connect(&server).await;
+    let pane_id = client.open_pane().await;
+    client
+        .type_line(pane_id, "printf 'settled-%s\\n' here")
+        .await;
+    client.wait_screen("settled-here").await;
+    std::fs::write(server.dir.join("failpoints"), "forward-frame-resized=pause").unwrap();
+    client.send(resize_to(pane_id, (90, 28))).await;
+    let late = pauses.wait("forward-frame-resized").await;
+    clear(&server);
+    client.send(resize_to(pane_id, (110, 35))).await;
+    client.send(resize_to(pane_id, (120, 40))).await;
+    wait_listed(&mut client, pane_id, (120, 40)).await;
+    // The server is past pushing that list (the pong comes after it).
+    client.ping(41).await;
+    client
+        .wait_for(|msg| match msg {
+            server_message::Msg::Pong(pong) if pong.nonce == 41 => Some(()),
+            _ => None,
+        })
+        .await;
+    late.release().await;
+    wait_frame_of(&mut client, (120, 40)).await;
+    assert!(
+        !server.logged("no PaneList with the new size"),
+        "a frame waited for a PaneList ahead of it"
+    );
+}
+
+/// A pane resized to B and back to A before the core listed it at B (its
+/// watch of the panes late, `forward-pane-changed`): the late frame of B
+/// waits only for the core's next `pane.list`, which lists A, not for a list
+/// of another size than A.
+// @spec panes/applied-resize-dimensions-precede-delayed-input-acknowledgement
+#[tokio::test]
+async fn a_resized_panes_frame_does_not_wait_for_a_size_the_pane_left() {
+    let server = server();
+    let pauses = PauseController::bind(&server.dir);
+    let mut client = Client::connect(&server).await;
+    let pane_id = client.open_pane().await;
+    client
+        .type_line(pane_id, "printf 'settled-%s\\n' here")
+        .await;
+    client.wait_screen("settled-here").await;
+    let listed = client.list_panes().await;
+    let back = (listed[0].cols, listed[0].rows);
+    std::fs::write(
+        server.dir.join("failpoints"),
+        "forward-frame-resized=pause;forward-pane-changed=pause",
+    )
+    .unwrap();
+    client.send(resize_to(pane_id, (90, 28))).await;
+    let names = ["forward-frame-resized", "forward-pane-changed"];
+    let (first, one) = pauses.wait_any(&names).await;
+    let (second, other) = pauses.wait_any(&names).await;
+    assert_ne!(first, second);
+    let (frame, watch) = if first == names[0] {
+        (one, other)
+    } else {
+        (other, one)
+    };
+    clear(&server);
+    // Back at A before the core lists B: the pane provider lists A (its
+    // `InputAck` would come by the paused stream).
+    client.send(resize_to(pane_id, back)).await;
+    while client
+        .list_panes()
+        .await
+        .iter()
+        .all(|pane| (pane.cols, pane.rows) != back)
+    {}
+    frame.release().await;
+    watch.release().await;
+    wait_frame_of(&mut client, (90, 28)).await;
+    wait_frame_of(&mut client, back).await;
+    assert!(
+        !server.logged("no PaneList with the new size"),
+        "a frame waited for a list of a size the pane left"
+    );
+}
+
+// @spec protocol/anonymous-resize-updates-pane-size-without-an-input-acknowledgement
+#[tokio::test]
+async fn anonymous_unnumbered_resize_updates_the_pane_list_without_input_ack() {
+    let server = server();
+    let mut client = Client::connect(&server).await;
+    assert!(client.client_id.is_empty());
+    let pane_id = client.open_pane().await.to_string();
+    client
+        .send(Msg::Resize(Resize {
+            pane_id: pane_id.clone(),
+            cols: 120,
+            rows: 40,
+            ..Default::default()
+        }))
+        .await;
+
+    let mut resized_pane_list = false;
+    client
+        .wait_for(|msg| match msg {
+            server_message::Msg::PaneList(list) => {
+                resized_pane_list |= list
+                    .panes
+                    .iter()
+                    .any(|pane| pane.pane_id == pane_id && (pane.cols, pane.rows) == (120, 40));
+                None
+            }
+            server_message::Msg::Frame(frame)
+                if frame.pane_id == pane_id && (frame.cols, frame.rows) == (120, 40) =>
+            {
+                Some(())
+            }
+            server_message::Msg::InputAck(ack) => {
+                panic!("unexpected input acknowledgement: {ack:?}")
+            }
+            _ => None,
+        })
+        .await;
+    assert!(resized_pane_list);
+    // The pane flushes resize notifications before frames, so the resized frame
+    // proves the supervisor has processed the resize notification before the ping.
+    let (errors, acknowledgements) = delivery_responses(&mut client).await;
+    assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+    assert!(
+        acknowledgements.is_empty(),
+        "unexpected input acknowledgements: {acknowledgements:?}"
+    );
 }
 
 #[tokio::test]

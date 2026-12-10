@@ -172,6 +172,25 @@ impl PauseController {
         .await
         .unwrap_or_else(|_| panic!("did not reach pause {name}"))
     }
+
+    /// The next paused point, whichever of `names` it is, with its name.
+    pub async fn wait_any(&self, names: &[&str]) -> (String, PausedPoint) {
+        use tokio::io::AsyncBufReadExt;
+        tokio::time::timeout(TIMEOUT, async {
+            let (socket, _) = self.0.accept().await.unwrap();
+            let mut socket = tokio::io::BufReader::new(socket);
+            let mut reached = String::new();
+            socket.read_line(&mut reached).await.unwrap();
+            let reached = reached.trim_end().to_owned();
+            assert!(
+                names.contains(&reached.as_str()),
+                "unexpected paused point {reached}"
+            );
+            (reached, PausedPoint(socket.into_inner()))
+        })
+        .await
+        .unwrap_or_else(|_| panic!("did not reach a pause of {names:?}"))
+    }
 }
 
 /// One paused invocation. Dropping it without release fails the point.
@@ -352,7 +371,7 @@ impl Server {
     }
 
     /// Start a server in which things go wrong where `failpoints` says, see
-    /// `src/fail.rs`. It hands them on to what it reloads into.
+    /// `tilrd-common/src/fail.rs`. It hands them on to what it reloads into.
     pub fn start_failing(dir: PathBuf, exe: &Path, args: &[&str], failpoints: &str) -> Self {
         Self::start_full(dir, exe, args, failpoints, &[])
     }
@@ -370,7 +389,18 @@ impl Server {
         failpoints: &str,
         env: &[(&str, &str)],
     ) -> Self {
-        let mut command = Command::new(exe);
+        Self::start_command(Command::new(exe), dir, args, failpoints, env)
+    }
+
+    /// Start a server from `command`, e.g. one whose program is a path
+    /// relative to its own working directory.
+    pub fn start_command(
+        mut command: Command,
+        dir: PathBuf,
+        args: &[&str],
+        failpoints: &str,
+        env: &[(&str, &str)],
+    ) -> Self {
         command.args(["--listen", "127.0.0.1:0"]).args(args);
         Self::environment(&mut command, &dir, failpoints);
         command.envs(env.iter().copied());
@@ -501,6 +531,16 @@ impl Server {
         .unwrap_or_else(|_| panic!("successor did not start\n{}", log_text(&self.log)));
         #[cfg(not(feature = "failpoints"))]
         let _ = after;
+    }
+
+    /// Wait up to [`TIMEOUT`] for the panes to have resumed after a reload,
+    /// `count` of them ([`says_panes_resumed`]).
+    pub async fn wait_panes_resumed(&self, count: usize) {
+        let what = format!("not logged within {TIMEOUT:?}: {count} pane(s) resumed after a reload");
+        self.wait_log(&what, |log| {
+            log.iter().any(|line| says_panes_resumed(line, count))
+        })
+        .await;
     }
 
     /// Wait up to [`TIMEOUT`] for the server to log a line with `needle`.
@@ -1347,16 +1387,34 @@ impl Client {
     }
 }
 
-/// Whether a process with this pid is running. A zombie, which has exited
-/// and only waits to be reaped, does not count.
+/// Whether a process with this PID is running. Zombies count as exited.
+#[track_caller]
 pub fn process_alive(pid: u32) -> bool {
-    let state = Command::new("ps")
+    let output = Command::new("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
-        .stderr(Stdio::null())
-        .output()
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .unwrap_or_default();
-    !state.is_empty() && !state.starts_with('Z')
+        .output();
+    process_alive_from_ps(pid, output)
+}
+
+#[track_caller]
+pub fn process_alive_from_ps(pid: u32, output: std::io::Result<std::process::Output>) -> bool {
+    let output = output.unwrap_or_else(|error| panic!("could not run ps for PID {pid}: {error}"));
+    let state = String::from_utf8_lossy(&output.stdout);
+    let state = state.trim();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let status = output.status;
+
+    // With the header suppressed, procps and macOS ps return 1 with no output
+    // for an unmatched PID. macOS ps can report a failed sysctl on stderr and exit 0.
+    if status.code() == Some(1) && state.is_empty() && output.stderr.is_empty() {
+        return false;
+    }
+    assert!(
+        status.success() && output.stderr.is_empty() && !state.is_empty(),
+        "ps for PID {pid} failed ({status}): stdout={state:?}, stderr={:?}",
+        stderr.trim(),
+    );
+    !state.starts_with('Z')
 }
 
 /// The command line of a process, as `ps` shows it.
@@ -1455,6 +1513,14 @@ pub async fn eventually_within(what: &str, within: Duration, mut condition: impl
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("did not happen within {within:?}: {what}");
+}
+
+/// Whether a line of the server's log says that `count` panes resumed after a
+/// reload: the pane provider (`tilrd panes`) says so as it takes them over.
+pub fn says_panes_resumed(line: &str, count: usize) -> bool {
+    line.contains(&format!(
+        "pane provider took over {count} pane(s) after a reload"
+    ))
 }
 
 /// Ask the server to reload and connect again once it has.

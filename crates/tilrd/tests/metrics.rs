@@ -518,9 +518,10 @@ async fn a_scroll_is_credited_while_key_input_waits_for_the_pty() {
     frame_with_seq(&mut client, base + 2, |seq| seq == 0).await;
 }
 
-// The wait of an input is measured on the test's clock: the pane's own
-// time across a reload (a check run of the successor and an exec) is not
-// counted, so a real clock gives no bound the reload itself cannot break.
+// The wait of an input is measured on the test's clock, which moves a
+// second before the reload, a second while the reload is held between the
+// old pane process taking its state and the successor taking over (where
+// the successor check and the exec run), and a second after it.
 #[cfg(feature = "failpoints")]
 #[tokio::test]
 async fn the_last_input_and_input_still_waiting_survive_a_reload() {
@@ -529,9 +530,12 @@ async fn the_last_input_and_input_still_waiting_survive_a_reload() {
     let dir = Server::scratch_dir();
     let clock = dir.join("clock");
     set_test_time(&clock, START);
-    let server = Server::start_with_env(
+    let pauses = PauseController::bind(&dir);
+    let server = Server::start_full(
         dir,
+        std::path::Path::new(env!("CARGO_BIN_EXE_tilrd")),
         &[],
+        "pane-reload-after-snapshot=pause",
         &[("TILR_TEST_TIME_FILE", clock.to_str().unwrap())],
     );
     let (mut client, base) = connect_with_base(&server).await;
@@ -579,13 +583,17 @@ async fn the_last_input_and_input_still_waiting_survive_a_reload() {
     while !next_frame(&mut witness).await.full {}
     let _ = witness.ws.close(None).await;
 
-    // A second passes before the reload, and another after it: the clock
-    // is set once the input's has started, then once the successor has
-    // taken over the input (it does before it logs that it resumed).
+    // The clock is set once the input's has started, then while the old
+    // pane process is held after taking its state, then once the successor
+    // has taken over the input (it does before it logs that it resumed).
     set_test_time(&clock, START + SECOND);
-    let mut client = reload(&server, client).await;
-    server.wait_logged("resumed after reload pane=").await;
+    server.signal("-USR1");
+    let held = pauses.wait("pane-reload-after-snapshot").await;
     set_test_time(&clock, START + 2 * SECOND);
+    held.release().await;
+    let mut client = reconnect(&server, client).await;
+    server.wait_logged("resumed after reload pane=").await;
+    set_test_time(&clock, START + 3 * SECOND);
     let (mut other, other_base) = connect_with_base(&server).await;
     assert!(other_base > base, "ids go on after a reload");
     let _ = other.ws.close(None).await;
@@ -595,13 +603,14 @@ async fn the_last_input_and_input_still_waiting_survive_a_reload() {
     assert_eq!(redraw.last_input_seq, base + 1);
     release_activity_fifo(&mut release);
     let through = frame_with_seq(&mut client, base + 2, |seq| seq == base + 1).await;
-    // A clock that survives the reload counts both seconds; one restarted
-    // with the successor, only the second. Each reading also moves the
-    // clock on by a microsecond, which half a second leaves room for.
+    // A wait that survives the reload counts all three seconds; one that
+    // drops the held reload, two; one restarted with the successor, one.
+    // Each reading also moves the clock on by a microsecond, which half a
+    // second leaves room for.
     let waited = u64::from(through.timing.unwrap().input_us);
     assert!(
-        (2 * SECOND - SECOND / 2..2 * SECOND + SECOND / 2).contains(&waited),
-        "{waited} µs of the two seconds held"
+        (3 * SECOND - SECOND / 2..3 * SECOND + SECOND / 2).contains(&waited),
+        "{waited} µs of the three seconds held"
     );
 }
 

@@ -2,26 +2,13 @@
 //! machine and kept on disk, so it is the same after a restart. Clients get
 //! it in `HelloAck` and can tell one server from another by it.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use uuid::Uuid;
 
-/// Overrides where the server keeps what must outlive a restart.
-const STATE_DIR_ENV: &str = "TILR_STATE_DIR";
+pub use tilrd_common::paths::state_dir;
 const ID_FILE: &str = "server-id";
-
-/// Directory for what the server keeps between runs.
-pub fn state_dir() -> Option<PathBuf> {
-    let set = |name: &str| std::env::var_os(name).filter(|dir| !dir.is_empty());
-    if let Some(dir) = set(STATE_DIR_ENV) {
-        return Some(PathBuf::from(dir));
-    }
-    if let Some(dir) = set("XDG_STATE_HOME") {
-        return Some(Path::new(&dir).join("tilr"));
-    }
-    Some(std::env::home_dir()?.join(".local/state/tilr"))
-}
 
 /// Make the state directory (or another of the user's own) private to the
 /// user (0700): created if it is not there (its parents as usual), set to

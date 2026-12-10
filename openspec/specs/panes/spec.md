@@ -64,7 +64,7 @@ Every pane SHALL be named by a random UUID (v4) made when it is created, never r
 **ID**: panes-a-pane-without-a-command-runs-the-user-s-login-shell
 A pane whose `CreatePane.command` is empty SHALL run the user's shell from the password database, else `$SHELL` (if not empty), else `/bin/sh`, as a login shell: `argv[0]` is the shell's file name with a leading `-`.
 
-**Verified by**: `panes::a_pane_without_a_command_runs_the_users_login_shell` and unit tests `pty::tests::a_login_shell_is_started_under_its_name_with_a_dash`, `pty::tests::the_login_shell_comes_from_the_password_database_first` (crates/tilrd/src/pty.rs).
+**Verified by**: `panes::a_pane_without_a_command_runs_the_users_login_shell` and unit tests `pty::tests::a_login_shell_is_started_under_its_name_with_a_dash`, `pty::tests::the_login_shell_comes_from_the_password_database_first` (crates/tilr-panes/src/pty.rs).
 
 #### Scenario: Login shell name
 - **WHEN** a pane is created with no command and `case "$0" in "-${SHELL##*/}") true;; *) false;; esac` runs in it
@@ -115,6 +115,16 @@ The program in a pane SHALL get the server's environment with `TERM=xterm-256col
 #### Scenario: Server under a notify unit
 - **WHEN** the server runs with `NOTIFY_SOCKET`, `LISTEN_FDS` and `WATCHDOG_USEC` set and a pane runs `env`
 - **THEN** none of them is in the output
+
+### Requirement: A pane gets nothing of the pane provider's bus connection
+**ID**: panes-a-pane-gets-nothing-of-the-pane-provider-s-bus-connection
+A program in a pane SHALL get neither the pane provider's bus connection (no socket above descriptor 2) nor the variables the runner starts the provider with (`TILR_INSTANCE`, `TILR_PANES_ENV`, `TILR_BUS_FD`, `TILR_BUS_SOCK`, `TILR_BUS_TOKEN`); `TILR_CONFIG_DIR` SHALL be the server's own, if it has one. This SHALL hold after a reload of the server and after the provider's own reload.
+
+**Verified by**: `reload::a_program_in_a_pane_gets_neither_the_bus_connection_nor_its_variables`, `reload::a_pane_opened_after_the_providers_own_reload_gets_no_bus_connection` and `client::tests::the_bus_descriptor_taken_is_kept_from_child_processes` (`crates/tilr-bus/src/client.rs`).
+
+#### Scenario: A pane looks for the provider's connection
+- **WHEN** a pane, opened before or after a reload, runs `env` and lists `/dev/fd`
+- **THEN** none of those variables is set and no descriptor above 2 is a socket
 
 ### Requirement: The directory a pane starts in
 **ID**: panes-the-directory-a-pane-starts-in
@@ -182,7 +192,7 @@ The server SHALL push a `PaneList` with `request_id` 0 to every client that has 
 **ID**: panes-watching-a-pane
 `Subscribe` SHALL add the connection to the pane's viewers and be followed by a full frame (see `screen-frames`); a viewer SHALL get the pane's frames until it unsubscribes, the pane exits or the connection ends. `PaneInfo.viewers` SHALL count the subscribed connections and `viewed_by` list one `Viewer` per connection (see `client-liveness`). The first frame delivered after each `Subscribe` SHALL be full.
 
-**Verified by**: `reconnect::subscribing_again_sends_the_whole_screen_again`, `reconnect::a_client_back_on_a_new_connection_supersedes_its_old_one_at_once` and `supervisor::tests::a_subscriber_gets_full_before_delta_and_keeps_its_own_input_echo`.
+**Verified by**: `reconnect::subscribing_again_sends_the_whole_screen_again`, `reconnect::a_client_back_on_a_new_connection_supersedes_its_old_one_at_once` and `reconnect::a_test_controls_output_accept_subscribe_and_full_frame_on_reconnect` (the pane provider's `pane.output`, which the `tilr.v1` forwarding opens on `Subscribe`, starts with a full frame).
 
 #### Scenario: Subscribe while delta is in flight
 - **GIVEN** a pane with an existing viewer and an in-flight delta
@@ -354,7 +364,7 @@ When a pane runs the user's login shell, that shell is zsh, bash or fish, and th
 **ID**: panes-the-shell-wrappers-survive-another-server-starting
 The wrappers in `<runtime dir>/shell/` are shared by all servers of the user. A starting server SHALL write a wrapper only when its content differs, whole (through a temporary file of its own, renamed over it), and two servers starting at once MUST both succeed, so neither removes the wrappers the other's panes start through.
 
-**Verified by**: unit test `shell::tests::servers_starting_at_once_each_install_the_wrappers` (crates/tilrd/src/shell.rs).
+**Verified by**: unit test `shell::tests::servers_starting_at_once_each_install_the_wrappers` (crates/tilr-panes/src/shell.rs).
 
 #### Scenario: Servers starting at once
 - **WHEN** four installs of the wrappers run at once, 100 times each, with an older copy put back before each
@@ -364,7 +374,7 @@ The wrappers in `<runtime dir>/shell/` are shared by all servers of the user. A 
 **ID**: panes-the-pane-process-title-follows-the-pane
 After its start arguments, a pane process SHALL show ` [shell <shell pid> in <cwd>]`, or ` [shell <shell pid> in <cwd>: <command>]` while another process group is in the foreground of its pty (`<cwd>` is `PaneInfo.cwd`, `<command>` the group leader's command line, its process name when the command line cannot be read, or `?` when the leader is gone; at most 80 bytes). It SHALL update the title within a second of either changing and SHALL set it again after a reload.
 
-**Verified by**: `panes::the_pane_process_title_follows_the_directory_and_the_command`, `panes::the_pane_process_title_follows_exec_in_the_same_foreground_group` and `reload::the_pane_process_title_is_set_again_after_a_reload`; unit tests `title::tests::a_leader_that_is_gone_is_shown_as_a_placeholder` (Linux and macOS), `title::tests::a_zombie_leader_is_named_by_its_process` (Linux), and `title::tests::another_users_leader_is_named_by_its_process` (macOS), all in crates/tilrd/src/title.rs.
+**Verified by**: `panes::the_pane_process_title_follows_the_directory_and_the_command`, `panes::the_pane_process_title_follows_exec_in_the_same_foreground_group` and `reload::the_pane_process_title_is_set_again_after_a_reload`; unit tests `title::tests::a_leader_that_is_gone_is_shown_as_a_placeholder` (Linux and macOS), `title::tests::a_zombie_leader_is_named_by_its_process` (Linux), and `title::tests::another_users_leader_is_named_by_its_process` (macOS), all in crates/tilr-panes/src/title.rs.
 
 #### Scenario: cd in a pane
 - **WHEN** the shell in a pane runs `cd /tmp`
@@ -387,7 +397,7 @@ After its start arguments, a pane process SHALL show ` [shell <shell pid> in <cw
 **ID**: panes-a-title-that-does-not-fit-is-cut
 A title longer than the space the pane process has for it SHALL be cut at the end of that space; when no title can be set at all, the command line SHALL stay the start arguments and the server SHALL log `pane title: no room` once.
 
-**Verified by**: unit test `title::tests::a_title_is_cut_to_the_area` (crates/tilrd/src/title.rs).
+**Verified by**: unit test `title::tests::a_title_is_cut_to_the_area` (crates/tilr-panes/src/title.rs).
 
 #### Scenario: A very long directory
 - **WHEN** the shell enters a directory whose path is longer than the title space
@@ -410,7 +420,7 @@ Moving the environment to make room for the title SHALL preserve every environme
 
 ### Requirement: A bell in a pane is reported
 **ID**: panes-a-bell-in-a-pane-is-reported
-When a pane's program rings the bell (BEL in its output, outside an escape sequence), the server SHALL send `PaneActivity { pane_id, kind: BELL, at_ms }` to every greeted client, whether or not it watches the pane, and at most one per pane per second.
+When a pane's program rings the bell (BEL in its output, outside an escape sequence), the server SHALL send `PaneActivity { pane_id, kind: BELL, at_ms }` to every greeted client, whether or not it watches the pane, and at most one per pane per second. A pane's bells come in the order it rang them; no order with its frames is kept.
 
 **Verified by**: `panes::a_bell_in_an_unwatched_pane_is_reported`, `panes::bells_are_reported_once_a_second` and `panes::a_bel_ending_an_osc_is_not_reported`.
 
@@ -446,17 +456,25 @@ When the pty's foreground process group of a pane goes from another group back t
 
 ### Requirement: Applied resize dimensions precede delayed input acknowledgement
 **ID**: panes-applied-resize-dimensions-precede-delayed-input-acknowledgement
-When a numbered Resize is applied while earlier numbered input is still waiting to be fully written to the PTY, the server SHALL update the pane's listed dimensions and push a PaneList without waiting for the cumulative input acknowledgement. It SHALL keep that acknowledgement behind the earlier PTY input.
+When a numbered Resize is applied while earlier numbered input is still waiting to be fully written to the PTY, the server SHALL update the pane's listed dimensions and push a PaneList without waiting for the cumulative input acknowledgement, before the first frame of the new size. It SHALL keep that acknowledgement behind the earlier PTY input. A frame SHALL not wait for a list once the listed size moved on from the previous frame's.
 
-**Verified by**: `input_delivery::a_numbered_resize_updates_the_pane_list_while_pty_input_waits`.
+**Verified by**: `input_delivery::a_numbered_resize_updates_the_pane_list_while_pty_input_waits`, `input_delivery::a_resized_panes_frame_comes_after_the_pane_list_with_its_size`, `input_delivery::a_resized_panes_frame_does_not_wait_for_a_pane_list_ahead_of_it`, `input_delivery::a_resized_panes_frame_does_not_wait_for_a_size_the_pane_left`.
+
+#### Scenario: The list is ahead of a late frame
+- **WHEN** a pane is resized to B, C and D while its frame of B is late, and the server already listed D
+- **THEN** the frame of B goes at once, without waiting for another list
+
+#### Scenario: The pane went back before it was listed
+- **WHEN** a pane is resized to B and back to A before the server listed it at B
+- **THEN** the frame of B waits only for the server's next `pane.list`, which lists A
 
 #### Scenario: Earlier PTY input is blocked
 - **GIVEN** a pane program waiting on an external gate without reading its PTY
 - **AND** numbered raw input larger than the PTY's capacity is pending
 - **WHEN** a later numbered Resize is applied to 120 columns and 40 rows
-- **THEN** a pushed PaneList and ListPanes report 120 columns and 40 rows before the gate opens
+- **THEN** a pushed PaneList and ListPanes report 120 columns and 40 rows before the gate opens, the PaneList before the first frame of that size
 - **AND** reconnecting reports that neither the raw input nor the Resize has been cumulatively acknowledged
-- **AND** after the program reads the pending bytes, the Resize is cumulatively acknowledged
+- **AND** once the client replays them (as clients do) and the program reads the pending bytes, the Resize is cumulatively acknowledged
 
 ## Notes
 

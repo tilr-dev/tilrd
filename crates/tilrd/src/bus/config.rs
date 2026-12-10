@@ -20,11 +20,23 @@
 //! provide = ["ui.*"]
 //! [instances.deno-1.env]
 //! WORKERS = "2"
+//! [namespaces]                 # who alone provides and emits in a namespace
+//! ui = "deno-1"                # an instance's name, `token:<name>` or `owner`
 //! ```
 //!
+//! The built-in pane provider (change `panes-out-of-core`, D1 and D4): while the
+//! namespace `pane` is held by `panes`, the instance `panes` of the module
+//! `tilr-panes` (`tilrd panes`) is there without being written, with the rights it
+//! needs ([`builtin_panes_rights`]). `[instances.panes]` may name no module (then the
+//! built-in one and, without `[instances.panes.rights]`, its rights), so
+//! `[instances.panes] autostart = false` turns the panes off; `[modules.tilr-panes]`
+//! replaces the command.
+//!
 //! Strict: an unknown key, a wrong type, an instance naming no module, an empty
-//! command, a reserved or unusable instance name and a socket path over the platform
-//! limit are errors, reported with the file and the reason. A missing file is an empty
+//! command, a reserved or unusable instance name, a socket path over the platform
+//! limit, a `[namespaces]` key that is a namespace of the core or no namespace and a
+//! holder that names no participant are errors, reported with the file and the
+//! reason. A missing file is an empty
 //! configuration. [`diff`] says what a changed file means for the running instances.
 
 use std::collections::BTreeMap;
@@ -45,6 +57,51 @@ pub const DEFAULT_DRAIN_MS: u64 = 3_000;
 /// a reload or a shutdown of the server waiting without end.
 pub const MAX_DRAIN_MS: u64 = 30_000;
 
+/// The namespace of the panes.
+pub const PANE_NAMESPACE: &str = "pane";
+/// The built-in instance that serves the panes while it holds [`PANE_NAMESPACE`].
+pub const BUILTIN_PANES: &str = "panes";
+/// The module of [`BUILTIN_PANES`]: `tilrd panes`.
+pub const BUILTIN_PANES_MODULE: &str = "tilr-panes";
+/// Whether `pane` is held by [`BUILTIN_PANES`] when `[namespaces]` does not name it.
+const PANES_HOLD_PANE_BY_DEFAULT: bool = true;
+
+/// The rights of the built-in pane provider: provide and emit `pane.*`, provide
+/// `metrics.text`, ask `bus.authorize` and offer copies with `clipboard.offer`,
+/// and learn of ended connections (their input is forgotten).
+pub fn builtin_panes_rights() -> Rights {
+    let list = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+    Rights {
+        provide: list(&["pane.*", "metrics.text"]),
+        emit: list(&["pane.*"]),
+        call: list(&[
+            tilr_bus::methods::BUS_AUTHORIZE.name,
+            tilr_bus::methods::CLIPBOARD_OFFER.name,
+        ]),
+        subscribe: list(&[tilr_bus::methods::events::BUS_CONNECTION_ENDED]),
+        ..Rights::default()
+    }
+}
+
+fn builtin_panes_module() -> Module {
+    let mut command = vec![crate::exe().to_string_lossy().into_owned()];
+    // The configuration file the server was given, so that the provider reads the
+    // same profiles and protects the same files. An argument, not `TILR_CONFIG`:
+    // its own reload (an exec in place) keeps its arguments, and the panes do not
+    // get it in their environment. Without one it reads the default, as the
+    // server does.
+    if let Some(file) = crate::config::server_file() {
+        command.extend(["--config".to_owned(), file.to_string_lossy().into_owned()]);
+    }
+    command.push("panes".to_owned());
+    Module {
+        command,
+        // The home directory: the configuration directory need not exist.
+        cwd: Some("~".to_owned()),
+        env: BTreeMap::new(),
+    }
+}
+
 /// The longest `sun_path` of a Unix socket, the terminating NUL included.
 #[cfg(target_os = "macos")]
 pub const SOCKET_PATH_LIMIT: usize = 104;
@@ -59,6 +116,9 @@ pub struct BusConfig {
     pub drain_ms: u64,
     pub modules: BTreeMap<String, Module>,
     pub instances: BTreeMap<String, InstanceSpec>,
+    /// `[namespaces]`: the identity (`instance:<name>`, `token:<name>`, `owner`) that
+    /// alone provides and emits in each namespace named, by namespace.
+    pub namespaces: BTreeMap<String, String>,
 }
 
 impl Default for BusConfig {
@@ -68,6 +128,7 @@ impl Default for BusConfig {
             drain_ms: DEFAULT_DRAIN_MS,
             modules: BTreeMap::new(),
             instances: BTreeMap::new(),
+            namespaces: BTreeMap::new(),
         }
     }
 }
@@ -125,12 +186,15 @@ struct RawConfig {
     modules: BTreeMap<String, Module>,
     #[serde(default)]
     instances: BTreeMap<String, RawInstance>,
+    #[serde(default)]
+    namespaces: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawInstance {
-    module: String,
+    /// Only the built-in instance `panes` may leave it out.
+    module: Option<String>,
     #[serde(default)]
     connect: Connect,
     autostart: Option<bool>,
@@ -168,12 +232,17 @@ pub fn load(dir: &Path, runtime_dir: &Path) -> Result<BusConfig, ConfigError> {
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(BusConfig::default());
+            return Ok(empty(runtime_dir));
         }
         Err(err) => return Err(ConfigError(format!("{}: {err}", path.display()))),
     };
     parse(&text, runtime_dir)
         .map_err(|ConfigError(reason)| ConfigError(format!("{}: {reason}", path.display())))
+}
+
+/// What no `bus.toml` means: the built-in instances only.
+pub fn empty(runtime_dir: &Path) -> BusConfig {
+    parse("", runtime_dir).unwrap_or_default()
 }
 
 /// Parse and check the text of `bus.toml`.
@@ -192,6 +261,7 @@ pub fn parse(text: &str, runtime_dir: &Path) -> Result<BusConfig, ConfigError> {
         drain_ms: raw.drain_ms.unwrap_or(DEFAULT_DRAIN_MS),
         modules: raw.modules,
         instances: BTreeMap::new(),
+        namespaces: BTreeMap::new(),
     };
     if config.drain_ms > MAX_DRAIN_MS {
         return Err(ConfigError(format!(
@@ -209,6 +279,22 @@ pub fn parse(text: &str, runtime_dir: &Path) -> Result<BusConfig, ConfigError> {
             )));
         }
     }
+    for (namespace, holder) in raw.namespaces {
+        let identity = holder_identity(&namespace, &holder)?;
+        config.namespaces.insert(namespace, identity);
+    }
+    if PANES_HOLD_PANE_BY_DEFAULT && !config.namespaces.contains_key(PANE_NAMESPACE) {
+        config.namespaces.insert(
+            PANE_NAMESPACE.to_owned(),
+            format!("instance:{BUILTIN_PANES}"),
+        );
+    }
+    // A server built without the pane provider (feature `panes`) has no built-in
+    // instance: `pane` stays held by `panes`, whose calls are `unavailable`
+    // unless bus.toml names a module for it.
+    let builtin_panes = cfg!(feature = "panes")
+        && config.namespaces.get(PANE_NAMESPACE).map(String::as_str)
+            == Some(&format!("instance:{BUILTIN_PANES}"));
     for (name, instance) in raw.instances {
         check_name(&name)?;
         if instance.calls.is_some() {
@@ -216,10 +302,25 @@ pub fn parse(text: &str, runtime_dir: &Path) -> Result<BusConfig, ConfigError> {
                 "[instances.{name}] `calls` was replaced by `[instances.{name}.rights] call`"
             )));
         }
-        if !config.modules.contains_key(&instance.module) {
+        let builtin = builtin_panes && name == BUILTIN_PANES && instance.module.is_none();
+        let module = match instance.module {
+            Some(module) => module,
+            None if builtin => BUILTIN_PANES_MODULE.to_owned(),
+            None => {
+                return Err(ConfigError(format!(
+                    "[instances.{name}] names no module: say `module = \"<name>\"`"
+                )));
+            }
+        };
+        if builtin {
+            config
+                .modules
+                .entry(module.clone())
+                .or_insert_with(builtin_panes_module);
+        }
+        if !config.modules.contains_key(&module) {
             return Err(ConfigError(format!(
-                "[instances.{name}] module {:?} is not defined in [modules]",
-                instance.module
+                "[instances.{name}] module {module:?} is not defined in [modules]"
             )));
         }
         if instance.connect == Connect::Socket {
@@ -236,15 +337,63 @@ pub fn parse(text: &str, runtime_dir: &Path) -> Result<BusConfig, ConfigError> {
         config.instances.insert(
             name,
             InstanceSpec {
-                module: instance.module,
+                module,
                 connect: instance.connect,
                 autostart: instance.autostart.unwrap_or(true),
-                rights: instance.rights,
+                rights: if builtin && instance.rights == Rights::default() {
+                    builtin_panes_rights()
+                } else {
+                    instance.rights
+                },
                 env: instance.env,
             },
         );
     }
+    if builtin_panes && !config.instances.contains_key(BUILTIN_PANES) {
+        config
+            .modules
+            .entry(BUILTIN_PANES_MODULE.to_owned())
+            .or_insert_with(builtin_panes_module);
+        config.instances.insert(
+            BUILTIN_PANES.to_owned(),
+            InstanceSpec {
+                module: BUILTIN_PANES_MODULE.to_owned(),
+                connect: Connect::Fd,
+                autostart: true,
+                rights: builtin_panes_rights(),
+                env: BTreeMap::new(),
+            },
+        );
+    }
     Ok(config)
+}
+
+/// The identity a `[namespaces]` entry names as the holder of `namespace`: an
+/// instance's name (`instance:<name>`), `token:<name>` or `owner`. The namespace is
+/// one segment of a method name and not one of the core's.
+fn holder_identity(namespace: &str, holder: &str) -> Result<String, ConfigError> {
+    let bad = |why: String| Err(ConfigError(format!("[namespaces] {namespace}: {why}")));
+    if namespace.contains('.') || !tilr_bus::names::valid_subject(&format!("{namespace}.x")) {
+        return bad("not a namespace: letters a-z, digits, `_` and `-`".into());
+    }
+    if tilr_bus::names::is_reserved(namespace) {
+        return bad("a namespace of tilrd, which no participant holds".into());
+    }
+    if holder == "owner" {
+        return Ok(holder.to_owned());
+    }
+    if let Some(name) = holder.strip_prefix("token:") {
+        if name.is_empty() {
+            return bad("`token:` names no token".into());
+        }
+        return Ok(holder.to_owned());
+    }
+    if let Err(ConfigError(why)) = check_name(holder) {
+        return bad(format!(
+            "{holder:?} is not an instance's name, `token:<name>` or `owner` ({why})"
+        ));
+    }
+    Ok(format!("instance:{holder}"))
 }
 
 /// An instance's name is its identity (`instance:<name>`) and the name of its socket
@@ -303,6 +452,8 @@ pub struct Diff {
     pub changed: Vec<String>,
     /// In both, the same.
     pub kept: Vec<String>,
+    /// The namespaces whose holder changed (`[namespaces]`), sorted.
+    pub namespaces: Vec<String>,
 }
 
 /// Compare two configurations, instance by instance, in name order.
@@ -328,6 +479,13 @@ pub fn diff(old: &BusConfig, new: &BusConfig) -> Diff {
             diff.removed.push(name.clone());
         }
     }
+    let namespaces: std::collections::BTreeSet<&String> =
+        old.namespaces.keys().chain(new.namespaces.keys()).collect();
+    diff.namespaces = namespaces
+        .into_iter()
+        .filter(|namespace| old.namespaces.get(*namespace) != new.namespaces.get(*namespace))
+        .cloned()
+        .collect();
     diff
 }
 
@@ -361,7 +519,9 @@ mod tests {
         assert!(instance.autostart);
         assert_eq!(instance.rights.provide, ["test.*"]);
         assert_eq!(instance.env["A"], "1");
-        assert!(parse("", &runtime()).unwrap().instances.is_empty());
+        // Without a word of `[namespaces]`, the built-in pane provider alone.
+        let empty = parse("", &runtime()).unwrap();
+        assert_eq!(empty.instances.keys().collect::<Vec<_>>(), [BUILTIN_PANES]);
     }
 
     #[test]
@@ -427,6 +587,43 @@ mod tests {
     }
 
     #[test]
+    fn the_holder_panes_of_pane_is_the_built_in_pane_provider() {
+        let held = "[namespaces]\npane = \"panes\"\n";
+        let config = parse(held, &runtime()).unwrap();
+        let panes = &config.instances[BUILTIN_PANES];
+        assert_eq!(panes.module, BUILTIN_PANES_MODULE);
+        assert!(panes.autostart);
+        assert_eq!(panes.connect, Connect::Fd);
+        assert_eq!(panes.rights, builtin_panes_rights());
+        assert_eq!(
+            config.modules[BUILTIN_PANES_MODULE].command[1..],
+            ["panes".to_owned()]
+        );
+        // Turned off without naming a module; its rights stay the built-in ones.
+        let off = parse(
+            &format!("{held}[instances.panes]\nautostart = false\n"),
+            &runtime(),
+        )
+        .unwrap();
+        assert!(!off.instances[BUILTIN_PANES].autostart);
+        assert_eq!(off.instances[BUILTIN_PANES].rights, builtin_panes_rights());
+        // A command of one's own for the module.
+        let own = parse(
+            &format!("{held}[modules.tilr-panes]\ncommand = [\"my-panes\"]\n"),
+            &runtime(),
+        )
+        .unwrap();
+        assert_eq!(own.modules[BUILTIN_PANES_MODULE].command, ["my-panes"]);
+        // Held by another participant: no built-in instance, and none may leave
+        // its module out.
+        let other = parse("[namespaces]\npane = \"owner\"\n", &runtime()).unwrap();
+        assert!(!other.instances.contains_key(BUILTIN_PANES));
+        let reason =
+            refused("[namespaces]\npane = \"owner\"\n[instances.panes]\nautostart = false\n");
+        assert!(reason.contains("names no module"), "{reason}");
+    }
+
+    #[test]
     fn reserved_and_unusable_instance_names_are_refused() {
         for name in [
             "owner", "tilrd", "bus", "bus-1", "busy", "a/b", "-x", ".x", "a b",
@@ -441,6 +638,48 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_namespace_is_held_by_an_instance_a_token_or_the_owner() {
+        let config = parse(
+            "[namespaces]\npane = \"panes\"\nui = \"token:web\"\ndemo = \"owner\"\n",
+            &runtime(),
+        )
+        .unwrap();
+        assert_eq!(config.namespaces["pane"], "instance:panes");
+        assert_eq!(config.namespaces["ui"], "token:web");
+        assert_eq!(config.namespaces["demo"], "owner");
+        assert!(BusConfig::default().namespaces.is_empty());
+        for (entry, why) in [
+            ("bus = \"x\"", "a namespace of tilrd"),
+            ("clipboard = \"x\"", "a namespace of tilrd"),
+            ("\"a.b\" = \"x\"", "not a namespace"),
+            ("Pane = \"x\"", "not a namespace"),
+            ("pane = \"tilrd\"", "not an instance's name"),
+            ("pane = \"token:\"", "names no token"),
+            ("pane = \"a b\"", "not an instance's name"),
+            ("pane = 1", "string"),
+        ] {
+            let reason = refused(&format!("[namespaces]\n{entry}\n"));
+            assert!(reason.contains(why), "{entry}: {reason}");
+        }
+    }
+
+    #[test]
+    fn a_changed_holder_is_in_the_diff() {
+        let old = parse("[namespaces]\npane = \"a\"\nui = \"owner\"\n", &runtime()).unwrap();
+        let new = parse(
+            "[namespaces]\npane = \"b\"\nui = \"owner\"\nx = \"c\"\n",
+            &runtime(),
+        )
+        .unwrap();
+        assert_eq!(diff(&old, &new).namespaces, ["pane", "x"]);
+        assert_eq!(
+            diff(&new, &BusConfig::default()).namespaces,
+            ["pane", "ui", "x"]
+        );
+        assert!(diff(&new, &new).namespaces.is_empty());
     }
 
     #[test]
@@ -481,8 +720,8 @@ mod tests {
         assert_eq!(diff.added, ["e"]);
         assert_eq!(diff.removed, ["c"]);
         assert_eq!(diff.changed, ["a"]);
-        // `autostart` matters at start only.
-        assert_eq!(diff.kept, ["b", "d"]);
+        // `autostart` matters at start only; the built-in pane provider is in both.
+        assert_eq!(diff.kept, ["b", "d", BUILTIN_PANES]);
         // A changed module changes its instances.
         let moved = parse(
             "[modules.t]\ncommand = [\"/bin/false\"]\n[instances.a]\nmodule = \"t\"\n",
