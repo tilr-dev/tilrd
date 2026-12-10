@@ -136,7 +136,9 @@ before the delayed close arrives, then resumes and verifies recovery.
    tilrd and tilr of the same source with `TILR_BUILD_VERSION=0.1.1`, in a target dir
    of its own so the two version strings never rebuild each other. Cached by Dagger
    until the source changes. Every build runs through `tt-fresh` (see
-   [Fresh builds](#fresh-builds)).
+   [Fresh builds](#fresh-builds)). The build also runs
+   `cargo build --locked -p tilr-bus --example test_runtime` and exports the
+   executable as `examples/test_runtime`.
 2. **rust** — one runtime container per test, running the copied executable with
    `--exact NAME --test-threads=1`. Sources sit at `/src/tilrd`, the failpoints server at
    `/target/debug/tilrd` and `tilr` next to it (`crates/tilr/tests` run that `tilr`,
@@ -158,6 +160,9 @@ before the delayed close arrives, then resumes and verifies recovery.
    their compiled paths (`/target/.../output`, or `.../run/stdout` with Cargo 1.100's
    build-dir layout), so both `build_script` suites can
    inspect the actual test build's output without access to the shared Cargo cache.
+   Each Rust runtime receives that same example at `/out/examples/test_runtime`
+   for the `tilr-bus` tests and at `/target/debug/examples/test_runtime` for the
+   `tilrd` tests that locate it relative to the daemon.
    Rust runtimes also copy the toolchain from the pinned `RUST_IMAGE` and install
    `gcc` and `libc6-dev` for native linking. The
    `tilrd/build_script::release_builds_cannot_trust_the_debug_fixture_key` regression
