@@ -261,8 +261,10 @@ pub struct Event {
     pub content_type: String,
     /// The emitter's identity, set by the broker.
     pub from: String,
-    /// `pane:<id>` for the core's pane events; empty otherwise.
+    /// `pane:<id>` for the pane events; empty otherwise.
     pub scope: String,
+    /// The identity that owns the scoped resource (a pane's creator); empty without.
+    pub scope_owner: String,
 }
 
 impl Event {
@@ -524,6 +526,9 @@ pub struct Request {
     pub credential: Bytes,
     /// For a stream: the caller's initial window.
     pub window: u32,
+    /// Who calls, as the broker tells the holder of the call's namespace
+    /// (`Call.caller`); `None` on any other call.
+    pub caller: Option<wire::CallerInfo>,
     bus: Bus,
     close_after_reply: Arc<AtomicBool>,
 }
@@ -630,7 +635,25 @@ pub struct StreamWriter {
     window: u32,
 }
 
+/// Whether a provided stream has ended ([`StreamWriter::ended`]).
+#[derive(Clone)]
+pub struct StreamEnded(Arc<CreditGate>);
+
+impl StreamEnded {
+    /// True once the reader cancelled the stream, from the moment its `Cancel` is
+    /// read: before any message its connection sent after it is handled.
+    pub fn is_ended(&self) -> bool {
+        lock(&self.0.state).1
+    }
+}
+
 impl StreamWriter {
+    /// What tells whether the stream has ended, for whoever keeps track of the
+    /// stream apart from its handler (which is stopped some time after a `Cancel`).
+    pub fn ended(&self) -> StreamEnded {
+        StreamEnded(Arc::clone(&self.gate))
+    }
+
     pub fn id(&self) -> u64 {
         self.id
     }
@@ -643,6 +666,26 @@ impl StreamWriter {
     /// Payload bytes this provider may send now.
     pub fn credit(&self) -> u64 {
         self.gate.available()
+    }
+
+    /// Wait until the reader's credit is at least `bytes` (a latest-wins provider that
+    /// skipped a chunk waits for room for it); `cancelled` once the stream ended.
+    pub async fn wait_credit(&self, bytes: u64) -> Result<(), BusError> {
+        loop {
+            let notified = self.gate.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let state = lock(&self.gate.state);
+                if state.1 {
+                    return Err(BusError::new(codes::CANCELLED, "the stream has ended"));
+                }
+                if state.0 >= bytes {
+                    return Ok(());
+                }
+            }
+            notified.await;
+        }
     }
 
     /// Send a chunk once the reader's credit allows it.
@@ -824,6 +867,13 @@ fn take_bus_fd(fd: i32, taken: &AtomicBool) -> Result<OwnedFd, BusError> {
     if taken.swap(true, Ordering::SeqCst) {
         return Err(refuse("was taken already"));
     }
+    // The server leaves it inheritable for the exec into this process; from here
+    // on it is this process's connection, which no program it starts gets (one
+    // that execs itself in place hands it over on purpose).
+    // SAFETY: F_SETFD only sets the descriptor flags of the open `fd`.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+        return Err(refuse("cannot be kept from child processes"));
+    }
     // SAFETY: `fd` is an open socket the server left for this process to own
     // (design B10), and the flag above lets it be taken once.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
@@ -927,7 +977,8 @@ enum FrameReader {
 }
 
 enum Incoming {
-    Envelope(Envelope),
+    /// Boxed: an envelope is far larger than the other variants.
+    Envelope(Box<Envelope>),
     /// A WebSocket message that did not decode; the connection stays.
     Bad(String),
     Closed(CloseInfo),
@@ -938,7 +989,7 @@ impl FrameReader {
         match self {
             Self::Stream { read, buf } => loop {
                 match codec::decode_stream(buf) {
-                    Ok(Some(envelope)) => return Incoming::Envelope(envelope),
+                    Ok(Some(envelope)) => return Incoming::Envelope(Box::new(envelope)),
                     Ok(None) => {}
                     Err(err) => {
                         return Incoming::Closed(CloseInfo {
@@ -968,7 +1019,7 @@ impl FrameReader {
                 match source.next().await {
                     Some(Ok(WsMessage::Binary(message))) => {
                         return match codec::decode_ws(&message) {
-                            Ok(envelope) => Incoming::Envelope(envelope),
+                            Ok(envelope) => Incoming::Envelope(Box::new(envelope)),
                             Err(err) => Incoming::Bad(format!("bad packet: {err}")),
                         };
                     }
@@ -1155,7 +1206,34 @@ pub struct ConnectOptions {
     /// Names this participant for as long as it runs (a UUID); empty = none.
     pub client_id: String,
     pub handshake_timeout: Duration,
+    /// Told `reloading`, say `Hello` again on the same connection and subscribe again
+    /// (an instance of `bus.toml` across a reload of the server).
+    pub resume_on_reload: bool,
+    /// Run when told `reloading`, before `Hello` is said again (with
+    /// [`resume_on_reload`](Self::resume_on_reload)): a participant that replaces its
+    /// own process there (an exec) never returns from it.
+    pub on_reloading: Option<ReloadingHook>,
     provides: Vec<(MethodSpec, Handler)>,
+}
+
+/// What [`ConnectOptions::on_reloading`] runs.
+#[derive(Clone)]
+pub struct ReloadingHook(Arc<dyn Fn() -> BoxFuture<()> + Send + Sync>);
+
+impl ReloadingHook {
+    pub fn new<F, Fut>(hook: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        Self(Arc::new(move || Box::pin(hook())))
+    }
+}
+
+impl std::fmt::Debug for ReloadingHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReloadingHook")
+    }
 }
 
 impl Default for ConnectOptions {
@@ -1170,8 +1248,26 @@ impl ConnectOptions {
             client_name: client_name.into(),
             client_id: String::new(),
             handshake_timeout: HANDSHAKE_TIMEOUT,
+            resume_on_reload: false,
+            on_reloading: None,
             provides: Vec::new(),
         }
+    }
+
+    /// Carry on across a reload of the server: told `ConnectionError{reloading}`, the
+    /// calls in flight fail with it, the handlers running are stopped, and the
+    /// connection says `Hello` again and, once greeted, subscribes again to what it
+    /// was subscribed to. For an instance of `bus.toml`, whose connection the server
+    /// keeps across its exec; anything else is closed by a reload all the same.
+    pub fn resume_on_reload(mut self, resume: bool) -> Self {
+        self.resume_on_reload = resume;
+        self
+    }
+
+    /// Run `hook` when told `reloading`, before `Hello` is said again.
+    pub fn on_reloading(mut self, hook: ReloadingHook) -> Self {
+        self.on_reloading = Some(hook);
+        self
     }
 
     pub fn client_id(mut self, client_id: impl Into<String>) -> Self {
@@ -1217,6 +1313,8 @@ impl Drop for Handle {
 
 enum Outgoing {
     Frame(Bytes, Option<OwnedSemaphorePermit>),
+    /// Answered once everything queued before it is written.
+    Flush(oneshot::Sender<()>),
     Close,
 }
 
@@ -1252,6 +1350,8 @@ struct State {
     subscriptions: HashMap<u64, SubscriptionQueue>,
     served: HashMap<u64, Served>,
     closed: bool,
+    /// `Hello` said again after `reloading`; its `HelloAck` not come yet.
+    resuming: bool,
 }
 
 struct Inner {
@@ -1265,6 +1365,9 @@ struct Inner {
     state: Mutex<State>,
     credential: Mutex<Option<Credential>>,
     closed: watch::Sender<Option<CloseInfo>>,
+    /// The `Hello` said again after `reloading` (`ConnectOptions::resume_on_reload`).
+    resume: Option<wire::Hello>,
+    on_reloading: Option<ReloadingHook>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1329,6 +1432,70 @@ impl Inner {
         state.next_id
     }
 
+    /// Told `reloading`: fail the calls in flight with `error`, stop the handlers
+    /// running, and say `Hello` again; [`resumed`](Self::resumed) finishes it.
+    fn resume_after_reload(self: &Arc<Self>, error: BusError) {
+        let Some(hello) = self.resume.clone() else {
+            return;
+        };
+        let mut state = lock(&self.state);
+        if state.closed {
+            return;
+        }
+        state.resuming = true;
+        let calls = std::mem::take(&mut state.calls);
+        let streams = std::mem::take(&mut state.streams);
+        let served = std::mem::take(&mut state.served);
+        drop(state);
+        for (_, reply) in calls {
+            let _ = reply.send(Err(error.clone()));
+        }
+        for (_, stream) in streams {
+            let _ = stream.tx.send(Err(error.clone()));
+        }
+        for (_, served) in served {
+            if let Some(abort) = served.abort {
+                abort.abort();
+            }
+            if let Some(gate) = served.gate {
+                gate.close();
+            }
+        }
+        // Queued behind what was sent before, which the server skips: everything
+        // after it reaches the server greeted again.
+        match self.on_reloading.clone() {
+            None => self.send_now(Msg::Hello(hello)),
+            Some(ReloadingHook(hook)) => {
+                let inner = Arc::clone(self);
+                tokio::spawn(async move {
+                    hook().await;
+                    inner.send_now(Msg::Hello(hello));
+                });
+            }
+        }
+    }
+
+    /// The `HelloAck` of a `Hello` said again: subscribe again (the replies, to ids
+    /// nobody waits on, are dropped).
+    fn resumed(&self, ack: wire::HelloAck) {
+        let mut state = lock(&self.state);
+        if !std::mem::take(&mut state.resuming) {
+            return;
+        }
+        let subscriptions: Vec<(u64, String)> = state
+            .subscriptions
+            .iter()
+            .map(|(&id, queue)| (id, queue.pattern.clone()))
+            .collect();
+        drop(state);
+        if !ack.credential.is_empty() {
+            *lock(&self.credential) = Some(Credential::from_bytes(ack.credential));
+        }
+        for (id, pattern) in subscriptions {
+            self.send_now(Msg::Subscribe(wire::Subscribe { id, pattern }));
+        }
+    }
+
     fn shutdown(&self, info: CloseInfo) {
         let mut state = lock(&self.state);
         if state.closed {
@@ -1377,7 +1544,7 @@ impl Bus {
             }
         }
         let handshake = handshake(transport, &options);
-        let (reader, writer, framing, auth, ack) =
+        let (reader, writer, framing, auth, ack, hello) =
             match tokio::time::timeout(options.handshake_timeout, handshake).await {
                 Ok(result) => result?,
                 Err(_) => {
@@ -1419,6 +1586,8 @@ impl Bus {
             state: Mutex::new(State::default()),
             credential: Mutex::new(credential),
             closed: watch::channel(None).0,
+            resume: options.resume_on_reload.then_some(hello),
+            on_reloading: options.on_reloading,
         });
         tokio::spawn(write_loop(writer, out_rx, Arc::downgrade(&inner)));
         // The reader starts once the handle exists: a Call that came in the same
@@ -1447,7 +1616,17 @@ impl Bus {
 async fn handshake(
     transport: Transport,
     options: &ConnectOptions,
-) -> Result<(FrameReader, FrameWriter, Framing, HelloAuth, wire::HelloAck), BusError> {
+) -> Result<
+    (
+        FrameReader,
+        FrameWriter,
+        Framing,
+        HelloAuth,
+        wire::HelloAck,
+        wire::Hello,
+    ),
+    BusError,
+> {
     let (mut reader, mut writer, framing, auth) = open(transport).await?;
     let hello = wire::Hello {
         protocol_version: PROTOCOL_VERSION,
@@ -1467,24 +1646,24 @@ async fn handshake(
             .collect(),
     };
     let frame = framing
-        .encode(&envelope(Msg::Hello(hello)))
+        .encode(&envelope(Msg::Hello(hello.clone())))
         .map_err(|err| BusError::new(codes::TOO_LARGE, err.to_string()))?;
     writer
         .write(frame)
         .await
         .map_err(|err| BusError::unavailable(format!("send Hello: {err}")))?;
     let ack = match reader.recv().await {
-        Incoming::Envelope(Envelope {
-            msg: Some(Msg::HelloAck(ack)),
-        }) => ack,
-        Incoming::Envelope(Envelope {
-            msg: Some(Msg::ConnectionError(error)),
-        }) => return Err(BusError::new(error.code, error.message)),
-        Incoming::Envelope(_) => {
-            return Err(BusError::bad_reply(
-                "the broker did not answer Hello with HelloAck",
-            ));
-        }
+        Incoming::Envelope(envelope) => match envelope.msg {
+            Some(Msg::HelloAck(ack)) => ack,
+            Some(Msg::ConnectionError(error)) => {
+                return Err(BusError::new(error.code, error.message));
+            }
+            _ => {
+                return Err(BusError::bad_reply(
+                    "the broker did not answer Hello with HelloAck",
+                ));
+            }
+        },
         Incoming::Bad(err) => return Err(BusError::new(codes::BAD_FRAME, err)),
         Incoming::Closed(info) => {
             return Err(info.error.clone().unwrap_or_else(|| {
@@ -1504,7 +1683,7 @@ async fn handshake(
             ),
         ));
     }
-    Ok((reader, writer, framing, auth, ack))
+    Ok((reader, writer, framing, auth, ack, hello))
 }
 
 impl Bus {
@@ -1594,6 +1773,7 @@ impl Bus {
                     .map(|credential| credential.0)
                     .unwrap_or_default(),
                 window: 0,
+                caller: None,
             }))
             .await;
         if let Err(error) = sent {
@@ -1699,6 +1879,7 @@ impl Bus {
                     .map(|credential| credential.0)
                     .unwrap_or_default(),
                 window,
+                caller: None,
             }))
             .await;
         if let Err(error) = sent {
@@ -1708,6 +1889,17 @@ impl Bus {
             return Err(error);
         }
         Ok(stream)
+    }
+
+    /// Wait until everything sent on this connection so far is written to its socket
+    /// (a participant about to hand its descriptor to another process).
+    pub async fn flush(&self) -> Result<(), BusError> {
+        let (done, written) = oneshot::channel();
+        self.inner()
+            .out
+            .send(Outgoing::Flush(done))
+            .map_err(|_| self.inner().closed_error())?;
+        written.await.map_err(|_| self.inner().closed_error())
     }
 
     /// Emit an event (at most once, to the subscribers connected now).
@@ -1734,6 +1926,34 @@ impl Bus {
                 content_type: content_type.to_owned(),
                 from: String::new(),
                 scope: String::new(),
+                scope_owner: String::new(),
+            }))
+            .await
+    }
+
+    /// Emit an event limited to who may access `scope` (`pane:<id>`), owned by
+    /// `scope_owner`: kept by the broker only from the holder of the subject's
+    /// namespace (`bus.toml` `[namespaces]`), else cleared.
+    pub async fn emit_scoped(
+        &self,
+        subject: &str,
+        payload: impl Into<Bytes>,
+        scope: &str,
+        scope_owner: &str,
+    ) -> Result<(), BusError> {
+        if !names::valid_subject(subject) {
+            return Err(BusError::bad_request(format!(
+                "{subject:?} is not an event subject"
+            )));
+        }
+        self.inner()
+            .send(Msg::Event(wire::Event {
+                subject: subject.to_owned(),
+                payload: payload.into(),
+                content_type: String::new(),
+                from: String::new(),
+                scope: scope.to_owned(),
+                scope_owner: scope_owner.to_owned(),
             }))
             .await
     }
@@ -1975,6 +2195,18 @@ impl Subscription {
     pub async fn next(&mut self) -> Option<Event> {
         self.rx.recv().await
     }
+
+    /// The next event if one came already: the events that came before a call
+    /// this client serves are here when its handler starts.
+    pub fn try_next(&mut self) -> Option<Event> {
+        self.rx.try_recv().ok()
+    }
+
+    /// [`next`](Self::next) as a poll, for a caller that must not hold the
+    /// subscription across an await.
+    pub fn poll_next_event(&mut self, cx: &mut Context<'_>) -> Poll<Option<Event>> {
+        self.rx.poll_recv(cx)
+    }
 }
 
 impl Stream for Subscription {
@@ -2018,6 +2250,9 @@ async fn write_loop(
                     return;
                 }
             }
+            Outgoing::Flush(done) => {
+                let _ = done.send(());
+            }
             Outgoing::Close => break,
         }
     }
@@ -2027,7 +2262,7 @@ async fn write_loop(
 async fn read_loop(mut reader: FrameReader, inner: Arc<Inner>, handle: Weak<Handle>) {
     loop {
         match reader.recv().await {
-            Incoming::Envelope(envelope) => dispatch(&inner, &handle, envelope),
+            Incoming::Envelope(envelope) => dispatch(&inner, &handle, *envelope),
             // The broker's packets keep their boundaries on a WebSocket: skip it.
             Incoming::Bad(_) => {}
             Incoming::Closed(info) => {
@@ -2062,6 +2297,7 @@ fn dispatch(inner: &Arc<Inner>, handle: &Weak<Handle>, envelope: Envelope) {
                     content_type: event.content_type.clone(),
                     from: event.from.clone(),
                     scope: event.scope.clone(),
+                    scope_owner: event.scope_owner.clone(),
                 });
                 if let Err(mpsc::error::TrySendError::Full(_)) = sent {
                     queue.dropped.fetch_add(1, Ordering::Relaxed);
@@ -2091,6 +2327,10 @@ fn dispatch(inner: &Arc<Inner>, handle: &Weak<Handle>, envelope: Envelope) {
         Msg::CredentialUpdate(update) => {
             *lock(&inner.credential) = Some(Credential::from_bytes(update.credential));
         }
+        Msg::ConnectionError(error) if error.code == codes::RELOADING && inner.resume.is_some() => {
+            inner.resume_after_reload(BusError::new(error.code, error.message));
+        }
+        Msg::HelloAck(ack) => inner.resumed(ack),
         Msg::ConnectionError(error) => {
             // bad_frame leaves the connection open; anything else is followed by
             // the close, and pending calls fail with this error.
@@ -2101,11 +2341,7 @@ fn dispatch(inner: &Arc<Inner>, handle: &Weak<Handle>, envelope: Envelope) {
                 });
             }
         }
-        Msg::Hello(_)
-        | Msg::HelloAck(_)
-        | Msg::Subscribe(_)
-        | Msg::Unsubscribe(_)
-        | Msg::Activate(_) => {}
+        Msg::Hello(_) | Msg::Subscribe(_) | Msg::Unsubscribe(_) | Msg::Activate(_) => {}
     }
 }
 
@@ -2211,6 +2447,7 @@ fn on_call(inner: &Arc<Inner>, handle: &Weak<Handle>, call: wire::Call) {
             .then(|| Instant::now() + Duration::from_millis(u64::from(call.timeout_ms))),
         credential: call.credential,
         window,
+        caller: call.caller,
         bus: bus.clone(),
         close_after_reply: Arc::new(AtomicBool::new(false)),
     };
@@ -2231,44 +2468,60 @@ fn on_call(inner: &Arc<Inner>, handle: &Weak<Handle>, call: wire::Call) {
         );
     }
     let task_bus = bus.clone();
+    // The handler's synchronous part runs here, in the order the calls arrived, so a
+    // provider that queues work there keeps the order of a connection's calls (B5);
+    // its future runs as a task of its own.
+    let run: Pin<Box<dyn Future<Output = Msg> + Send>> = match handler {
+        Handler::Unary(handler) => {
+            match std::panic::catch_unwind(AssertUnwindSafe(|| handler(request))) {
+                Ok(future) => Box::pin(async move {
+                    match AssertUnwindSafe(future).catch_unwind().await {
+                        Ok(Ok(reply)) => Msg::Reply(wire::Reply {
+                            id,
+                            result: Some(wire::reply::Result::Payload(reply.payload)),
+                            content_type: reply.content_type,
+                        }),
+                        Ok(Err(error)) => error_reply(id, error),
+                        Err(panic) => {
+                            error_reply(id, BusError::handler_error(panic_message(panic)))
+                        }
+                    }
+                }),
+                Err(panic) => {
+                    let reply = error_reply(id, BusError::handler_error(panic_message(panic)));
+                    Box::pin(async move { reply })
+                }
+            }
+        }
+        Handler::Stream(handler) => {
+            let writer = StreamWriter {
+                bus: task_bus.clone(),
+                id,
+                gate: gate.expect("a stream has a gate"),
+                window,
+            };
+            match std::panic::catch_unwind(AssertUnwindSafe(|| handler(request, writer))) {
+                Ok(future) => Box::pin(async move {
+                    match AssertUnwindSafe(future).catch_unwind().await {
+                        Ok(Ok(end)) => Msg::End(wire::End {
+                            id,
+                            payload: end.unwrap_or_default(),
+                        }),
+                        Ok(Err(error)) => error_reply(id, error),
+                        Err(panic) => {
+                            error_reply(id, BusError::handler_error(panic_message(panic)))
+                        }
+                    }
+                }),
+                Err(panic) => {
+                    let reply = error_reply(id, BusError::handler_error(panic_message(panic)));
+                    Box::pin(async move { reply })
+                }
+            }
+        }
+    };
     let task = tokio::spawn(async move {
-        let outcome = match handler {
-            Handler::Unary(handler) => {
-                // The whole call, so a handler that panics before returning its
-                // future is caught too.
-                match AssertUnwindSafe(async move { handler(request).await })
-                    .catch_unwind()
-                    .await
-                {
-                    Ok(Ok(reply)) => Msg::Reply(wire::Reply {
-                        id,
-                        result: Some(wire::reply::Result::Payload(reply.payload)),
-                        content_type: reply.content_type,
-                    }),
-                    Ok(Err(error)) => error_reply(id, error),
-                    Err(panic) => error_reply(id, BusError::handler_error(panic_message(panic))),
-                }
-            }
-            Handler::Stream(handler) => {
-                let writer = StreamWriter {
-                    bus: task_bus.clone(),
-                    id,
-                    gate: gate.expect("a stream has a gate"),
-                    window,
-                };
-                match AssertUnwindSafe(async move { handler(request, writer).await })
-                    .catch_unwind()
-                    .await
-                {
-                    Ok(Ok(end)) => Msg::End(wire::End {
-                        id,
-                        payload: end.unwrap_or_default(),
-                    }),
-                    Ok(Err(error)) => error_reply(id, error),
-                    Err(panic) => error_reply(id, BusError::handler_error(panic_message(panic))),
-                }
-            }
-        };
+        let outcome = run.await;
         let inner = task_bus.inner();
         // A call cancelled meanwhile gets no answer.
         let answer = lock(&inner.state).served.remove(&id).is_some();
@@ -2410,6 +2663,23 @@ mod tests {
         // Neither refusal took anything: the file is still open.
         assert!(!taken.load(Ordering::SeqCst));
         assert!(file.metadata().is_ok());
+    }
+
+    #[test]
+    fn the_bus_descriptor_taken_is_kept_from_child_processes() {
+        let taken = AtomicBool::new(false);
+        let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let fd = ours.as_raw_fd();
+        // As the server leaves it: inheritable.
+        // SAFETY: plain fcntl on a descriptor this test owns.
+        assert_ne!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) }, -1);
+        std::mem::forget(ours);
+        let transport =
+            Transport::from_lookup(vars(&[("TILR_BUS_FD", &fd.to_string())]), &taken).unwrap();
+        // SAFETY: plain fcntl on a descriptor the transport owns.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+        drop(transport);
     }
 
     #[test]

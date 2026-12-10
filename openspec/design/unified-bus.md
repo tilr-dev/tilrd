@@ -139,7 +139,6 @@ Non-goals:
 - Sandboxing bus instances; sandboxing `exec.run` or the files methods.
 - App Sandbox, VMs, Endpoint Security, a `DYLD_INSERT_LIBRARIES` interposer; tilrd in Docker.
 - Network isolation beyond `none | client | server`; per-pane loopback aliases.
-- Moving panes into a separate `tilr-panes` component.
 - `close_with_creator` for panes (possible later).
 
 ## Decisions
@@ -153,7 +152,9 @@ Every frame goes through the broker; participants do not know each other's addre
 is D-Bus (`dbus-daemon`) and NATS core: one router, names instead of addresses, identity set
 by the router. The broker lives in tilrd (decision of 2026-10-26) and shares its reload.
 tilrd's core is a participant named `tilrd` that lives in the broker's process (no socket, no
-encoding on the hop: it gets decoded envelopes and the verified token). Rejected: peer-to-peer
+encoding on the hop: it gets decoded envelopes and the verified token). The core serves the
+bus, the server's services and its instances, not the panes: they are served by the pane
+provider, an instance (T1). Rejected: peer-to-peer
 connections brokered once (gRPC with a registry, Consul): every participant would need a
 listener and its own authorization; a hot-path direct channel stays possible later as an
 additive envelope (`ChannelGrant`).
@@ -165,6 +166,10 @@ additive envelope (`ChannelGrant`).
 | instance from `bus.toml` | fd 3 or instance socket | `instance:<name>` | token minted at each start |
 | owner | WebSocket on the Unix socket (peer uid), or on TCP with the access token, no credential | `owner` | every right |
 | outside participant | WebSocket (TCP or Unix socket) with a credential | `token:<name>` (from the token) | that token |
+
+The pane provider is the built-in instance `panes` (`instance:panes`, T1); a `tilr.v1`
+client's pane messages reach it over a connection the core makes in process for that client,
+as `owner` with the client's `client_id` (T2).
 
 The identity is set by the broker, never by the sender (`from` in a forwarded call is
 overwritten), as D-Bus sets the unique name and NATS the client id. **Revokes** the first
@@ -212,7 +217,9 @@ message HelloAck { uint32 protocol_version = 1; string identity = 2; uint64 conn
   uint32 connection_window = 7; bytes credential = 8; string server_id = 9; }
 message Call { uint64 id = 1; string target = 2; string method = 3; bytes payload = 4;
   string from = 5; string trace_id = 6; uint32 timeout_ms = 7; string content_type = 8;
-  bytes credential = 9; uint32 window = 10; }
+  bytes credential = 9; uint32 window = 10; CallerInfo caller = 11; }
+message CallerInfo { uint64 connection_id = 1; string client_id = 2; string client_name = 3;
+  string transport = 4; string address = 5; }
 message Reply { uint64 id = 1; oneof result { bytes payload = 2; Error error = 3; }
   string content_type = 4; }
 message Chunk { uint64 id = 1; bytes payload = 2; string content_encoding = 3; }
@@ -220,7 +227,7 @@ message End { uint64 id = 1; bytes payload = 2; }
 message Credit { uint64 id = 1; uint32 bytes = 2; }
 message Cancel { uint64 id = 1; string reason = 2; }
 message Event { string subject = 1; bytes payload = 2; string content_type = 3; string from = 4;
-  string scope = 5; }
+  string scope = 5; string scope_owner = 6; }
 message Subscribe { uint64 id = 1; string pattern = 2; }
 message Unsubscribe { uint64 id = 1; }
 message CredentialUpdate { bytes credential = 1; }
@@ -245,8 +252,25 @@ message Error { string code = 1; string message = 2; }
 Routing: `target` names a participant (identity) or is empty; empty routes by method over the
 live, non-draining providers by the method's `Select` (B11 for `LAST_ACTIVE`; round-robin in
 connection order otherwise). Methods are `<namespace>.<name>` (`[a-z0-9_-]` segments, at
-least two). Namespaces `bus`, `pane`, `server`, `fs`, `exec`, `clipboard` are provided by
-`tilrd` only; a Hello providing one is refused (`ConnectionError{reserved}`).
+least two). Namespaces `bus`, `server`, `fs`, `exec`, `clipboard` are provided by `tilrd`
+only; a Hello providing one is refused (`ConnectionError{reserved}`).
+
+Held namespaces: `bus.toml` `[namespaces]` names the one participant that holds a namespace
+(`<namespace> = "<instance>"`, `token:<name>` or `owner`; default `pane = "panes"`). Only its
+connections provide the namespace's methods (another Hello providing one: `reserved`, naming
+the holder) and emit its events; a call without a target goes to the holder, and with none
+connected is `unavailable` (`no provider of <method> is connected`; the method is known from
+the configuration, never `not_found` for that reason). `bus.methods` does not list `tilrd` for
+a held namespace. The core reads the table and does not know what `pane` means. A call routed
+to the holder of its namespace carries `Call.caller` (set by the broker, overwritten on any
+other call): the caller's `connection_id`, `client_id`, `client_name`, transport (`unix`,
+`tcp`, `instance`) and, for a connection the core makes for a `tilr.v1` client, that
+client's `address`; the holder keeps per-caller state by it (numbered input sessions,
+viewers) and drops or hands it on at the event `bus.connection_ended {connection_id,
+superseded_by}` (`superseded_by` the superseding connection of B12, else 0). Rejected: the
+first live provider wins and a second is refused (a race at start decides who serves the
+panes); rights only, with round-robin between two providers (two pane tables answering in
+turn).
 
 Deadlines and cancellation (gRPC deadlines, propagated): the broker uses `min(timeout_ms,
 call_timeout_ms)` (default 10 s; 0 = the default; streams have no default deadline) and
@@ -277,11 +301,14 @@ D-Bus signals (match rules, delivered to the connected).
 - `Subscribe{id, pattern}` is authorized once (`subscribe` right, R3) and answered with a
   `Reply{id}` (empty) or a `Reply` error; `Unsubscribe{id}` ends it; the connection's end ends
   all. Events carry the broker-set `from`.
-- Emitting needs the `emit` right; the namespaces of B5 are emitted by `tilrd` only.
+- Emitting needs the `emit` right; the reserved namespaces of B5 are emitted by `tilrd`
+  only, a held namespace by its holder and `tilrd` only (others' events dropped and audited).
 - Delivery: in emit order per (emitter, subscriber); a subscriber matching several of its
-  patterns gets the event once. Per-event authorization: an event with a `scope` (set only by
-  the core: `pane:<id>`) reaches a subscriber only if its token may access that resource (R6);
-  decisions cached (R7).
+  patterns gets the event once. Per-event authorization: an event with a `scope`
+  (`pane:<id>`) and a `scope_owner` (the identity that owns the resource: the pane's creator),
+  both kept only from `tilrd` and the holder of the subject's namespace, reaches a subscriber
+  only if its token may access that resource with that owner (R6, `pane_creator`); decisions
+  cached (R7).
 - Slow subscriber: events go on the interactive lane; for a subscriber whose lane lags (B8)
   events are dropped, not queued, and counted (`tilrd_bus_events_dropped_total{subject}`);
   never a reason to drop the connection. NATS drops for slow consumers the same way; a full
@@ -381,12 +408,26 @@ control = ["list", "reload:deno-1"]
 pane = ["profile:agent", "access:own"]
 [instances.deno-1.env]
 WORKERS = "2"
+[namespaces]                 # B5: who alone provides and emits in a namespace
+ui = "deno-1"                # default: pane = "panes"
+[instances.panes]            # the built-in pane provider (T1); no module needed
+autostart = false            # a server without panes
 ```
 
 - Its own file, strict TOML, read at start and on `bus.reload_config` (diff applied), next
   to `server.toml` which is read only at start: systemd keeps units apart from `system.conf`
-  the same way. A bad file at start: logged, no instances, panes served; on reload:
-  `bad_config`, nothing changed.
+  the same way. A bad file at start: logged, the rest ignored, only the built-in `panes`
+  with its defaults, so panes are served; on reload: `bad_config`, nothing changed.
+- The built-in instance `panes` (module `tilr-panes`, this executable as `tilrd panes`, or
+  `tilrd --config <file> panes` when the server was given a configuration file with
+  `--config` or `TILR_CONFIG`, `connect = "fd"`) exists while `pane` is held by `panes`, without being written; an
+  `[instances.panes]` entry without a module sets its `autostart`, `env` and `rights`
+  (default: provide `pane.*` and `metrics.text`, emit `pane.*`, call `bus.authorize` and
+  `clipboard.offer`, subscribe `bus.connection_ended`). The server starts it before its
+  listeners take clients and waits for its Hello (at most the 30 s Hello limit, then logs and
+  goes on), so a client's first `pane.*` finds the panes served. The holder of `pane` gets
+  the panes' surroundings of the server (its sockets, the clipboard shims and limits, the
+  agent directory) in a private file named by `TILR_PANES_ENV`.
 - Spawn: own session (`setsid`), stdin `/dev/null`, stdout/stderr into the log as
   `bus <name>: <line>`, every other descriptor close-on-exec; env = tilrd's minus the pane
   variables + module `env` + instance `env` + `TILR_INSTANCE`, `TILR_CONFIG_DIR`; `fd`:
@@ -426,13 +467,21 @@ broker) replaces `Ping`/`Pong` for clients that cannot send WebSocket pings. Str
 Before the exec the broker stops routing new calls (`unavailable`, `tilrd is reloading`),
 waits up to 1 s for calls in flight, answers the rest `unavailable` and sends `Cancel` to their
 callees; open streams end with `unavailable`; subscriptions end with the connections that
-carry them. **Instances and their connections survive** (owner): `bus-state 1` in
-`server-<pid>.state` holds per instance its name, module, pid, state, connection fd (not
-close-on-exec across the exec), listener fd for `socket`, provides, restart counters, the
-consumed-token flag, its token's revocation ids and renewal time; their subscriptions are
-handed over too (pattern list per connection), so an instance does not have to resubscribe.
-WebSocket participants (owner, `tilr`, Tilr Web, scripts) reconnect as clients do today; panes
-cross as they do. Frames an instance writes during the exec wait in the socket buffer.
+carry them. **Instances and their processes survive** (owner): each instance that is up is
+sent `ConnectionError{code: "reloading"}` on its connection, which is left open and unread;
+`server-<pid>.state` (`supervisor-state 3`) holds per instance its name, pid, connection
+descriptor (left open across the exec), the pipes of its stdout and stderr and its restart
+counter. The successor adopts the processes and attaches each connection as one that must
+say Hello again, skipping what the instance wrote before that Hello (replies to calls already
+answered `unavailable`). The instance, told `reloading`, says Hello again on the same
+connection (the bytes wait in the socket buffer during the exec) and subscribes again: its
+identity is unchanged (the descriptor is the identity), its token is minted again and its
+rights are read from `bus.toml` again. An instance the reload finds before its first Hello is
+taken once it says it. An instance that does not resume (it exits, or ends its connection) is
+restarted with backoff; the Rust client resumes (`ConnectOptions::resume_on_reload`). A failed
+exec attaches the connections in place. Tokens, revocations and renewal times are not handed
+over. WebSocket participants (owner, `tilr`, Tilr Web, scripts) reconnect as clients do today.
+The pane provider follows the server's reload with its own (T1), so its panes cross it.
 
 #### B14. Protocol version and feature flags
 README "Protocol" rule, unchanged: before the first public release every change keeps
@@ -442,7 +491,8 @@ switch itself is a new protocol, not a bump; old clients are told (B3). Feature 
 what a server can be run without, now in `server.info.features` (T2): `clipboard`, `files`,
 `host-events`, `agent`, `exec`, `sandbox`. A feature off means its methods are not provided
 (`not_found`, absent from `bus.methods`). No `bus` flag (it cannot be turned off; without
-`bus.toml` there are no instances, `bus.*` answers), no `profiles` flag (owner). Client
+`bus.toml` there is only the built-in `panes`, `bus.*` answers), no `profiles` flag (owner),
+no `panes` flag: a server without the pane provider answers `pane.*` `unavailable` (T1). Client
 features of `Hello.features` disappear: what a client can serve it provides (`host.open`,
 `ssh_agent.request`), what it wants it subscribes to (`pane.copied`).
 
@@ -572,10 +622,31 @@ Events reach every subscribed window (at-most-once each).
 
 ### Part T. The terminal on the bus
 
-#### T1. The core is a native participant
+#### T1. The core is a native participant; the panes are an instance
 tilrd's core registers its methods as the participant `tilrd` (always up, never drained, not in
-`bus.toml`), answers in process with the supervisor's existing paths (create, input with
-acknowledgement, resize, close, frames, files, exec, clipboard), and emits the pane events.
+`bus.toml`) and answers in process: `bus.*`, `server.*`, `fs.*`, `exec.*`, `clipboard.*`. It
+has no pane table, pane process, profile or sandbox code. The panes are served by the pane
+provider, `tilrd panes` (crate `crates/tilr-panes`, built into the `tilrd` executable behind
+the cargo feature `panes`, on by default), a process of its own that the runner starts as the
+built-in instance `panes` (B10) and that holds `pane` (B5). It talks to the broker only over
+`tilr.bus.v1` with the Rust client (descriptor 3), owns the pane table and the pane processes
+(`tilrd pane`, its children; the pty ownership is the pane process's as before), provides
+`pane.*`, `pane.output` and `metrics.text`, and emits the pane events with `scope` and
+`scope_owner` (B6). The panes can be left out (`[instances.panes] autostart = false`: every
+`pane.*` call `unavailable`) or served by another participant (`[namespaces] pane = ...`,
+the built-in instance then left out). What the core and the pane provider both use (state
+files, the reload check and `state-formats`, the clock, failpoints, the names of the pane
+variables) is the crate `crates/tilrd-common`.
+
+Its reload follows the server's: told `reloading` (B13), it checks the executable on disk
+(`state-formats`, the successor check) and execs it in place with its bus descriptor, the
+pipes to the pane processes and `panes-<pid>.state` (`panes-state 1`: the pane table with
+`created_by`, `profile`, `sandboxed`, and the panes each numbered identity sent input to),
+then says Hello again and has every pane process reload; when the check fails it says Hello
+again with its old code and logs why. A crash of the pane provider ends its panes (their links
+close) and it is started again empty; a crash of the server ends it (its connection closes).
+It removes the sandbox leftovers of its own panes at its start.
+
 `tilr.proto` is deleted; its types move:
 - client-facing types (frames, input, pane info, files, exec, clipboard) to payload schemas
   `crates/tilr-bus/proto/tilr/{pane,server,fs,exec,clipboard,host,agent}/v1/*.proto`, field
@@ -586,8 +657,24 @@ acknowledgement, resize, close, frames, files, exec, clipboard), and emits the p
   `PaneHandover.delivery_states`/`pending_delivery` and their messages are removed (reserved).
 
 Rejected: keeping `tilr.proto` as a payload schema file (the owner removes it whole; one
-schema per namespace makes each method's payload findable); a separate `tilr-panes` component
-(direction of 2026-10-26; not now).
+schema per namespace makes each method's payload findable); the panes as a participant in the
+server's process (own crate, an in-process socket pair): the core's reload would still carry
+the panes' descriptors, and a pane provider crash would be the server's.
+
+While `tilr.v1` is served, its pane messages go to the holder of `pane` (T2 read backwards):
+the core opens one bus connection in process for each greeted `tilr.v1` client (`owner`, the
+client's `client_id`, `CallerInfo.address` the client's) and translates `CreatePane`,
+`ClosePane`, `ListPanes`, `Subscribe`/`Unsubscribe`, the input messages, `Resize` and
+`FinalizeInput` into `pane.*` calls and the `pane.output` stream, answering in the client's
+order (held back only by input, resizes and `Subscribe` of a running pane, per pane, and by
+`CreatePane`/`ClosePane`); frames are re-tagged, not re-encoded. Its `HelloAck` waits for the
+holder (at most 30 s) and carries `pane.applied {pane_ids}` of every pane the holder lists. A
+call that meets the holder's reload is made again when it is back; a `pane.output` stream
+ended by it is opened again, starting with a full frame. A superseded client's connection
+stays until its successor's supersedes it, so the provider hands its session on. One more
+connection of the core follows `pane.*` events for the `PaneList`, `PaneActivity` and
+`PaneExited` pushes and the agent sockets (T6). All of this is one module (`bus/forward.rs`),
+deleted with `tilr.v1`.
 
 #### T2. Mapping of every `tilr.v1` message
 
@@ -718,10 +805,19 @@ reclaims that input). Memory: a caller keeps ≤ 256 calls pending (B5) and the 
 outbox ≤ 4 MiB / 4096 inputs as today.
 
 #### T6. Copies, host events, the SSH agent
-- `pane.copied` (scope `pane:<id>`): small event; the content is fetched with the bulk stream
-  `clipboard.get {transfer_id}` (`not_found` once a newer copy replaced it). Delivery widens
+- `pane.copied` (scope `pane:<id>`, owner the pane's creator): small event, emitted by the
+  core, which keeps the clipboard store; the content is fetched with the bulk stream
+  `clipboard.get {transfer_id}` (`not_found` once a newer copy replaced it). An OSC 52 copy
+  reaches the core from the pane provider with `clipboard.offer {offer_id, pane_id, creator,
+  mime, total_size, data, last}` (chunked as `clipboard.put`, the holder of `pane` only),
+  answered with the `transfer_id`; a copy from the clipboard shims reaches the core directly,
+  which takes the pane's creator from `pane.list`. Delivery widens
   from "clients subscribed to the pane with `clipboard-write`" to "subscribers of
   `pane.copied` allowed to access the pane"; clients act on copies of panes they show.
+- Host events, the SSH agent sockets and the clipboard store stay core services. The pane
+  provider puts their variables into every pane's environment (`TILR_PANES_ENV`, B10); the
+  core makes a pane's agent socket when it learns of the pane (`pane.created`, or `pane.list`
+  after a start or reload) and removes it at `pane.exited`.
 - `host.open {pane_id, name, kind, path, args}`: tilrd calls it on each watcher of the pane
   (its `pane.output` consumers) that provides `host.open`; none → the program is told no client
   is attached, as today.
@@ -734,8 +830,13 @@ outbox ≤ 4 MiB / 4096 inputs as today.
   Bulk-free (agent messages are small).
 
 #### T7. Pane rights
-The broker checks `call("pane.create")` etc.; the core authorizes again with the same token
-and pane facts: `pane_profile_requested(n | "")`, `pane_overrides(bool)`, `pane(id)`,
+The broker checks `call("pane.create")` etc.; the pane provider, which sees no tokens, has the
+core authorize again with the same token and pane facts by `bus.authorize {call_id, request}`
+(`request` `pane_create {profile, overrides}` or `pane_access {pane_id, creator}`; `call_id` a
+call routed to the asker and not yet answered, else `not_found`; only for the holder of the
+call's namespace), decided with that call's principal, per-call credential and method, cached
+as R7 says; the owner's and `tilrd`'s calls without a credential are not asked about. The pane
+facts: `pane_profile_requested(n | "")`, `pane_overrides(bool)`, `pane(id)`,
 `pane_creator(c)`, `caller(i)`:
 - `pane.create` needs `pane_profile(n)` or `pane_profile_any()` (no profile:
   `pane_unrestricted()`), and with `command` or `cwd` in the request also `pane_override()`;
@@ -743,8 +844,8 @@ and pane facts: `pane_profile_requested(n | "")`, `pane_overrides(bool)`, `pane(
   `pane_access("own")` (the **default** when the token names none; owner) only panes whose
   `created_by` is the caller's identity; with `pane_access("any")` every pane;
 - `PaneInfo.created_by`: `owner`, `instance:<name>` or `token:<name>` (the caller's identity,
-  also when a per-call credential was used: the credential limits, the caller owns); handed
-  over in `PaneState.info`.
+  also when a per-call credential was used: the credential limits, the caller owns); kept
+  across a reload in `panes-state 1` (T1); a pane event's `scope_owner` (B6).
 Docker's per-container ownership and Kubernetes owner references model the same "own" rule.
 
 #### T8. Panes outlive their creator (owner)
@@ -1101,7 +1202,8 @@ because its tests or code use them. Both are in each proposal.
 | `bus-sdk` | 10.1-10.4 | bus-wire (schemas, test runtime); its server tests need the later changes | bus-streams-events, bus-rights, pane-profiles |
 | `bus-test-clients` | 5.1 (`tilr-driver`, `tests/common/mod.rs`, every test moved), 5.3 | bus-core-panes (the contract alone runs no test) | bus-core-panes, bus-core-services |
 | `bus-tilr-client` | 5.1 (`tilr`, `tilrd ps`), 5.4, 7.3, 3.3's commands `tilr bus token`, `revoke`, `rotate-key` | bus-core-panes (attach needs `pane.*`) | bus-core-services, bus-rights, pane-profiles |
-| `bus-reload` | 6.1, 5.2's move of the internal schemas to `internal.proto`, the reload tests of 4.2, 7.2 and 8.4; the scenario of an outside participant finding its panes after a reload (moved from `bus-web`) | bus-instances (handover of the runner's instances) and `pane-profiles` task 1.1 | bus-rights, bus-core-panes, bus-pane-rights, pane-profiles, sandbox-linux |
+| `bus-reload` | 6.1 without what `panes-out-of-core` took (instances across a reload; creator, profile and sandbox flag across it): tokens, revocations, renewal times; 5.2's move of the internal schemas to `internal.proto`; the scenario of an outside participant finding its panes after a reload (moved from `bus-web`) | bus-instances (handover of the runner's instances) and `pane-profiles` task 1.1 | bus-rights, bus-core-panes, bus-pane-rights, pane-profiles, sandbox-linux |
+| `panes-out-of-core` | the pane provider `tilrd panes` (T1), `[namespaces]` (B5), `bus.authorize` and `scope_owner` (T7, B6), instances across a reload (B13), the `tilr.v1` forwarding | bus-core-panes, bus-instances | bus-core-panes, bus-instances, bus-rights |
 | `bus-web` | 9.1 | bus-broker-core (contract) | bus-streams-events, bus-pane-rights |
 | `remove-tilr-v1` | 5.2 (the rest), 11.1, 11.2, the release notes of M3; the last run of 12.1 | bus-test-clients and bus-tilr-client (task 1.4, the spec text, may start after bus-broker-core) | every other Phase 7 change |
 
@@ -1192,12 +1294,13 @@ files several changes need:
   `bus-wire`'s (add) and `remove-tilr-v1`'s (remove). `deny.toml` changes only with the
   dependency that needs it. A `Cargo.lock` conflict is resolved by taking `main`'s and letting
   cargo add the change's own entries, with no other version changes.
-- **Append-only registries**: failpoints in `crates/tilrd/src/fail.rs`, slow tests in
+- **Append-only registries**: failpoints in `crates/tilrd-common/src/fail.rs`, slow tests in
   `.config/nextest.toml`, `tilrd` subcommands in `crates/tilrd/src/main.rs`, CI jobs and steps
   in `.github/workflows/ci.yml` (`sdk` by `bus-sdk`, `sandbox-macos` by `sandbox-macos`, the
   `! test -e crates/tilr-proto` step by `remove-tilr-v1`).
-- **Reload state**: `crates/tilrd/src/reload.rs`, the state formats and `tilrd state-formats`
-  are `bus-reload`'s only; no other change changes what crosses a reload.
+- **Reload state**: `crates/tilrd-common/src/reload.rs`, the state formats and `tilrd
+  state-formats` are `bus-reload`'s and `panes-out-of-core`'s; no other change changes what
+  crosses a reload.
 - **This document**: a change that changes a decision edits it here in its own PR; the
   ROADMAP row of a change is edited by that change.
 
@@ -1217,17 +1320,19 @@ the shared directories) is deferred and redone on top of the bus after `bus-core
 
 ## Reload and reconnect
 
-- tilrd reload: B13 (instances, connections, tokens, subscriptions of instances handed over;
-  calls answered `unavailable`; streams end); panes as today plus `PaneState.profile` and
-  `created_by` (`supervisor-state 3`), `bus-state 1`; sandboxes stay in the kernel on the
-  program's tree (S5, S10); caches start empty.
+- tilrd reload: B13 (instances keep their processes and connections and say Hello again;
+  calls answered `unavailable`; streams end); the pane provider then reloads itself with its
+  panes, their creators, profiles and sandbox flags (`panes-state 1`, T1), and every pane
+  process after it; sandboxes stay in the kernel on the program's tree (S5, S10); caches
+  start empty.
 - WebSocket participants reconnect: a new connection, a new `connection_id` (`seq_base`), the
   same `client_id`; they subscribe again, reopen `pane.output` (full frame first), call
   `pane.applied` and replay unacknowledged input (T5).
 - An instance's own restart: new process, new token (old revoked), resubscribes; its panes
   stay (T8).
-- `tilrd state-formats`: `supervisor-state 3`, `pane-state 3`, `bus-state 1`, `unix-socket 1`,
-  `reload-check 1`.
+- `tilr.v1` clients reconnect as before; their forwarding connections are new (T1).
+- `tilrd state-formats`: `supervisor-state 3`, `pane-state 3`, `panes-state 1`,
+  `unix-socket 1`, `reload-check 1`.
 
 ## Backpressure
 
@@ -1242,8 +1347,8 @@ their replies, `exec.input` ≤ 4 MiB unacknowledged. Authorization cost bounded
   contract of `bus-broker-core` and frozen schemas of `bus-wire`, and the test names kept (T10).
 - **Two protocols in `main` for a while** (O2): the supervisor serves `tilr.v1` and the bus side
   by side; nothing is released from `main` meanwhile (O5), and `remove-tilr-v1` ends it.
-- **Gaps between changes**: some guarantees hold only once a later change lands (instances are
-  restarted, not handed over, on a reload until `bus-reload`; non-owner callers see every pane
+- **Gaps between changes**: some guarantees hold only once a later change lands (tokens and
+  subscriptions are not handed over a reload until `bus-reload`; non-owner callers see every pane
   until `bus-pane-rights`; the bus is verified by the old test names only after
   `bus-test-clients`). Each such gap is named in the change that leaves it and in the one that
   closes it; `main` is not released in between (O5).

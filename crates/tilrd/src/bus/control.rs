@@ -27,7 +27,7 @@ use tilr_bus::bus::{
 use tilr_bus::{BusError, CONTENT_TYPE_JSON, Reply, methods};
 
 use super::authz::{AuthzRequest, ForCall};
-use super::broker::BrokerHandle;
+use super::broker::{BrokerHandle, NamespaceRule};
 use super::config::MAX_DRAIN_MS;
 use super::core::{Core, Registry};
 use super::identity::{CallCtx, Identity, Transport};
@@ -38,6 +38,7 @@ use super::streams::NativeMethod;
 /// instances).
 pub fn register(registry: &mut Registry, core: &Core) {
     let runner = runner::start(core);
+    registry.ready(runner.builtin_ready());
     let broker = core.broker.clone();
     macro_rules! method {
         ($name:expr, $handler:ident) => {{
@@ -265,7 +266,12 @@ async fn method_list(
             .providers
             .push(provider.to_owned());
     };
-    for spec in broker.native_methods() {
+    // A namespace held by a participant (`[namespaces]`) is not tilrd's to offer.
+    for spec in broker
+        .native_methods()
+        .into_iter()
+        .filter(|spec| !matches!(broker.namespace_rule(&spec.method), NamespaceRule::Held(_)))
+    {
         add(&spec, &Identity::Tilrd.to_string());
     }
     // A draining provider gets no new calls by method: it is not offered.

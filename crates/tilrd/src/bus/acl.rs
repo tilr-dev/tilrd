@@ -23,8 +23,7 @@
 //!   no Datalog (key epoch, revocation of the token and of its minters, the
 //!   instance's connection, expiry, origin), then the decision cache (1 s), then a
 //!   fresh Biscuit authorizer with the request's facts, the deterministic limits of
-//!   1000 facts and 100 iterations (a wall-clock limit of 50 ms is a backstop only,
-//!   and a decision it ends is never cached), and the policies of [`POLICIES`], which
+//!   1000 facts, 100 iterations and 1000 steps, and the policies of [`POLICIES`], which
 //!   read the authority block only: an appended block adds checks, never rights. Any
 //!   error is a denial.
 //! - **Expiry and renewal**: tokens live at most 24 h. A sweeper renews an instance's
@@ -124,9 +123,6 @@ const UNREGISTERED_GRACE: Duration = Duration::from_secs(1);
 /// The most rights facts a token's authority block may hold: with the request's
 /// facts it stays under the run limit of 1000 facts.
 const MAX_RIGHTS_FACTS: usize = 512;
-/// The wall-clock backstop of one decision; the deterministic limits of
-/// [`run_limits`] are the real bound (R7).
-const MAX_TIME: Duration = Duration::from_millis(50);
 /// The control actions (R3, `tilr.bus.v1` `bus.*` header); `server.reload` and
 /// `server.update` are their own actions. `server.command` is no right at all: it is
 /// the owner's on the Unix socket only.
@@ -149,8 +145,8 @@ pub const CONTROL_ACTIONS: &[&str] = &[
 /// `provide_prefix(p)`, `provide_any(true)`, `emit_subject(s)`, `emit_prefix(p)`,
 /// `emit_any(true)`, `subscribe_pattern(p)`, `subscribe_prefix(p)`,
 /// `subscribe_any(true)`, `control(a, i)`, `control_prefix(a, p)`, `control_any(a)`,
-/// `control_all(true)`; the pane facts (`pane_profile(n)`, ...) are minted for
-/// `bus-pane-rights` and not read here.
+/// `control_all(true)`. Pane decisions read the authority facts minted from
+/// the token’s pane rights.
 pub const POLICIES: &str = r#"
 allow if kind("bus");
 allow if kind("call"), method($m), call($m);
@@ -177,21 +173,18 @@ allow if kind("control_gate"), action($a), control($a, $i);
 allow if kind("control_gate"), action($a), control_prefix($a, $p);
 allow if kind("control_gate"), control("*", $i);
 allow if kind("control_gate"), control_prefix("*", $p);
-allow if kind("event");
-allow if kind("pane");
-deny if true;
 "#;
 
-/// The run limits of one decision (R7): 1000 facts, 100 iterations and
-/// biscuit-auth's step budget (1000 steps) bound the work the same way on every
-/// machine; the time limit only stops a run that the machine's load stretches far
-/// beyond them, and its denial is not cached.
+/// Bound a decision by Datalog work (R7) so descheduling cannot exhaust its budget.
 fn run_limits() -> AuthorizerLimits {
     AuthorizerLimits {
         max_facts: 1000,
         max_iterations: 100,
-        max_time: MAX_TIME,
-        ..AuthorizerLimits::default()
+        max_steps: 1000,
+        // Biscuit requires a deadline. Use its maximum serializable duration as
+        // an effectively disabled timer. Duration::MAX would overflow Instant
+        // when Biscuit computes the deadline.
+        max_time: Duration::from_nanos(u64::MAX),
     }
 }
 
@@ -602,9 +595,9 @@ const UNREADABLE: &str = "an appended block does not read";
 /// fact, no rule, no scope, no public key), at most [`MAX_BLOCK_CHECKS`] queries,
 /// each reading only [`REQUEST_FACTS`] with at most [`MAX_CHECK_PREDICATES`]
 /// predicates, and at most [`MAX_BLOCK_OPS`] expression operations, none of them a
-/// closure over values (`.all`, `.any`), a regex or an extern function. Biscuit
-/// checks its time limit only between checks, so one check must never be costly:
-/// with one binding per check and a bounded expression it never is. Anything it does
+/// closure over values (`.all`, `.any`), a regex or an extern function. These
+/// restrictions keep each check to one binding and bound expression work along
+/// with Biscuit's step budget. Anything it does
 /// not know is refused: a field the schema does not have, a schema version above
 /// biscuit-auth's, an unknown kind or operation.
 /// `symbols`: the token's symbol table up to the block before; the block's own are
@@ -1222,16 +1215,23 @@ fn request_facts<'a>(request: &AuthzRequest<'a>) -> Result<Request<'a>, Denied> 
                 },
             }
         }
-        AuthzRequest::Event { subject, scope } => {
+        AuthzRequest::Event {
+            subject,
+            scope,
+            owner,
+        } => {
             facts.push(fact("subject", &[s(subject)]));
             facts.push(fact("scope", &[s(scope)]));
+            if !owner.is_empty() {
+                facts.push(fact("pane_creator", &[s(owner)]));
+            }
             Request {
                 kind: "event",
                 what: format!("receive {subject}"),
                 audit: format!("subject={subject}"),
                 target: "",
                 facts,
-                key: vec![subject, scope],
+                key: vec![subject, scope, owner],
             }
         }
         AuthzRequest::PaneCreate {
@@ -1322,6 +1322,7 @@ impl Acl {
         };
         let policies = AuthorizerBuilder::new()
             .code(POLICIES)
+            .and_then(|builder| builder.code(super::core::pane_rights::POLICIES))
             .expect("the policies parse")
             .set_limits(run_limits());
         Self {
@@ -1743,9 +1744,8 @@ impl Acl {
         result.map_err(Denied::new)
     }
 
-    /// A fresh Biscuit authorizer for one request (R6, R7); whether its result may
-    /// be cached (not when the wall-clock backstop ended it: the load of the
-    /// moment, not the token, decided).
+    /// Decide with a fresh Biscuit authorizer (R6, R7). If the library reports a
+    /// timeout, keep that transient error out of the decision cache.
     fn datalog(
         &self,
         parsed: &Parsed,
@@ -2055,9 +2055,12 @@ impl Acl {
             }
             instances
                 .iter()
+                // A seat younger than UNREGISTERED_GRACE may be of a connection being
+                // greeted: its Hello checks mark it seen before the broker registers it.
                 .filter(|(_, seat)| {
                     !open.contains(&seat.conn)
-                        && (seat.seen || seat.made.elapsed() > UNSEEN_INSTANCE)
+                        && ((seat.seen && seat.made.elapsed() >= UNREGISTERED_GRACE)
+                            || seat.made.elapsed() > UNSEEN_INSTANCE)
                 })
                 .map(|(rid, _)| rid.clone())
                 .collect()
@@ -3036,7 +3039,7 @@ mod tests {
         }));
         // Reserved namespaces are tilrd's alone.
         assert!(!ok(AuthzRequest::Emit {
-            subject: "pane.exited"
+            subject: "server.reloaded"
         }));
         assert!(ok(AuthzRequest::Subscribe { pattern: ">" }));
         let call_only = holder(minted(&f, &rights(|r| r.call = strings(&["*"]))));
@@ -3483,7 +3486,14 @@ mod tests {
         // or no right reaches is a control method: one added to the core without
         // its action would be a plain call that `call = ["bus.*"]` reaches.
         for method in tilr_bus::methods::CORE.iter().map(|m| m.name) {
-            let open = ["bus.ping", "bus.renew", "server.info", "server.command"];
+            // `bus.authorize`: a plain call; the broker answers it to a namespace's holder only.
+            let open = [
+                "bus.ping",
+                "bus.renew",
+                "bus.authorize",
+                "server.info",
+                "server.command",
+            ];
             if !(method.starts_with("bus.") || method.starts_with("server."))
                 || open.contains(&method)
             {
@@ -3529,6 +3539,7 @@ mod tests {
             &rights(|r| {
                 r.call = strings(&["pane.*", "bus.*"]);
                 r.control = strings(&["*"]);
+                r.pane = strings(&["unrestricted", "access:any"]);
             }),
         );
         let only = |method: &str| {
@@ -3595,7 +3606,7 @@ mod tests {
                 target,
             },
         };
-        assert!(ok(&target, at("x")));
+        f.acl.authorize(&owner, Some(&target), &at("x")).unwrap();
         assert!(!ok(&target, at("y")));
         assert!(!ok(&target, at("")));
         // One fact of each per request: a follow-up check adds no second `method`.
@@ -3939,6 +3950,8 @@ mod tests {
             transport: Transport::InstanceFd,
             peer: Peer::Child { pid: None },
             check: None,
+            resumed: false,
+            unread: bytes::Bytes::new(),
         };
         let hello = Hello {
             protocol_version: 1,
@@ -4253,7 +4266,13 @@ mod tests {
         let f = fixture("s");
         // A wide connection, a narrow per-call credential: the method's per-instance
         // checks with the call's credential follow the credential alone.
-        let wide = holder(minted(&f, &rights(|r| r.control = strings(&["*"]))));
+        let wide = holder(minted(
+            &f,
+            &rights(|r| {
+                r.control = strings(&["*"]);
+                r.pane = strings(&["access:any"]);
+            }),
+        ));
         let narrow = minted(&f, &rights(|r| r.control = strings(&["reload:t-1"])));
         let control = |instance| AuthzRequest::Control {
             action: "reload",
@@ -4302,7 +4321,8 @@ mod tests {
                 target: "",
             },
         };
-        assert!(f.acl.authorize(&wide, Some(&narrow.bytes), &pane).is_ok());
+        assert!(f.acl.authorize(&wide, None, &pane).is_ok());
+        assert!(f.acl.authorize(&wide, Some(&narrow.bytes), &pane).is_err());
     }
 
     #[test]
@@ -4782,36 +4802,74 @@ mod tests {
     }
 
     #[test]
-    fn a_timeout_is_denied_and_never_cached() {
+    fn descheduling_does_not_deny_a_valid_request() {
+        let _clock = lock(&CLOCK_LOCK);
         let mut f = fixture("s");
-        assert_eq!(run_limits().max_time, Duration::from_millis(50));
-        assert_eq!(run_limits().max_facts, 1000);
-        assert_eq!(run_limits().max_iterations, 100);
-        assert_eq!(run_limits().max_steps, 1000);
-        let p = holder(minted(&f, &rights(|r| r.call = strings(&["test.*"]))));
-        let echo = call("test.echo", "");
-        // A machine so loaded that the backstop ends the run: denied this once.
+        let token = f
+            .acl
+            .mint_instance(
+                &Identity::Instance("provider".into()),
+                &rights(|r| r.call = strings(&["test.*"])),
+                7,
+                true,
+                "",
+            )
+            .unwrap();
+        let p = holder(token);
         let acl = Arc::get_mut(&mut f.acl).unwrap();
-        acl.policies =
-            AuthorizerBuilder::new()
-                .code(POLICIES)
-                .unwrap()
-                .set_limits(AuthorizerLimits {
-                    max_time: Duration::ZERO,
-                    ..run_limits()
-                });
+        acl.policies = acl
+            .policies
+            .clone()
+            .check("check if true.extern::pause()")
+            .unwrap()
+            .register_extern_func(
+                "pause".into(),
+                biscuit_auth::datalog::ExternFunc::new(Arc::new(|value, _| {
+                    // Hold an in-flight check past the old deadline without
+                    // relying on machine load or doing extra Datalog work.
+                    let deadline = Instant::now() + Duration::from_millis(50);
+                    while Instant::now() <= deadline {
+                        std::hint::spin_loop();
+                    }
+                    Ok(value)
+                })),
+            );
+        f.acl.authorize(&p, None, &call("test.echo", "")).unwrap();
+        assert_eq!(lock(&f.acl.decisions).len(), 1);
+    }
+
+    #[test]
+    fn token_checks_exceeding_the_step_budget_are_denied() {
+        let _clock = lock(&CLOCK_LOCK);
+        let f = fixture("s");
+        let token = minted(&f, &rights(|r| r.call = strings(&["test.*"])));
+        let predicates = ["kind(\"call\")"; MAX_CHECK_PREDICATES].join(", ");
+        let checks = format!("check if {predicates};\n").repeat(MAX_BLOCK_CHECKS);
+        let mut credential = tilr_bus::Credential::from_bytes(token.bytes);
+        // Each check has one binding. The blocks individually fit the token's
+        // shape limits, but evaluating them together costs over 1000 steps.
+        for _ in 0..4 {
+            credential = credential.attenuate(&checks).unwrap();
+        }
+        let bytes = credential.as_bytes();
+        let parsed = f.acl.verify(bytes).unwrap();
+        let request = call("test.echo", "");
+        let owner = Principal::tilrd();
+        let facts = request_facts(&request).unwrap();
+        assert!(matches!(
+            f.acl
+                .datalog_run(&parsed, &owner.identity.to_string(), &owner.origin, &facts),
+            Err(TokenError::RunLimit(
+                biscuit_auth::error::RunLimit::TooManySteps
+            ))
+        ));
         assert_eq!(
-            f.acl.authorize(&p, None, &echo).unwrap_err().reason,
+            f.acl
+                .authorize(&owner, Some(bytes), &request)
+                .unwrap_err()
+                .reason,
             "authorization limit reached"
         );
-        assert!(lock(&f.acl.decisions).is_empty());
-        let acl = Arc::get_mut(&mut f.acl).unwrap();
-        acl.policies = AuthorizerBuilder::new()
-            .code(POLICIES)
-            .unwrap()
-            .set_limits(run_limits());
-        assert!(f.acl.authorize(&p, None, &echo).is_ok());
-        assert_eq!(lock(&f.acl.decisions).len(), 1);
     }
 
     #[test]

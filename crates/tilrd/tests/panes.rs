@@ -97,8 +97,14 @@ async fn bells_are_reported_once_a_second() {
     let mut client = Client::connect(&server).await;
     let pane = client.open_pane().await;
     client.type_line(pane, &command).await;
-    release_activity_fifo(&mut release);
-    client.wait_screen("bell-phase-1").await;
+    // `PaneActivity` keeps no order with the pane's frames (README "Pane
+    // activity"): a late one (`forward-pane-activity`) comes after the screen
+    // that shows the bell rang, so the test waits for the bells it counts.
+    std::fs::write(
+        server.dir.join("failpoints"),
+        "forward-pane-activity=sleep:300",
+    )
+    .unwrap();
     let bells = |client: &Client| {
         client
             .activities
@@ -107,6 +113,20 @@ async fn bells_are_reported_once_a_second() {
             .cloned()
             .collect::<Vec<_>>()
     };
+    async fn wait_bells(client: &mut Client, count: usize) {
+        while client
+            .activities
+            .iter()
+            .filter(|a| a.kind == PaneActivityKind::Bell as i32)
+            .count()
+            < count
+        {
+            client.next().await.expect("connection closed");
+        }
+    }
+    release_activity_fifo(&mut release);
+    client.wait_screen("bell-phase-1").await;
+    wait_bells(&mut client, 1).await;
     let first = bells(&client);
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].pane_id, pane.to_string());
@@ -114,10 +134,12 @@ async fn bells_are_reported_once_a_second() {
     set_test_time(&clock, START + 999_000);
     release_activity_fifo(&mut release);
     client.wait_screen("bell-phase-2").await;
-    assert_eq!(bells(&client).len(), 1);
     set_test_time(&clock, START + 1_000_000);
     release_activity_fifo(&mut release);
     client.wait_screen("bell-phase-3").await;
+    wait_bells(&mut client, 2).await;
+    // The bells of a pane come in the order it rang them: had the one of
+    // phase 2 (999 ms after the first) been reported, it would be the second.
     let reported = bells(&client);
     assert_eq!(reported.len(), 2);
     assert_eq!(reported[1].at_ms, (START + 1_000_000) / 1000);
@@ -551,6 +573,32 @@ async fn a_malformed_packet_gets_an_error_and_the_connection_stays() {
         .await
         .unwrap();
     assert!(client.error().await.contains("bad packet"));
+    assert!(client.list_panes().await.is_empty());
+}
+
+#[tokio::test]
+async fn server_identity_must_fit_in_the_stamped_packet() {
+    let server = Server::start(&[]);
+    let mut client = Client::connect_silent(&server).await;
+    client.client_id = "body-limit-test".into();
+    client.hello().await;
+
+    let mut raw = RawInput {
+        pane_id: PaneId::new_v4().to_string(),
+        data: Bytes::from(vec![0; tilr_proto::MAX_BODY]),
+    };
+    // Both protobuf length prefixes keep their widths after trimming.
+    let envelope_len = Msg::Raw(raw.clone()).encoded_len();
+    let overhead = envelope_len - raw.data.len();
+    raw.data.truncate(tilr_proto::MAX_BODY - overhead);
+    let msg = ClientMessage::from(Msg::Raw(raw));
+    assert_eq!(prost::Message::encoded_len(&msg), tilr_proto::MAX_BODY);
+    client
+        .ws
+        .send(Message::Binary(tilr_proto::encode(&msg)))
+        .await
+        .unwrap();
+    assert!(client.error().await.starts_with("bad packet:"));
     assert!(client.list_panes().await.is_empty());
 }
 

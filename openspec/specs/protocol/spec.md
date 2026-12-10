@@ -234,7 +234,7 @@ while its probes are pending.
 **ID**: protocol-input-delivery-identities-have-a-bounded-lifetime
 Clients SHALL finalize only after all admitted input is acknowledged. The server SHALL remove finalized identities immediately and disconnected identities after one hour without reconnect. Reconnect before expiry SHALL cancel the deadline. Cleanup SHALL preserve queued PTY bytes. Neither delivery counters nor disconnect deadlines SHALL survive exec. Protocol version SHALL remain 1.
 
-**Verified by**: `input_delivery::finalized_sessions_do_not_accumulate_delivery_history`, `input_delivery::expired_sessions_are_removed_but_active_sessions_are_retained`, `input_delivery::expiry_preserves_pending_bytes_without_stale_ack_markers`, `input_delivery::clients_cannot_forge_internal_delivery_cleanup`, `supervisor::tests::input_retention_expires_at_one_hour_and_reconnect_cancels_it`, `client::normal_detach_finalizes_its_acknowledged_input`, `session::input_delivery_tests::normal_disconnect_drains_input_before_finalizing`.
+**Verified by**: `input_delivery::finalized_sessions_do_not_accumulate_delivery_history`, `input_delivery::expired_sessions_are_removed_but_active_sessions_are_retained`, `input_delivery::expiry_preserves_pending_bytes_without_stale_ack_markers`, `input_delivery::clients_cannot_forge_internal_delivery_cleanup`, `supervisor::tests::input_retention_expires_at_one_hour_and_reconnect_cancels_it`, `client::normal_detach_finalizes_its_acknowledged_input`, `session::input_delivery_tests::normal_disconnect_drains_input_before_finalizing`, unit test `provider::serve::tests::sessions_end_when_the_provider_carries_on_after_a_reload` (crates/tilr-panes/src/provider/serve.rs).
 
 #### Scenario: Many completed client sessions
 - **WHEN** successive identities stop admitting input, receive all acknowledgements, send `FinalizeInput` and close
@@ -262,6 +262,32 @@ A client observing a handshake refusal SHALL accept WebSocket Ping and Pong cont
 - **THEN** the client accepts the control frame and continues waiting for closure
 - **AND** the connection closes without another application message
 
+### Requirement: Anonymous resize updates pane size without an input acknowledgement
+**ID**: protocol-anonymous-resize-updates-pane-size-without-an-input-acknowledgement
+The server SHALL publish the applied size change from an unnumbered resize by a client without a stable identity and SHALL send no `InputAck` for that resize.
+
+#### Scenario: Anonymous client resizes a running pane
+- **WHEN** a greeted client without `Hello.client_id` sends an unnumbered `Resize` that changes a running pane's size
+- **THEN** the server broadcasts a `PaneList` with the applied size and sends no `InputAck` for that resize
+
+### Requirement: Messages after Hello are processed in order
+**ID**: protocol-messages-after-hello-are-processed-in-order
+The server SHALL queue known messages received while a valid Hello waits for pane input probes and process them in arrival order after sending its HelloAck. The queue SHALL be limited to 128 packets and 64 MiB per connection. If either limit would be exceeded, the server SHALL send Error with message "too much data before HelloAck" and close the connection.
+
+**Verified by**: `input_delivery::pipelined_requests_wait_for_each_hello_ack`, `input_delivery::pipelined_requests_are_bounded_while_hello_waits`.
+
+#### Scenario: Requests arrive during an input probe
+- **WHEN** a client sends two requests after a valid Hello while a pane input probe is still pending
+- **THEN** the server sends HelloAck when the probe completes and then processes both requests in arrival order
+
+#### Scenario: Repeated Hello
+- **WHEN** a greeted client sends another valid Hello and pipelines requests while its probe is pending
+- **THEN** the server sends the new HelloAck before processing those requests in arrival order
+
+#### Scenario: Pending queue exceeds its limit
+- **WHEN** a known message would exceed the packet count or payload size limit while Hello is pending
+- **THEN** the server sends Error "too much data before HelloAck", closes the connection, and discards the queued packets
+
 ## Notes
 
 - Requirements without a test: none. Partly untested: the 64 MiB decompression cap of "Compression of large bodies".
@@ -269,4 +295,4 @@ A client observing a handshake refusal SHALL accept WebSocket Ping and Pong cont
 - `"agent"` in `HelloAck.features` is listed whenever forwarding is on, whatever the client's `Hello.features`; what the client's `"agent"` gates is `StreamOpen` (see `ssh-agent-forwarding`).
 - The rule for later changes (README "Protocol", the tilr.proto header, openspec/config.yaml): before the first public release, all protocol changes use version 1 without a bump. Afterward, bump `PROTOCOL_VERSION` only for a change incompatible with a client or server of the previous public release, once per release as a separate step in its release milestone. A feature names only a capability a server can be run without; a change a peer may ignore needs neither a bump nor a feature. A process rule, not an observable behavior.
 - File names that are not UTF-8 (`*_bytes` twins) are a rule of the files protocol only: see the `files` spec.
-- The supervisor-to-pane-process framing (u32 LE length, kind byte; crates/tilrd/src/link.rs) is internal and not part of the client protocol.
+- The pane-provider-to-pane-process framing (u32 LE length, kind byte; crates/tilr-panes/src/link.rs) is internal and not part of the client protocol.

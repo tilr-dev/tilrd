@@ -160,6 +160,24 @@ async def test_connects_over_fd_socket_and_websocket(scope: Scope) -> None:
     assert "TILR_BUS_CREDENTIAL" in error.message
 
 
+def test_the_bus_descriptor_is_kept_from_child_processes() -> None:
+    import socket
+
+    from tilr_bus._transport import open_fd
+
+    async def take() -> None:
+        ours, theirs = socket.socketpair()
+        fd = ours.detach()
+        # As the server leaves it: inheritable.
+        os.set_inheritable(fd, True)
+        link = await open_fd(fd)
+        assert not os.get_inheritable(fd)
+        await link.close()
+        theirs.close()
+
+    asyncio.run(take())
+
+
 @scenario(60)
 async def test_instances_and_a_token_participant_connect_over_fd_socket_and_websocket(
     scope: Scope,
