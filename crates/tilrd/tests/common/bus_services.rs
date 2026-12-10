@@ -149,17 +149,51 @@ pub fn fifo_held(path: &Path) -> (oneshot::Receiver<()>, oneshot::Receiver<()>) 
             return;
         }
         let _ = opened_tx.send(());
-        let mut extra = [0];
         tokio::select! {
             _ = closed_tx.closed() => {},
-            result = read_fifo(&reader, &mut extra) => {
-                if matches!(result, Ok(0)) {
+            ended = writers_closed(reader) => {
+                if matches!(ended, Ok(true)) {
                     let _ = closed_tx.send(());
                 }
             }
         }
     });
     (opened, closed)
+}
+
+/// Whether every writer of the FIFO closed it without writing more: a blocking
+/// read on a thread, which returns 0 then. Not a read through `AsyncFd`: on macOS
+/// kqueue and poll never report that a FIFO's last writer closed, so such a read
+/// waits forever (as of 2026-12-10, macOS 27.2.1; recheck: `cargo nextest run -p
+/// tilrd --test bus_terminal fifo_held` with this read made through `read_fifo`).
+fn writers_closed(reader: AsyncFd<File>) -> oneshot::Receiver<bool> {
+    let mut file = reader.into_inner();
+    set_blocking(&file);
+    let (tx, rx) = oneshot::channel();
+    // A detached thread: if a writer never closes, it ends with the test process.
+    std::thread::spawn(move || {
+        let mut extra = [0];
+        let read = loop {
+            match file.read(&mut extra) {
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                read => break read,
+            }
+        };
+        let _ = tx.send(matches!(read, Ok(0)));
+    });
+    rx
+}
+
+fn set_blocking(file: &File) {
+    use std::os::fd::AsRawFd;
+
+    let fd = file.as_raw_fd();
+    // SAFETY: fd is the open descriptor `file` owns for the duration of both calls.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    assert!(flags >= 0, "F_GETFL: {}", std::io::Error::last_os_error());
+    // SAFETY: as above; only the file status flags change.
+    let result = unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) };
+    assert_eq!(result, 0, "F_SETFL: {}", std::io::Error::last_os_error());
 }
 
 /// `/bin/sh -c` holding the FIFO `fifo` open on descriptor 3 while `sleep`
