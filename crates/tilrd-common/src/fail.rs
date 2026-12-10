@@ -31,6 +31,12 @@
 //! Aborting that task does not cancel its blocking thread: the controller
 //! must release or close the connection (or terminate the test process).
 //!
+//! The start of a child the bus runner names ([`spawning`]) has points of its
+//! own: `spawn:<name>` before it waits for its turn, `spawn-waits:<name>` when
+//! another start holds the turn, and on macOS `spawn-pipe-<n>:<name>` right
+//! after the `n`th pipe the standard library makes for it (tilrd's `pipe`
+//! hook), before that pipe is marked close-on-exec.
+//!
 //! A test that only learns the name of a point once the server runs (the id of
 //! a pane, say) puts more of the same into the file `TILR_FAILPOINTS_FILE`
 //! names; it is read every time a point is passed.
@@ -89,6 +95,84 @@ pub fn scoped(name: &str) -> String {
 #[inline(always)]
 pub fn point(_name: &str) -> Result<()> {
     Ok(())
+}
+
+/// The child a thread is starting, named for the points of its start
+/// ([`spawning`]), and how many pipes the thread made for it.
+#[cfg(feature = "failpoints")]
+struct Start {
+    name: String,
+    pipes: usize,
+}
+
+#[cfg(feature = "failpoints")]
+thread_local! {
+    static START: std::cell::RefCell<Option<Start>> = const { std::cell::RefCell::new(None) };
+}
+
+/// While it lives, the points of a start on this thread ([`spawn_point`],
+/// [`spawn_pipe`]) carry the name it was made with.
+pub struct Spawning(());
+
+/// Name what this thread starts until the returned guard is dropped: its points
+/// are `<point>:<name>`.
+pub fn spawning(name: &str) -> Spawning {
+    #[cfg(feature = "failpoints")]
+    START.with(|start| {
+        *start.borrow_mut() = Some(Start {
+            name: name.to_owned(),
+            pipes: 0,
+        });
+    });
+    #[cfg(not(feature = "failpoints"))]
+    let _ = name;
+    Spawning(())
+}
+
+impl Drop for Spawning {
+    fn drop(&mut self) {
+        #[cfg(feature = "failpoints")]
+        let _ = START.try_with(|start| start.borrow_mut().take());
+    }
+}
+
+/// The point `<point>:<name>` of the start this thread is in ([`spawning`]); none
+/// outside one.
+#[cfg(feature = "failpoints")]
+pub fn spawn_point(point: &str) -> Result<()> {
+    let name = START
+        .try_with(|start| start.borrow().as_ref().map(|start| start.name.clone()))
+        .ok()
+        .flatten();
+    match name {
+        Some(name) => self::point(&format!("{point}:{name}")),
+        None => Ok(()),
+    }
+}
+
+#[cfg(not(feature = "failpoints"))]
+#[inline(always)]
+pub fn spawn_point(_point: &str) -> Result<()> {
+    Ok(())
+}
+
+/// A pipe was just made on this thread: in a start ([`spawning`]) the point
+/// `spawn-pipe-<n>:<name>` of its `n`th pipe.
+#[cfg(feature = "failpoints")]
+pub fn spawn_pipe() -> Result<()> {
+    let numbered = START
+        .try_with(|start| {
+            start.borrow_mut().as_mut().map(|start| {
+                start.pipes += 1;
+                format!("spawn-pipe-{}:{}", start.pipes, start.name)
+            })
+        })
+        .ok()
+        .flatten();
+    match numbered {
+        Some(point) => self::point(&point),
+        None => Ok(()),
+    }
 }
 
 /// What the test set for the point `name`, if anything.

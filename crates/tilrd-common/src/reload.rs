@@ -359,8 +359,10 @@ fn release_held_signals() {
 /// Start a child with none of [`HELD`] blocked: `spawn` runs with them let
 /// in on this thread, whose mask a child inherits. The supervisor's threads
 /// have them blocked ([`serve_signals`]); a reload's exec waits until no
-/// thread is in here ([`hold_everywhere`]).
+/// thread is in here ([`hold_everywhere`]). One child of this process starts
+/// at a time ([`one_start_at_a_time`]).
 pub fn spawn_unblocked<T>(spawn: impl FnOnce() -> T) -> T {
+    let _turn = one_start_at_a_time();
     let Some(thread) = SIGNAL_THREAD.get() else {
         return spawn();
     };
@@ -377,6 +379,29 @@ pub fn spawn_unblocked<T>(spawn: impl FnOnce() -> T) -> T {
     // A test makes the start of a child panic here.
     let _ = crate::fail::point("spawn-unblocked");
     spawn()
+}
+
+/// The turn of one start of a child: held from before the standard library
+/// makes the child's pipes until `spawn` returns. Where there is no `pipe2`
+/// (macOS) it makes each pipe with `pipe` and marks it close-on-exec after; a
+/// child another thread forks in between keeps that pipe across its exec. Kept
+/// so, the pipe that reports a failed exec has the start that made it wait for
+/// its end until that other child exits, and a child that runs for good holds
+/// the start for good. Taken before [`SignalThread`]'s state, so a thread
+/// waiting for its turn is not counted as spawning by [`hold_everywhere`].
+fn one_start_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    use std::sync::{Mutex, TryLockError};
+    static TURN: Mutex<()> = Mutex::new(());
+    // A start that panicked left nothing to undo: the lock only orders starts.
+    match TURN.try_lock() {
+        Ok(turn) => turn,
+        Err(TryLockError::Poisoned(err)) => err.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            // A test holds a start here while another one has the turn.
+            let _ = crate::fail::spawn_point("spawn-waits");
+            TURN.lock().unwrap_or_else(|err| err.into_inner())
+        }
+    }
 }
 
 /// A thread in [`spawn_unblocked`]: dropped, it blocks [`HELD`] on the
