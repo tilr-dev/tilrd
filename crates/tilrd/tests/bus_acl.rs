@@ -1011,6 +1011,74 @@ async fn a_childs_own_name_has_no_dot() {
     );
 }
 
+/// Two instances that start at once both start, whatever the order of their forks.
+/// On macOS the standard library makes the pipe that reports a failed exec with
+/// `pipe` and marks it close-on-exec only after; a child forked by another thread in
+/// between keeps its write end across its exec, and the start waits for the end of
+/// that pipe until that child exits (`a` here never does). The test holds the start
+/// of `a.b` right after that pipe is made (its third: stdout, stderr, then that one)
+/// until `a` has forked or waits for its turn. Linux makes it close-on-exec at once.
+#[cfg(all(feature = "failpoints", target_os = "macos"))]
+#[tokio::test]
+async fn instances_starting_at_once_both_start() {
+    let (file_a, _scratch_a) = token_file("a");
+    let (file_ab, _scratch_ab) = token_file("a.b");
+    let rights: &[(&str, &[&str])] = &[("call", &["test.*"])];
+    let server = start_with_instances("");
+    let owner = server.owner().await;
+    for name in ["t-1", "t-2"] {
+        wait_up(&server, &owner, name).await;
+    }
+    let pauses = PauseController::bind(&server.dir);
+    let failpoints = server.dir.join("failpoints");
+    std::fs::write(
+        &failpoints,
+        "spawn:a=pause;spawn:a.b=pause;spawn-pipe-3:a.b=pause;spawn-waits:a=pause",
+    )
+    .unwrap();
+    std::fs::write(
+        server.dir.join("config/bus.toml"),
+        instances_toml(&format!(
+            "{}{}",
+            socket_instance("a", &file_a, rights),
+            socket_instance("a.b", &file_ab, rights)
+        )),
+    )
+    .unwrap();
+    let applying = tokio::spawn({
+        let owner = owner.clone();
+        async move { reload_config(&owner).await }
+    });
+
+    // Both have taken their lists of descriptors to close in the child, so the list
+    // of `a` has none of the pipes `a.b` makes next.
+    let starts = ["spawn:a", "spawn:a.b"];
+    let (first, first_held) = pauses.wait_any(&starts).await;
+    let (second, second_held) = pauses.wait_any(&starts).await;
+    assert_ne!(first, second);
+    let (a_held, ab_held) = if first == "spawn:a" {
+        (first_held, second_held)
+    } else {
+        (second_held, first_held)
+    };
+    ab_held.release().await;
+    let window = pauses.wait("spawn-pipe-3:a.b").await;
+    a_held.release().await;
+    let waiting = tokio::select! {
+        (_, waits) = pauses.wait_any(&["spawn-waits:a"]) => Some(waits),
+        _ = wait_logged(&server, &["instance a started"]) => None,
+    };
+    std::fs::write(&failpoints, "").unwrap();
+    window.release().await;
+    if let Some(waits) = waiting {
+        waits.release().await;
+    }
+
+    as_instance(&server, "a.b", &file_ab).await;
+    as_instance(&server, "a", &file_a).await;
+    applying.await.unwrap().unwrap();
+}
+
 /// The owner names any token but a child's: `instance.` and `token.` are the
 /// prefixes of what instances and tokens mint, so the owner cannot make a second
 /// participant of a child's name.
