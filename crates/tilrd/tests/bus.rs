@@ -12,6 +12,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use common::bus::{BusOptions, BusServer, TcpAuth, text};
 use common::bus_streams::within;
+use common::bus_web::{activate, close_window, window};
 use common::{Client, TIMEOUT};
 use futures_util::FutureExt;
 use tilr_bus::bus::{
@@ -338,35 +339,11 @@ async fn calls_go_round_robin_over_the_providers() {
     assert_eq!(error.code, codes::UNAVAILABLE);
 }
 
-/// A window providing `ui.notify` for the last active one; it answers its name.
-async fn window(server: &BusServer, name: &'static str) -> tilr_bus::Bus {
-    server
-        .owner_with(ConnectOptions::new(name).provide(
-            MethodSpec::unary("ui.notify").with_select(Select::LastActive),
-            Handler::unary(move |_: Request| async move { Ok(name) }),
-        ))
-        .await
-}
-
-/// Activate, and know the broker has taken it: what one connection sends is
-/// handled in order, so the ping's reply comes after.
-async fn activate(bus: &tilr_bus::Bus) {
-    within(bus.activate()).await.unwrap();
-    let _: PingReply = bus
-        .call_typed(
-            "bus.ping",
-            &PingRequest { nonce: 1 },
-            CallOptions::default(),
-        )
-        .await
-        .unwrap();
-}
-
 #[tokio::test]
 async fn last_active_goes_to_the_provider_that_activated_last() {
     let server = start();
-    let w1 = window(&server, "w-1").await;
-    let w2 = window(&server, "w-2").await;
+    let w1 = server.owner_with(window("w-1")).await;
+    let w2 = server.owner_with(window("w-2")).await;
     let owner = server.owner().await;
     // None activated: the last connected.
     assert_eq!(owner_calls(&owner, "ui.notify", "").await.unwrap(), "w-2");
@@ -376,15 +353,7 @@ async fn last_active_goes_to_the_provider_that_activated_last() {
         assert_eq!(owner_calls(&owner, "ui.notify", "").await.unwrap(), "w-1");
     }
     // The active one gone (the broker logs it once it has let go): the other.
-    let gone = format!("connection={} ", w1.connection_id());
-    drop(w1);
-    server
-        .wait_logged_event("w-1 is not gone", |lines| {
-            lines
-                .iter()
-                .any(|line| line.contains("bus participant gone") && line.contains(&gone))
-        })
-        .await;
+    close_window(&server, w1).await;
     assert_eq!(owner_calls(&owner, "ui.notify", "").await.unwrap(), "w-2");
     drop(w2);
 }

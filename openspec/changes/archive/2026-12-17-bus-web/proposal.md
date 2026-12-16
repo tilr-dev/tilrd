@@ -1,12 +1,7 @@
 # Proposal: Tilr Web pages as bus participants
 
-Зависит от: bus-streams-events, bus-pane-rights
-
-Стартует после: bus-broker-core (contract); мержится после: bus-streams-events, bus-pane-rights
-
-Владеет: origin rules in `bus/acl.rs` (after `bus-rights`; the handshake's `Origin` reaches
-them in `HelloContext.origin`, so `bus/transport.rs` is not edited here), `tests/common/bus_web.rs`,
-`crates/tilrd/tests/bus_web.rs`, README "The bus" Tilr Web subsection.
+The change covers origin checks in `bus/acl.rs`, the page fixtures and integration tests,
+and the Tilr Web guide. The handshake already supplies `HelloContext.origin`.
 
 ## Why
 

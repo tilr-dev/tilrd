@@ -1,6 +1,6 @@
 //! Biscuit tokens (R1-R8): the root key, minting, verification with its caches,
 //! revocation, and `bus.token`, `bus.renew`, `bus.revoke`, `bus.rotate_key`;
-//! `bus-web` adds the origin rules (W2).
+//! Origin bindings apply at Hello, credential updates and authorization (W2).
 //!
 //! Owner: `bus-rights`.
 //!
@@ -283,6 +283,8 @@ struct Parsed {
     /// SHA-256 of its bytes.
     hash: [u8; 32],
     meta: Meta,
+    /// Literal origin checks in signed attenuation blocks.
+    appended_origins: Vec<String>,
     identity: Identity,
     /// The revocation ids of each block, hex, the authority block's first ([`block_rids`]).
     rids: Vec<Vec<String>>,
@@ -569,11 +571,11 @@ pub const REQUEST_FACTS: &[&str] = &[
     "pane_creator",
 ];
 
-/// Whether every appended block of `biscuit` is one a decision stays cheap with
+/// Collect literal origin bindings while checking that decisions stay cheap
 /// (R7), read from the block's signed bytes as the authorizer reads them, never
 /// from printed source: Biscuit prints symbols unescaped, so a name can carry
 /// source text that reads as something else.
-fn check_appended_blocks(biscuit: &Biscuit) -> Result<(), String> {
+fn check_appended_blocks(biscuit: &Biscuit) -> Result<Vec<String>, String> {
     use biscuit_auth::datalog::SymbolTable;
     // The token's symbol table as Biscuit makes it (third-party blocks are refused
     // before): the default symbols, then each block's, in order. Each appended block
@@ -584,10 +586,11 @@ fn check_appended_blocks(biscuit: &Biscuit) -> Result<(), String> {
         Some((symbols, container))
     };
     let (mut symbols, container) = read().ok_or_else(|| UNREADABLE.to_owned())?;
+    let mut origins = Vec::new();
     for signed in &container.blocks {
-        check_appended_block(&signed.block, &mut symbols)?;
+        check_appended_block(&signed.block, &mut symbols, &mut origins)?;
     }
-    Ok(())
+    Ok(origins)
 }
 
 const UNREADABLE: &str = "an appended block does not read";
@@ -606,6 +609,7 @@ const UNREADABLE: &str = "an appended block does not read";
 fn check_appended_block(
     data: &[u8],
     symbols: &mut biscuit_auth::datalog::SymbolTable,
+    origins: &mut Vec<String>,
 ) -> Result<(), String> {
     use biscuit_auth::builder::{Binary, Check, CheckKind, Convert as _, Op, Unary};
     use biscuit_auth::format::{convert, schema};
@@ -655,7 +659,19 @@ fn check_appended_block(
         .map_err(|_| unreadable())?;
     for check in &checks {
         match check.kind {
-            CheckKind::One | CheckKind::All | CheckKind::Reject => {}
+            // Only a standalone `check if origin("...")` binds the connection.
+            // Alternatives and request-dependent checks stay with the authorizer.
+            CheckKind::One => {
+                if let [query] = check.queries.as_slice()
+                    && query.expressions.is_empty()
+                    && let [predicate] = query.body.as_slice()
+                    && predicate.name == "origin"
+                    && let [biscuit_auth::builder::Term::Str(origin)] = predicate.terms.as_slice()
+                {
+                    origins.push(origin.clone());
+                }
+            }
+            CheckKind::All | CheckKind::Reject => {}
             // A kind biscuit-auth adds later (the enum is non-exhaustive).
             _ => return Err(unreadable()),
         }
@@ -1435,6 +1451,7 @@ impl Acl {
             hash: Sha256::digest(&bytes).into(),
             rids: block_rids(&biscuit).map_err(|err| format!("cannot mint: {err}"))?,
             identity: participant.clone(),
+            appended_origins: Vec::new(),
             meta,
             biscuit,
             epoch: keys.epoch,
@@ -1514,7 +1531,7 @@ impl Acl {
         let biscuit = unverified
             .verify(key.public())
             .map_err(|_| Denied::new("not a token of this server"))?;
-        check_appended_blocks(&biscuit).map_err(Denied::new)?;
+        let appended_origins = check_appended_blocks(&biscuit).map_err(Denied::new)?;
         let meta: Meta = biscuit
             .context()
             .first()
@@ -1529,6 +1546,7 @@ impl Acl {
             hash,
             rids: block_rids(&biscuit).map_err(Denied::new)?,
             identity,
+            appended_origins,
             meta,
             biscuit,
             epoch: keys.epoch,
@@ -1599,7 +1617,9 @@ impl Acl {
         if now > parsed.meta.expires_ms {
             return Err(Denied::new("expired: the token expired"));
         }
-        if !parsed.meta.origin.is_empty() && parsed.meta.origin != origin {
+        if (!parsed.meta.origin.is_empty() && parsed.meta.origin != origin)
+            || parsed.appended_origins.iter().any(|bound| bound != origin)
+        {
             return Err(Denied::new("origin: the token is bound to another origin"));
         }
         Ok(())
@@ -3717,7 +3737,10 @@ mod tests {
             ..schema::Block::default()
         };
         let data = block.encode_to_vec();
-        assert_eq!(check_appended_block(&data, &mut symbols.clone()), Ok(()));
+        assert_eq!(
+            check_appended_block(&data, &mut symbols.clone(), &mut Vec::new()),
+            Ok(())
+        );
         // The head's required `name` (field 1, `08 00`) left out, an unknown field 15
         // of the same size (`78 00`) in its place: it decodes to the same block, and
         // its re-encoding has the same length but other bytes.
@@ -3737,7 +3760,7 @@ mod tests {
         assert_eq!(decoded, block);
         assert_eq!(decoded.encoded_len(), crafted.len());
         assert_eq!(
-            check_appended_block(&crafted, &mut symbols),
+            check_appended_block(&crafted, &mut symbols, &mut Vec::new()),
             Err(UNREADABLE.to_owned())
         );
     }
@@ -4157,6 +4180,15 @@ mod tests {
                 &hello(&bound.bytes, ""),
                 &conn(Transport::Tcp, "http://localhost:7891"),
             )
+            .unwrap_err();
+        assert!(refused.message.starts_with("origin"), "{}", refused.message);
+        // An update cannot add an origin binding that this connection fails.
+        let narrowed = tilr_bus::Credential::from_bytes(token.bytes.clone())
+            .attenuate(r#"check if origin("tilr://app");"#)
+            .unwrap();
+        let refused = f
+            .acl
+            .credential_update(&principal, narrowed.as_bytes())
             .unwrap_err();
         assert!(refused.message.starts_with("origin"), "{}", refused.message);
         // A credential update must name the same participant.

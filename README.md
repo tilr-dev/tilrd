@@ -1620,6 +1620,48 @@ and may do only what its token lists (least privilege; design R1-R9 in
 
 ### Tilr Web
 
+The host connects as the owner over the Unix socket or with the TCP access token. For
+each plugin it calls `bus.token` with the name `web:<plugin id>`, the page's `origin`, a
+`ttl_ms` of at most 24 hours and the rights from the plugin's manifest. For example, a
+`TokenRequest` for a plugin that runs a demo pane and handles notifications could be
+written in protobuf text format as follows.
+
+```text
+name: "web:demo"
+origin: "tilr://app"
+ttl_ms: 3600000
+call: "pane.create"
+call: "pane.list"
+call: "pane.output"
+pane: "profile:demo"
+pane: "access:own"
+subscribe: "pane.bell"
+provide: "ui.notify"
+```
+
+The host gives the page its `TokenReply.credential` and expiry and keeps the owner
+connection private. The page opens a WebSocket with subprotocol `tilr.bus.v1` and sends
+the credential in `Hello`. The browser sets `Origin`. A disallowed origin gets HTTP 403
+before `Hello`. The list comes from `--allow-origin`, else `allow_origins` in
+`server.toml`, else the defaults `tilr://app`, `tilr://tilr`, `http://127.0.0.1:7891`
+and `http://localhost:7891`. A missing header passes the handshake. With the example
+token, any other allowed origin or a missing header gets `denied` at `Hello` with
+reason `origin`. Appending `check if origin("tilr://app");` to an unbound token
+enforces the same restriction. Renew the original token and reapply any appended checks.
+
+With the `demo` profile configured, the page can create a pane, stream its output and
+subscribe to its bell events. Each window can offer `ui.notify` in `Hello.provides`
+with `select` set to `LAST_ACTIVE` and send `Activate` on focus. An untargeted call goes
+to the last window to activate, or the last to connect if none has activated. Events
+reach every subscribed window. Closing a window fails its in-flight calls with
+`unavailable`. New calls go to the remaining provider or get `unavailable` if none remains.
+
+In the second half of the token's life, call `bus.renew` with an empty `RenewRequest`.
+Send `RenewReply.credential` in `CredentialUpdate` on the same connection and keep it for
+the next `Hello` on reconnect. Each window using the name `web:demo` is still
+`token:web:demo`. Its panes keep that `created_by` value, so `pane.list` with
+`access:own` finds them again.
+
 ## Protocol
 
 Defined in [`crates/tilr-proto/proto/tilr.proto`](crates/tilr-proto/proto/tilr.proto). A

@@ -1147,6 +1147,17 @@ server minted for it.
 | A request from an instance's own connection marks its seat open | `supervisor::bus::acl::tests::an_instance_acting_on_its_connection_is_seen` |
 | `mint` never makes a token `verify` refuses (over 16 KiB, too many rights) | `supervisor::bus::acl::tests::mint_never_makes_a_token_verify_refuses` |
 
+## Tilr Web on the bus — `tests/bus_web.rs`
+
+| Use case | Test |
+|---|---|
+| A page uses its token to call a method, open a stream, subscribe to events and provide a method to another participant | `bus_web::a_page_calls_subscribes_and_provides` |
+| The WebSocket handshake accepts an allowed origin or no origin and rejects a disallowed origin with HTTP 403 | `bus_web::only_allowed_origins_connect` |
+| An origin-bound token works from the matching page and is denied from another allowed origin or with no origin | `bus_web::a_token_bound_to_an_origin_works_only_there` |
+| Closing the providing window makes an in-flight call and subsequent calls to its method return `unavailable` | `bus_web::a_closed_window_makes_its_methods_unavailable` |
+| Two windows receive the same event, while `LAST_ACTIVE` routes a call to one window and falls back to the other when it closes | `bus_web::two_windows_one_provider` |
+| A page renews with `bus.renew`, sends `CredentialUpdate` on the open connection and finds its own pane after reconnecting with the renewed token | `bus_web::a_page_keeps_its_identity_and_renews_its_token` (failpoints) |
+
 ## Launch profiles (`pane-profiles`) - `tests/profiles.rs`, `crates/tilr-panes/src/profile.rs`, `crates/tilr-panes/src/provider/serve.rs`
 
 | Use case | Test |
