@@ -884,18 +884,27 @@ remain; newly printed hyperlinks work normally.
 
 A process is exec'd with the arguments it was started with, so it looks the same in `ps`
 before and after. What it hands to its successor goes into a file in the runtime directory
-that the successor finds by name: `server-<pid>.state` for the supervisor (an exec keeps the
-pid; it lists the instances), `panes-<pid>.state` for the pane provider (the pane table with
-each pane's creator, profile and sandbox flag), `panes/<pane id>.state` for a pane. The
+that the successor finds by name. The supervisor writes its instances and broker state
+to `server-<pid>.state`. The pane provider writes the pane table with each pane's creator,
+profile and sandbox flag to `panes-<pid>.state`. Each pane writes `panes/<pane id>.state`. The
 successor removes the file as it reads it. The files are readable by the user only: a pane's holds its screen and the input not yet
 delivered. A state file is written whole or not at all (a temporary file next to it, synced
 and renamed): on a full disk the reload does not happen, that process carries on as it was,
 and nothing half-written is left.
 
+The private pane link and reload messages live in `crates/tilrd/proto/internal.proto`.
+Inside `supervisor-state 3`, `bus-state 1` carries revocation IDs and their deadlines,
+including the separate deadlines for tokens superseded by renewal. The successor combines
+them with `bus-revoked`, keeping the later deadline for each entry. A renewed token still
+works after reload and its predecessor stays revoked. An unreadable revocation file still
+blocks all tokens.
+
 What to know:
 
 - Client connections are dropped by a reload. Clients reconnect and find the panes as they
-  were. A file write (`FsWrite`) cut by it fails and leaves the file as it was: each write
+  were. A WebSocket participant reconnecting with a valid token for the same identity
+  can list its own panes with `pane.list` again.
+- A file write (`FsWrite`) cut by a reload fails and leaves the file as it was. Each write
   notes its temporary file in `writes/` of the runtime directory, and a server that starts
   (or has just reloaded) removes the temporary files of writes whose process is gone or was
   itself.
@@ -910,6 +919,11 @@ What to know:
   does not say `unix-socket 1` there either: the socket would be left with nobody serving
   it. A refused reload keeps the socket and its lock served, so `tilr` finds the same
   server.
+- A build from before the bus writes `supervisor-state 2`. It refuses the bus build
+  (`reads supervisor-state format 3, this server writes 2`) and keeps its clients and
+  shells running. To switch, finish your work and restart the server. This closes open
+  shells. The bus build checks for `supervisor-state 3`, `pane-state 3`, `panes-state 1`
+  and `bus-state 1` before handing over.
 - Then, before it stops anything, the server has the new file show that it can resume: it
   runs it with the server's own command line and environment and `TILR_RELOAD_CHECK` naming
   a copy of the state it would hand over (`server-<pid>.check.state`). That run parses the

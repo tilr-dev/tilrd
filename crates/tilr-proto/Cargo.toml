@@ -11,6 +11,10 @@ readme = "../../README.md"
 keywords = ["terminal", "protocol", "protobuf", "websocket", "tilr"]
 categories = ["network-programming", "encoding"]
 
+[features]
+# The daemon and its pane processes also speak the private pane link.
+internal = []
+
 [dependencies]
 bytes.workspace = true
 libc = "0.2"

@@ -397,6 +397,9 @@ pub fn run(options: Options) -> Result<()> {
                 next_connection_id: Arc::clone(&next_client_id),
                 client_timeout: options.client_timeout,
             });
+            if let Some(snapshot) = state.as_mut().and_then(|state| state.bus.take()) {
+                bus::acl::restore(&broker, snapshot);
+            }
             let door = Arc::new(Door {
                 allow_origins: options.allow_origins,
                 // 0.0.0.0 or :: is not a host a request names.
@@ -1981,6 +1984,7 @@ impl Supervisor {
             next_client_id: self.next_client_id.load(Ordering::Relaxed),
             last_copy_id: self.last_copy,
             instances: instances.to_vec(),
+            bus: self.bus.broker().and_then(bus::acl::snapshot),
             panes: Vec::new(),
         };
         (state, inherited)
@@ -2105,7 +2109,7 @@ impl Supervisor {
         let Some(client) = self.clients.get_mut(&client_id) else {
             return;
         };
-        let mut envelope = match tilr_proto::decode::<ClientMessage>(&packet) {
+        let envelope = match tilr_proto::decode::<ClientMessage>(&packet) {
             Ok(envelope) => envelope,
             Err(err) => return self.send_error(client_id, &format!("bad packet: {err}")),
         };
@@ -2127,10 +2131,13 @@ impl Supervisor {
         // The holder of `pane` stamps the client's input identity into what
         // it passes to a pane process: a packet that would not fit then is
         // refused here, as when the core passed it on.
-        envelope.input_probe = 0;
-        envelope.input_forget = false;
-        envelope.input_identity = client.input_identity.clone();
-        if prost::Message::encoded_len(&envelope) > tilr_proto::MAX_BODY {
+        let stamp = tilr_proto::PaneCommand {
+            input_identity: client.input_identity.clone(),
+            ..Default::default()
+        };
+        if prost::Message::encoded_len(&envelope) + prost::Message::encoded_len(&stamp)
+            > tilr_proto::MAX_BODY
+        {
             return self.send_error(client_id, "bad packet: stamped packet body exceeds limit");
         }
         let input_seq = envelope.input_seq;
@@ -2180,7 +2187,6 @@ impl Supervisor {
                 msg: Some(msg),
                 seq: envelope.seq,
                 input_seq,
-                ..Default::default()
             };
             return bus::forward::route(self, client_id, message);
         }

@@ -77,6 +77,7 @@ use super::authz::{Authorizer, AuthzConfig, AuthzRequest, Denied, ForCall, Hello
 use super::broker::{BrokerHandle, ConnId};
 use super::core::{Core, Registry};
 use super::identity::{CallCtx, Identity, Principal, Rights, Transport};
+use super::state::Revoked;
 use super::streams::NativeMethod;
 
 /// The root key's file in the state directory.
@@ -915,19 +916,16 @@ struct InstanceSeat {
     family: String,
 }
 
-#[derive(Default)]
-struct Revoked {
-    /// Revocation id → Unix ms until which it is kept: it ends every token it is
-    /// one of the [`Parsed::ending_ids`] of.
-    ids: HashMap<String, u64>,
-    /// The authority revocation ids of renewed tokens → Unix ms until which each is
-    /// kept: it ends that token (and those attenuated from it) only, not its family
-    /// or the tokens its holder minted.
-    renewed: HashMap<String, u64>,
-    /// The file could not be read: every token is refused, and the file is never
-    /// written (so it stays broken, and refused, after a restart) until the
-    /// operator fixes or removes it.
-    broken: Option<String>,
+/// Take both maps under one lock, including changes not yet flushed to disk.
+pub(crate) fn snapshot(broker: &BrokerHandle) -> Option<tilr_proto::BusState> {
+    let acl = acl_of(broker)?;
+    Some(lock(&acl.store.revoked).snapshot())
+}
+
+/// Called before the broker accepts connections or starts its sweeper.
+pub(crate) fn restore(broker: &BrokerHandle, snapshot: tilr_proto::BusState) {
+    let acl = acl_of(broker).expect("the supervisor uses the bus ACL");
+    lock(&acl.store.revoked).restore(snapshot, acl.now_ms());
 }
 
 /// The revocation set and `<state dir>/bus-revoked`.

@@ -20,8 +20,8 @@ use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use prost::Message;
 use tilr_proto::{
-    ClientMessage, ClipboardWrite, FrameTiming, PaneActivity, PaneActivityKind, PaneExited,
-    PaneHandover, PendingInput, ServerMessage, client_message::Msg, server_message,
+    ClipboardWrite, FrameTiming, PaneActivity, PaneActivityKind, PaneCommand, PaneExited,
+    PaneHandover, PendingInput, ServerMessage, pane_command::Msg, server_message,
 };
 use tilr_screen::{GhosttyScreen, Screen};
 use tokio::io::Stdout;
@@ -210,6 +210,19 @@ fn ignore_reload_requests() {
     }
 }
 
+// Delivery history lives only until the pane process execs.
+#[derive(Default)]
+struct DeliveryState {
+    accepted: u64,
+    applied: u64,
+}
+
+struct PendingDelivery {
+    identity: String,
+    seq: u64,
+    end: u64,
+}
+
 struct Pane {
     start_args: Vec<std::ffi::OsString>,
     title: crate::title::Title,
@@ -235,8 +248,8 @@ struct Pane {
     hung_up: Vec<libc::pid_t>,
     /// Input waiting for the pty to accept it.
     pending_input: Vec<u8>,
-    delivery: HashMap<String, tilr_proto::InputDeliveryState>,
-    pending_delivery: VecDeque<tilr_proto::PendingDelivery>,
+    delivery: HashMap<String, DeliveryState>,
+    pending_delivery: VecDeque<PendingDelivery>,
     delivery_acks: Vec<tilr_proto::PaneInputAck>,
     seq: u64,
     dirty: bool,
@@ -259,7 +272,7 @@ struct Pane {
     last_encode: Duration,
 }
 
-/// An input message the client named by `ClientMessage.seq`.
+/// An input message the client named by `PaneCommand.seq`.
 struct InputMark {
     seq: u64,
     /// Through once `Pane::written` reaches this.
@@ -496,7 +509,7 @@ async fn serve(
                     pane.send_text(&packet[1..]).await?;
                 }
                 Some(FromSupervisor::Packet(packet)) => {
-                    match tilr_proto::decode::<ClientMessage>(&packet) {
+                    match tilr_proto::decode::<PaneCommand>(&packet) {
                         Ok(msg) => {
                             pane.on_message(msg)?;
                             #[cfg(feature = "failpoints")]
@@ -781,9 +794,6 @@ impl Pane {
             cols: u32::from(cols),
             rows: u32::from(rows),
             pending_input: self.pending_input.clone(),
-            // Delivery history ends at exec; queued PTY bytes remain above.
-            delivery_states: Vec::new(),
-            pending_delivery: Vec::new(),
             snapshot: snapshot.to_vec(),
             cell_width_px: cell.0,
             cell_height_px: cell.1,
@@ -871,7 +881,7 @@ impl Pane {
         }
     }
 
-    fn on_message(&mut self, msg: ClientMessage) -> Result<()> {
+    fn on_message(&mut self, msg: PaneCommand) -> Result<()> {
         if msg.input_forget {
             self.delivery.remove(&msg.input_identity);
             self.pending_delivery
@@ -897,30 +907,6 @@ impl Pane {
         }
         let delivery_seq = msg.input_seq;
         let identity = msg.input_identity.clone();
-        let reliable = delivery_seq != 0
-            && !identity.is_empty()
-            && msg.msg.as_ref().and_then(tilr_proto::input::pane).is_some();
-        if reliable {
-            let state = self.delivery.entry(identity.clone()).or_insert_with(|| {
-                tilr_proto::InputDeliveryState {
-                    identity: identity.clone(),
-                    accepted: 0,
-                    applied: 0,
-                }
-            });
-            if delivery_seq <= state.accepted {
-                self.delivery_acks.push(tilr_proto::PaneInputAck {
-                    identity,
-                    seq: state.applied,
-                    probe: 0,
-                    ..Default::default()
-                });
-                return Ok(());
-            }
-            // WebSocket ordering and ordered replay guarantee increasing sequences.
-            state.accepted = delivery_seq;
-            tilrd_common::fail::point("input-before-apply")?;
-        }
         /// How an input message is credited.
         enum Credit {
             /// Once its bytes are written to the pty.
@@ -937,6 +923,22 @@ impl Pane {
             Some(Msg::Scroll(_) | Msg::Resize(_) | Msg::ClearPane(_)) => Some(Credit::Applied),
             _ => None,
         };
+        let reliable = delivery_seq != 0 && !identity.is_empty() && credit.is_some();
+        if reliable {
+            let state = self.delivery.entry(identity.clone()).or_default();
+            if delivery_seq <= state.accepted {
+                self.delivery_acks.push(tilr_proto::PaneInputAck {
+                    identity,
+                    seq: state.applied,
+                    probe: 0,
+                    ..Default::default()
+                });
+                return Ok(());
+            }
+            // WebSocket ordering and ordered replay guarantee increasing sequences.
+            state.accepted = delivery_seq;
+            tilrd_common::fail::point("input-before-apply")?;
+        }
         let resize = matches!(msg.msg, Some(Msg::Resize(_)));
         self.handle_message(msg)?;
         if resize {
@@ -952,12 +954,11 @@ impl Pane {
             });
         }
         if reliable {
-            self.pending_delivery
-                .push_back(tilr_proto::PendingDelivery {
-                    identity,
-                    seq: delivery_seq,
-                    end: self.written + self.pending_input.len() as u64,
-                });
+            self.pending_delivery.push_back(PendingDelivery {
+                identity,
+                seq: delivery_seq,
+                end: self.written + self.pending_input.len() as u64,
+            });
             self.settle_delivery();
         }
         match (received, credit) {
@@ -968,7 +969,7 @@ impl Pane {
         Ok(())
     }
 
-    fn handle_message(&mut self, msg: ClientMessage) -> Result<()> {
+    fn handle_message(&mut self, msg: PaneCommand) -> Result<()> {
         match msg.msg {
             Some(Msg::ClosePane(_)) => {
                 self.hang_up();
@@ -1032,8 +1033,7 @@ impl Pane {
                 }
                 self.dirty = true;
             }
-            // Everything else is handled by the supervisor.
-            _ => {}
+            None => {}
         }
         Ok(())
     }

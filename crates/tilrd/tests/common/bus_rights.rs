@@ -94,6 +94,20 @@ pub async fn try_mint(
     Ok((Credential::from_bytes(reply.credential.clone()), reply))
 }
 
+/// Revoke a token family by the id returned by `bus.token`.
+pub async fn revoke_id(bus: &Bus, revocation_id: &str) -> Result<wire::RevokeReply, BusError> {
+    bus.call_typed::<_, wire::RevokeReply>(
+        "bus.revoke",
+        &wire::RevokeRequest {
+            what: Some(wire::revoke_request::What::RevocationId(
+                revocation_id.to_owned(),
+            )),
+        },
+        CallOptions::default(),
+    )
+    .await
+}
+
 /// An outside participant on the Unix socket with `credential`.
 pub async fn connect(
     server: &BusServer,
