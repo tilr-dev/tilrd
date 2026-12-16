@@ -358,10 +358,9 @@ mod tests {
     fn a_leader_that_is_gone_is_shown_as_a_placeholder() {
         assert_eq!(foreground_command(libc::pid_t::MAX), b"?");
     }
-    #[cfg(target_os = "linux")]
     fn wait_for_zombie(pid: libc::pid_t) {
         // SAFETY: waitid with WNOWAIT only waits for the exit; the child stays a
-        // zombie with an empty cmdline until wait() below reaps it.
+        // zombie, with no readable arguments, until wait() below reaps it.
         let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
         assert_eq!(
             unsafe {
@@ -396,11 +395,8 @@ mod tests {
             .unwrap();
         assert_eq!(foreground_command(pgid), b"cat");
         drop(leader.stdin.take());
-        #[cfg(target_os = "linux")]
-        {
-            wait_for_zombie(pgid);
-            assert_eq!(foreground_command(pgid), b"cat -");
-        }
+        wait_for_zombie(pgid);
+        assert_eq!(foreground_command(pgid), b"cat -");
         assert!(leader.wait().unwrap().success());
         assert_eq!(foreground_command(pgid), b"cat -");
         assert!(member.wait().unwrap().success());
@@ -415,6 +411,17 @@ mod tests {
         wait_for_zombie(pid);
         assert_eq!(command_line(pid), None);
         assert_eq!(foreground_command(pid), b"true");
+        child.wait().unwrap();
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_lone_zombie_leader_is_shown_as_a_placeholder() {
+        // proc_pidinfo refuses a zombie, so its name cannot be read either.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        wait_for_zombie(pid);
+        assert_eq!(command_line(pid), None);
+        assert_eq!(foreground_command(pid), b"?");
         child.wait().unwrap();
     }
     #[cfg(target_os = "macos")]
