@@ -94,6 +94,20 @@ pub async fn try_mint(
     Ok((Credential::from_bytes(reply.credential.clone()), reply))
 }
 
+/// Revoke a token family by the id returned by `bus.token`.
+pub async fn revoke_id(bus: &Bus, revocation_id: &str) -> Result<wire::RevokeReply, BusError> {
+    bus.call_typed::<_, wire::RevokeReply>(
+        "bus.revoke",
+        &wire::RevokeRequest {
+            what: Some(wire::revoke_request::What::RevocationId(
+                revocation_id.to_owned(),
+            )),
+        },
+        CallOptions::default(),
+    )
+    .await
+}
+
 /// An outside participant on the Unix socket with `credential`.
 pub async fn connect(
     server: &BusServer,
@@ -201,7 +215,12 @@ pub fn restart(server: BusServer, options: BusOptions) -> (BusServer, Scratch) {
 }
 
 fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(to)
+        .unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
         if entry.file_type().unwrap().is_file() {

@@ -4,11 +4,37 @@ mod common;
 
 use common::*;
 
+#[test]
+fn missing_clipboard_tools_report_why_the_shim_cannot_serve_the_request() {
+    use std::os::unix::process::CommandExt;
+
+    let dir = bus_rights::Scratch(Server::scratch_dir());
+    let unsupported = "not served by the tilr clipboard";
+    for (tool, args, reason) in [
+        ("wl-copy", &["--clear"][..], unsupported),
+        ("xclip", &["-selection", "primary", "-i"], unsupported),
+        ("wl-paste", &[], "the tilr clipboard is empty"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_tilrd"))
+            .arg0(tool)
+            .args(args)
+            .env("PATH", &dir.0)
+            .env("TILR_CLIPBOARD_DIR", &dir.0)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            format!("{tool}: {reason} and no other {tool} is installed\n")
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_pasted_image_reaches_a_program_that_reads_the_clipboard() {
     let server = Server::start(&[]);
     let mut client = Client::connect(&server).await;
-    client.hello().await;
+    assert_eq!(client.hello().await.clipboard_max_bytes, 64 << 20);
     let pane_id = client.open_pane().await;
 
     // Nothing was pasted yet: Claude Code finds no image.
@@ -75,7 +101,10 @@ async fn the_clipboard_is_shared_by_all_panes_and_replaced_by_the_next_paste() {
 
 #[tokio::test]
 async fn an_upload_over_the_limit_is_refused_and_leaves_no_stale_content() {
-    let server = Server::start(&["--clipboard-max", "64K"]);
+    let server = start_with_config(
+        "[clipboard]\nmax_bytes = 1000\n",
+        &["--clipboard-max", "64K"],
+    );
     let mut client = Client::connect(&server).await;
     assert_eq!(client.hello().await.clipboard_max_bytes, 64 << 10);
     let pane_id = client.open_pane().await;
@@ -252,6 +281,63 @@ async fn osc_52_in_a_pane_reaches_the_watching_client() {
 }
 
 #[tokio::test]
+async fn stale_and_legacy_shim_requests_never_forward_the_current_copy() {
+    use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let server = Server::start(&[]);
+    let mut client = copying_client(&server).await;
+    let pane = client.open_pane().await;
+    let sock = pane_sock(&server, &mut client, pane).await;
+    let dir = output(
+        &server,
+        &mut client,
+        pane,
+        r#"printf %s "$TILR_CLIPBOARD_DIR""#,
+    )
+    .await;
+    let file = std::path::PathBuf::from(String::from_utf8(dir).unwrap()).join("content");
+    let publish = "printf ours | env -u TILR_SOCK wl-copy --type application/octet-stream";
+    assert_eq!(client.run(pane, publish).await, 0);
+    // Force inode reuse by giving the delayed request the current inode.
+    let id = file.metadata().unwrap().ino();
+    let ask = |request: &Value| -> Value {
+        let mut stream = UnixStream::connect(&sock).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        writeln!(stream, "{request}").unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    let mut request = json!({"name":"clipboard-write","pane_id":pane.to_string(),"copy_id":id});
+    let legacy = request.clone();
+    request["mime"] = json!("application/octet-stream");
+    // SHA-256 of "mine", the same length and type as "ours".
+    request["sha256"] = json!("3fd30542fe3f61b14bd4a4b2dc0b6fb30fa6f63ebce52dd1778aaa8c4dc02cff");
+    assert_eq!(ask(&request)["clients"], 0);
+    request["sha256"] = json!("ae0bec9e9d33c56354bd612c8a6010840324fc5b9786ce0a18b696b304b09397");
+    request["mime"] = json!("text/html");
+    assert_eq!(ask(&request)["clients"], 0);
+    let refused = ask(&legacy);
+    assert_eq!(refused["ok"], false);
+    assert!(
+        refused["error"].as_str().unwrap().contains("SHA-256"),
+        "{refused}"
+    );
+    client.sync_bulk(&server).await;
+    assert!(client.copies.is_empty(), "{:?}", client.copies);
+    // The matching request still reaches this watcher.
+    request["mime"] = json!("application/octet-stream");
+    assert_eq!(ask(&request)["clients"], 1);
+    assert_eq!(client.copied().await.data, b"ours");
+}
+
+#[tokio::test]
 async fn xclip_in_a_pane_reaches_the_watching_client() {
     let server = Server::start(&[]);
     let mut a = copying_client(&server).await;
@@ -359,7 +445,7 @@ async fn nothing_is_copied_to_clients_with_the_clipboard_turned_off() {
 
 #[tokio::test]
 async fn a_copy_over_the_limit_is_refused() {
-    let server = Server::start(&["--clipboard-max", "1K"]);
+    let server = start_with_config("[clipboard]\nmax_bytes = \"1K\"\n", &[]);
     let mut client = copying_client(&server).await;
     let pane_id = client.open_pane().await;
     assert_eq!(

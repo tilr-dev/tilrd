@@ -1,0 +1,196 @@
+syntax = "proto3";
+
+package tilrd.internal.v1;
+
+import "tilr.proto";
+
+// Provider -> pane. Keep ClientMessage's numbers so an older pane can
+// still handle input while it waits for its own reload.
+message PaneCommand {
+  oneof msg {
+    tilr.v1.ClosePane close_pane = 3;
+    tilr.v1.Subscribe subscribe = 5;
+    tilr.v1.Resize resize = 7;
+    tilr.v1.KeyInput key = 8;
+    tilr.v1.MouseInput mouse = 9;
+    tilr.v1.Paste paste = 10;
+    tilr.v1.RawInput raw = 11;
+    tilr.v1.Scroll scroll = 12;
+    tilr.v1.ClearPane clear_pane = 31;
+  }
+  uint64 seq = 100;
+  uint64 input_seq = 101;
+  string input_identity = 102;
+  uint64 input_probe = 103;
+  bool input_forget = 104;
+}
+
+// ---------------------------------------------------------------------------
+// Internal: pane process -> supervisor
+// ---------------------------------------------------------------------------
+
+message PaneStatus {
+  string title = 1;
+  string cwd = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Internal: supervisor -> the supervisor that replaces it on reload
+// ---------------------------------------------------------------------------
+
+message SupervisorState {
+  // Descriptor of the listening TCP socket; -1 for a server that listens on
+  // its Unix socket only (an executable that cannot take that over is not
+  // reloaded into, see `tilrd state-formats`).
+  int32 listener = 1;
+  reserved 2;
+  repeated PaneState panes = 3;
+  // Version of this message's layout and meaning. A supervisor only hands
+  // over to an executable that reads the version it writes. 0 = written
+  // before versions were recorded, same as 1; 1 named panes by number; 3
+  // carries the instances of bus.toml (`instances`).
+  uint32 format = 4;
+  // The id the next connection gets, so ids (and HelloAck.seq_base) are not
+  // given out twice across a reload. 0 = not recorded: start from 1.
+  uint64 next_client_id = 5;
+  // The Unix socket for local clients (see tilr_proto::local), if the
+  // server serves one: the listening socket, the lock file held for it, and
+  // its path. Unset: the successor sets one up as a server starting does.
+  optional int32 local_listener = 6;
+  optional int32 local_lock = 7;
+  string local_path = 8;
+  // The last ClipboardWrite.transfer_id given out, so ids only grow across
+  // a reload. 0 = not recorded.
+  uint64 last_copy_id = 9;
+  // The instances of bus.toml that were up, carried across the exec with
+  // their processes (format 3). Each was told `reloading` on its connection
+  // and says Hello on it again to the successor.
+  repeated InstanceState instances = 10;
+  // Absent in earlier supervisor-state 3 writers.
+  BusState bus = 11;
+}
+
+// Revocation identifiers and inclusive Unix millisecond deadlines, never credentials.
+message BusState {
+  uint32 format = 1;
+  map<string, uint64> revoked = 2;
+  map<string, uint64> renewed = 3;
+}
+
+message InstanceState {
+  string name = 1;
+  uint32 pid = 2;
+  // Descriptor of the instance's bus connection (descriptor 3 or the
+  // accepted instance socket), left open across the exec.
+  int32 connection = 3;
+  // Descriptors of the pipes from the instance's stdout and stderr; -1: none.
+  int32 stdout = 4;
+  int32 stderr = 5;
+  uint32 restarts = 6;
+  // What the previous image had read of the connection past the last whole
+  // envelope (the start of the next one): the successor reads on after it.
+  bytes unread = 7;
+}
+
+message PaneState {
+  tilr.v1.PaneInfo info = 1;
+  uint32 pid = 2;
+  // Descriptors of the pipes to the pane process's stdin and from its stdout.
+  int32 to_pane = 3;
+  int32 from_pane = 4;
+  // Bytes already read from `from_pane` that do not yet make a whole packet.
+  bytes unparsed = 5;
+}
+
+// ---------------------------------------------------------------------------
+// Internal: pane provider (`tilrd panes`) -> the pane provider it execs on reload
+// ---------------------------------------------------------------------------
+
+// Written to `panes-<pid>.state` in the runtime directory; an exec keeps the
+// pid, so the successor finds it by its own (`panes-state` in state-formats).
+message PanesState {
+  // Version of this message's layout and meaning, as in SupervisorState.
+  uint32 format = 1;
+  repeated ProvidedPane panes = 2;
+  // The numbered delivery identities of bus callers and the panes each sent
+  // input to: what pane.applied asks the panes about after a reconnect.
+  repeated DeliveredInput delivered = 3;
+  // The last OfferRequest.offer_id given out, so ids only grow.
+  uint64 last_offer = 4;
+}
+
+message ProvidedPane {
+  // The pane, its process and the pipes to it, as a supervisor hands them over.
+  PaneState pane = 1;
+  // PaneInfo.created_by, profile and sandboxed: kept for the pane's life.
+  string created_by = 2;
+  string profile = 3;
+  bool sandboxed = 4;
+}
+
+message DeliveredInput {
+  string identity = 1;
+  repeated string pane_ids = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Internal: pane process -> the pane process that replaces it on reload
+// ---------------------------------------------------------------------------
+
+// Written to a file named after the pane, which the successor finds by the
+// id it was started with.
+message PaneHandover {
+  // Version of this message's layout and meaning, as in SupervisorState.
+  uint32 format = 1;
+  // Descriptor of the pty master.
+  int32 master = 2;
+  uint32 shell_pid = 3;
+  // Number of the last frame sent.
+  uint64 seq = 4;
+  // Rows the viewport was scrolled back into history.
+  uint32 scrolled_back = 5;
+  uint32 cols = 6;
+  uint32 rows = 7;
+  // Input not yet written to the pty.
+  bytes pending_input = 8;
+  // The screen, as the screen model saves it.
+  bytes snapshot = 9;
+  // The cell in pixels the pane was last resized to (0 = the default).
+  uint32 cell_width_px = 10;
+  uint32 cell_height_px = 11;
+  // Frame.last_input_seq so far.
+  uint64 last_input_seq = 12;
+  // Named input not yet credited, oldest first.
+  repeated PendingInput pending_inputs = 13;
+  // Milliseconds left until the process groups being ended after a
+  // ClosePane are killed (0 = none: no deadline armed).
+  uint32 kill_in_ms = 14;
+  // Those process groups: the shell's and the pty's foreground one, hung up
+  // already (empty = none).
+  repeated uint32 kill_pgids = 15;
+  // Legacy fields: delivery history is no longer written or restored at exec.
+  reserved 16, 17;
+  reserved "delivery_states", "pending_delivery";
+  // Microseconds on the machine's monotonic clock (CLOCK_MONOTONIC, shared
+  // by every process) when the ages of pending_inputs were taken; the
+  // successor adds the time since to each age (0 = not recorded).
+  uint64 ages_taken_us = 18;
+}
+
+// An input message named by PaneCommand.seq whose bytes are not all
+// written to the pty yet.
+message PendingInput {
+  uint64 seq = 1;
+  // Credited once this many bytes of PaneHandover.pending_input are written.
+  uint64 end = 2;
+  // Microseconds since the pane process received it.
+  uint64 age_us = 3;
+}
+
+message PaneInputAck {
+  uint32 cols = 4;
+  uint32 rows = 5;
+  string identity = 1;
+  uint64 seq = 2;
+  uint64 probe = 3;
+}

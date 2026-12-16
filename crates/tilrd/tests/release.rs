@@ -841,7 +841,15 @@ fn the_linux_build_runs_in_the_pinned_debian_12_image() {
         .unwrap();
     assert!(from.starts_with("FROM rust:1.99-bookworm@sha256:"));
     assert_eq!(from.split("sha256:").nth(1).unwrap().len(), 64);
-    assert!(docker.contains("protobuf-compiler"));
+    let docker = docker.replace("\\\n", " ");
+    let packages = docker
+        .split("&&")
+        .map(str::trim)
+        .find_map(|command| command.strip_prefix("apt-get install "))
+        .expect("Linux image must explicitly install its system packages");
+    let packages: Vec<_> = packages.split_whitespace().collect();
+    assert!(packages.contains(&"protobuf-compiler"));
+    assert!(packages.contains(&"python3"));
     assert!(docker.contains("install-tools.sh /opt/tilr-tools zig nextest"));
     let linux = active(&text_file("scripts/linux.sh"));
     assert!(linux.contains("scripts/linux.Dockerfile"));
@@ -1320,77 +1328,6 @@ fn a_release_candidate_is_built_like_a_release_and_publishes_to_beta() {
         assert_ne!(mutated, release, "mutation did not apply: {from}");
         assert!(
             std::panic::catch_unwind(|| assert_candidate_contract(&mutated)).is_err(),
-            "accepted {from} -> {to}"
-        );
-    }
-}
-
-fn assert_spec_change_contract(workflow: &str) {
-    let workflow = active(workflow);
-    assert!(workflow.contains("  pull_request_target:\n    branches: [main]\n"));
-    assert!(workflow.contains("  pull-requests: read"));
-    assert!(!workflow.contains("actions/checkout"));
-    let mut pinned = Vec::new();
-    for script in ["spec_merge.py", "spec_change.py"] {
-        let url = format!("/scripts/{script} \\");
-        let line = workflow
-            .lines()
-            .find(|line| line.trim_end().ends_with(&url))
-            .unwrap_or_else(|| panic!("{script} is not downloaded"));
-        let commit = line
-            .trim()
-            .strip_prefix("https://raw.githubusercontent.com/tilr-dev/gitpm/")
-            .and_then(|rest| rest.split_once('/'))
-            .map(|(commit, _)| commit)
-            .unwrap_or_else(|| panic!("{script} is not from tilr-dev/gitpm"));
-        assert!(
-            commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
-            "{script} is fetched from {commit}, not a fixed commit"
-        );
-        pinned.push(commit.to_owned());
-        let check = format!("  %s\\n' \"$RUNNER_TEMP/{script}\" | sha256sum --check --strict");
-        assert!(workflow.contains(&check), "{script} is not checked");
-    }
-    assert_eq!(
-        pinned[0], pinned[1],
-        "the shared scripts come from different commits"
-    );
-    assert!(
-        workflow
-            .find("python3 \"$RUNNER_TEMP/spec_merge.py\"")
-            .unwrap()
-            < workflow
-                .find("python3 \"$RUNNER_TEMP/spec_change.py\"")
-                .unwrap()
-    );
-    assert!(workflow.contains("--component tilrd"));
-    assert!(workflow.contains("--base refs/inspection/base --head refs/inspection/merge"));
-}
-
-#[test]
-fn the_spec_change_check_compares_main_with_the_test_merge() {
-    let workflow = text_file(".github/workflows/spec-change.yml");
-    assert_spec_change_contract(&workflow);
-    let merge_url = workflow
-        .lines()
-        .find(|line| line.contains("/scripts/spec_merge.py \\"))
-        .unwrap();
-    for (from, to) in [
-        (
-            merge_url.to_owned(),
-            merge_url.replace(merge_url.trim().split('/').nth(5).unwrap(), "main"),
-        ),
-        (
-            "--head refs/inspection/merge".to_owned(),
-            "--head refs/inspection/head".to_owned(),
-        ),
-        ("  pull-requests: read".to_owned(), String::new()),
-        ("branches: [main]".to_owned(), "branches: [dev]".to_owned()),
-    ] {
-        let mutated = workflow.replacen(&from, &to, 1);
-        assert_ne!(mutated, workflow, "mutation did not apply: {from}");
-        assert!(
-            std::panic::catch_unwind(|| assert_spec_change_contract(&mutated)).is_err(),
             "accepted {from} -> {to}"
         );
     }

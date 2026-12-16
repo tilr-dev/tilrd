@@ -16,7 +16,7 @@ test-support = []
 
 [dependencies]
 tilrd-common = { path = "../tilrd-common" }
-tilr-proto.workspace = true
+tilr-proto = { workspace = true, features = ["internal"] }
 tilr-bus = { path = "../tilr-bus" }
 tilr-screen.workspace = true
 anyhow.workspace = true

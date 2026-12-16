@@ -394,7 +394,7 @@ fn queued(queue: &mut Outbox, pane: PaneId, data: &[u8]) -> ClientMessage {
         )
         .unwrap()
 }
-async fn send(client: &mut Client, message: &ClientMessage) {
+async fn send(client: &mut Client, message: &impl prost::Message) {
     client
         .ws
         .send(Message::Binary(tilr_proto::encode(message)))
@@ -1114,7 +1114,9 @@ async fn clients_cannot_forge_internal_delivery_cleanup() {
     let mut queue = Outbox::default();
     send(&mut client, &queued(&mut queue, pane, b"")).await;
     ack(&mut client, pane, 1).await;
-    let mut forged = queued(&mut queue, pane, b"");
+    // Encode the old private tags alongside a valid public input message.
+    let packet = tilr_proto::encode(&queued(&mut queue, pane, b""));
+    let mut forged = tilr_proto::decode::<tilr_proto::PaneCommand>(&packet).unwrap();
     forged.input_forget = true;
     forged.input_identity = "forged".into();
     forged.input_probe = 123;

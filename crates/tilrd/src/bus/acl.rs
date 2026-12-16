@@ -77,6 +77,7 @@ use super::authz::{Authorizer, AuthzConfig, AuthzRequest, Denied, ForCall, Hello
 use super::broker::{BrokerHandle, ConnId};
 use super::core::{Core, Registry};
 use super::identity::{CallCtx, Identity, Principal, Rights, Transport};
+use super::state::Revoked;
 use super::streams::NativeMethod;
 
 /// The root key's file in the state directory.
@@ -915,19 +916,19 @@ struct InstanceSeat {
     family: String,
 }
 
-#[derive(Default)]
-struct Revoked {
-    /// Revocation id → Unix ms until which it is kept: it ends every token it is
-    /// one of the [`Parsed::ending_ids`] of.
-    ids: HashMap<String, u64>,
-    /// The authority revocation ids of renewed tokens → Unix ms until which each is
-    /// kept: it ends that token (and those attenuated from it) only, not its family
-    /// or the tokens its holder minted.
-    renewed: HashMap<String, u64>,
-    /// The file could not be read: every token is refused, and the file is never
-    /// written (so it stays broken, and refused, after a restart) until the
-    /// operator fixes or removes it.
-    broken: Option<String>,
+/// Exclude concurrent renewals and revocations through the final exec.
+pub(crate) fn with_snapshot<T>(
+    broker: &BrokerHandle,
+    hand_over: impl FnOnce(tilr_proto::BusState) -> T,
+) -> T {
+    let acl = acl_of(broker).expect("the supervisor uses the bus ACL");
+    acl.store.with_snapshot(hand_over)
+}
+
+/// Called before the broker accepts connections or starts its sweeper.
+pub(crate) fn restore(broker: &BrokerHandle, snapshot: tilr_proto::BusState) {
+    let acl = acl_of(broker).expect("the supervisor uses the bus ACL");
+    lock(&acl.store.revoked).restore(snapshot, acl.now_ms());
 }
 
 /// The revocation set and `<state dir>/bus-revoked`.
@@ -941,6 +942,11 @@ struct Store {
 }
 
 impl Store {
+    fn with_snapshot<T>(&self, hand_over: impl FnOnce(tilr_proto::BusState) -> T) -> T {
+        let revoked = lock(&self.revoked);
+        hand_over(revoked.snapshot())
+    }
+
     /// Write the set as it is now. Never while the file is broken.
     fn persist(&self) -> Result<(), String> {
         let Some(dir) = &self.dir else {
@@ -2563,22 +2569,9 @@ fn key_text(key: &PrivateKey) -> Zeroizing<String> {
 
 fn read_key(path: &Path) -> anyhow::Result<PrivateKey> {
     use anyhow::Context;
-    use std::os::unix::fs::MetadataExt;
-    let meta =
-        std::fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
-    // SAFETY: geteuid has no preconditions.
-    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } {
-        anyhow::bail!("{} is not a file of this user", path.display());
-    }
-    if meta.mode() & 0o077 != 0 {
-        anyhow::bail!(
-            "{} is open to others (mode {:o}); it must be 0600",
-            path.display(),
-            meta.mode() & 0o777
-        );
-    }
     let text = Zeroizing::new(
-        std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?,
+        crate::private::read_secret(path)?
+            .with_context(|| format!("{} does not exist", path.display()))?,
     );
     text.trim()
         .strip_prefix("ed25519/")
@@ -2669,11 +2662,8 @@ fn sync_dir(dir: &Path) -> anyhow::Result<()> {
 /// ` renewed` after a renewed token's ([`Revoked::renewed`]). A missing file is
 /// none; one that does not read is an error.
 fn load_revoked(path: &Path, now: u64) -> anyhow::Result<Revoked> {
-    use anyhow::Context;
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Revoked::default()),
-        Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
+    let Some(text) = crate::private::read_secret(path)? else {
+        return Ok(Revoked::default());
     };
     let mut revoked = Revoked::default();
     for (n, line) in text.lines().enumerate() {
@@ -2809,6 +2799,19 @@ mod tests {
         NOW.load(Ordering::SeqCst)
     }
 
+    #[test]
+    fn reload_excludes_changes_until_a_failed_handover_returns() {
+        let fixture = fixture("reload");
+        let store = &fixture.acl.store;
+        store.with_snapshot(|_| {
+            assert!(matches!(
+                store.revoked.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+        });
+        assert!(store.revoked.try_lock().is_ok());
+    }
+
     struct Fixture {
         dir: PathBuf,
         acl: Arc<Acl>,
@@ -2924,6 +2927,65 @@ mod tests {
         let read = read_key(&f.dir.join(ROOT_KEY_FILE)).unwrap();
         let key = f.acl.keys().key.as_ref().unwrap().public();
         assert_eq!(read.public(), key);
+    }
+
+    /// A secret of the bus that others could read is refused, with where it
+    /// is, its mode and what to run.
+    fn assert_refused_as_open(error: &anyhow::Error, path: &Path) {
+        let text = format!("{error:#}");
+        assert!(text.contains(&path.display().to_string()), "{text}");
+        assert!(text.contains("0644"), "{text}");
+        assert!(
+            text.contains(&format!("chmod 600 {}", path.display())),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_root_key_open_to_others_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture("s");
+        let path = f.dir.join(ROOT_KEY_FILE);
+        read_key(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_refused_as_open(&read_key(&path).unwrap_err(), &path);
+        assert_refused_as_open(&load_or_make_key(&f.dir).unwrap_err(), &path);
+    }
+
+    #[test]
+    fn a_revocation_file_open_to_others_is_refused_and_refuses_every_token() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture("s");
+        let path = f.dir.join(REVOKED_FILE);
+        write_revoked(&path, &[("ab".into(), now() + 5, false)]).unwrap();
+        load_revoked(&path, now()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_refused_as_open(&load_revoked(&path, now()).err().unwrap(), &path);
+        let broken = Acl::new(
+            &AuthzConfig {
+                state_dir: Some(f.dir.clone()),
+                ..AuthzConfig::default()
+            },
+            now,
+        );
+        let token = broken
+            .mint(
+                &Identity::Token("x".into()),
+                &RightsText::default(),
+                "",
+                MAX_TTL,
+                &Lineage::default(),
+                "",
+            )
+            .unwrap();
+        let owner = Principal {
+            identity: Identity::Owner,
+            ..Principal::tilrd()
+        };
+        let refused = broken
+            .authorize(&owner, Some(&token.bytes), &call("a.b", ""))
+            .unwrap_err();
+        assert!(refused.reason.contains("chmod 600"), "{refused}");
     }
 
     #[test]

@@ -19,8 +19,8 @@ use common::bus_instances::{
 #[cfg(feature = "failpoints")]
 use common::bus_rights::{HOUR_US, TestClock};
 use common::bus_rights::{
-    Rights, Scratch, audit_lines, calls, connect, mint, participant, restart, runtime, state_dir,
-    try_mint, wait_logged,
+    Rights, Scratch, audit_lines, calls, connect, mint, participant, restart, revoke_id, runtime,
+    state_dir, try_mint, wait_logged,
 };
 use tilr_bus::bus::MethodSpec;
 use tilr_bus::bus::reload_request::What;
@@ -425,19 +425,6 @@ fn allowed_but_absent(result: Result<String, BusError>) {
         }
         other => panic!("expected the call to pass authorization, got {other:?}"),
     }
-}
-
-async fn revoke_id(bus: &Bus, revocation_id: &str) -> Result<wire::RevokeReply, BusError> {
-    bus.call_typed::<_, wire::RevokeReply>(
-        "bus.revoke",
-        &wire::RevokeRequest {
-            what: Some(wire::revoke_request::What::RevocationId(
-                revocation_id.to_owned(),
-            )),
-        },
-        CallOptions::default(),
-    )
-    .await
 }
 
 #[tokio::test]
@@ -1009,6 +996,74 @@ async fn a_childs_own_name_has_no_dot() {
         participant(&server, &of_ab, "abx").await.identity(),
         "token:instance.a.b.x"
     );
+}
+
+/// Two instances that start at once both start, whatever the order of their forks.
+/// On macOS the standard library makes the pipe that reports a failed exec with
+/// `pipe` and marks it close-on-exec only after; a child forked by another thread in
+/// between keeps its write end across its exec, and the start waits for the end of
+/// that pipe until that child exits (`a` here never does). The test holds the start
+/// of `a.b` right after that pipe is made (its third: stdout, stderr, then that one)
+/// until `a` has forked or waits for its turn. Linux makes it close-on-exec at once.
+#[cfg(all(feature = "failpoints", target_os = "macos"))]
+#[tokio::test]
+async fn instances_starting_at_once_both_start() {
+    let (file_a, _scratch_a) = token_file("a");
+    let (file_ab, _scratch_ab) = token_file("a.b");
+    let rights: &[(&str, &[&str])] = &[("call", &["test.*"])];
+    let server = start_with_instances("");
+    let owner = server.owner().await;
+    for name in ["t-1", "t-2"] {
+        wait_up(&server, &owner, name).await;
+    }
+    let pauses = PauseController::bind(&server.dir);
+    let failpoints = server.dir.join("failpoints");
+    std::fs::write(
+        &failpoints,
+        "spawn:a=pause;spawn:a.b=pause;spawn-pipe-3:a.b=pause;spawn-waits:a=pause",
+    )
+    .unwrap();
+    std::fs::write(
+        server.dir.join("config/bus.toml"),
+        instances_toml(&format!(
+            "{}{}",
+            socket_instance("a", &file_a, rights),
+            socket_instance("a.b", &file_ab, rights)
+        )),
+    )
+    .unwrap();
+    let applying = tokio::spawn({
+        let owner = owner.clone();
+        async move { reload_config(&owner).await }
+    });
+
+    // Both have taken their lists of descriptors to close in the child, so the list
+    // of `a` has none of the pipes `a.b` makes next.
+    let starts = ["spawn:a", "spawn:a.b"];
+    let (first, first_held) = pauses.wait_any(&starts).await;
+    let (second, second_held) = pauses.wait_any(&starts).await;
+    assert_ne!(first, second);
+    let (a_held, ab_held) = if first == "spawn:a" {
+        (first_held, second_held)
+    } else {
+        (second_held, first_held)
+    };
+    ab_held.release().await;
+    let window = pauses.wait("spawn-pipe-3:a.b").await;
+    a_held.release().await;
+    let waiting = tokio::select! {
+        (_, waits) = pauses.wait_any(&["spawn-waits:a"]) => Some(waits),
+        _ = wait_logged(&server, &["instance a started"]) => None,
+    };
+    std::fs::write(&failpoints, "").unwrap();
+    window.release().await;
+    if let Some(waits) = waiting {
+        waits.release().await;
+    }
+
+    as_instance(&server, "a.b", &file_ab).await;
+    as_instance(&server, "a", &file_a).await;
+    applying.await.unwrap().unwrap();
 }
 
 /// The owner names any token but a child's: `instance.` and `token.` are the

@@ -17,9 +17,18 @@
 //! exec = true
 //! # Release channel for tilrd update: stable (default) or beta.
 //! update_channel = "stable"
+//! # StrictModes: the state, runtime and socket directories must be 0700 (see
+//! # private.rs). false: one open to others is only logged as a warning at
+//! # start and reload; a foreign owner, a link and the modes of the secret
+//! # files (0600) are refused anyway. Default true.
+//! strict_modes = true
 //! # Where launch profiles live (see profile.rs): absolute or starting with ~.
 //! # Default: `profiles/` next to this file.
 //! profiles_dir = "~/.config/tilr/profiles"
+//!
+//! [clipboard]
+//! # Largest copy or upload in bytes or as a size. --clipboard-max wins.
+//! max_bytes = "64MB"
 //!
 //! # The files protocol (see files.rs).
 //! [files]
@@ -85,11 +94,23 @@ pub struct Config {
     pub agent: Option<bool>,
     /// Let clients run programs outside a pane. Unset: on.
     pub exec: Option<bool>,
+    /// The shared clipboard.
+    #[serde(default)]
+    pub clipboard: ClipboardConfig,
     /// The files protocol.
     #[serde(default)]
     pub files: FilesConfig,
+    /// Refuse a state, runtime or socket directory open to others. Unset: yes.
+    pub strict_modes: Option<bool>,
     /// Where launch profiles live. Unset: `profiles/` next to the configuration file.
     pub profiles_dir: Option<String>,
+}
+
+/// `[clipboard]`: how much content a pane or client may send.
+#[derive(Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ClipboardConfig {
+    pub max_bytes: Option<Size>,
 }
 
 /// `[files]`: what clients may do with the files of this machine.
@@ -114,6 +135,23 @@ pub enum Size {
     Text(String),
 }
 
+fn max_bytes(size: Option<&Size>, default: u64, section: &str) -> Result<u64> {
+    match size {
+        None => Ok(default),
+        Some(Size::Bytes(bytes)) => Ok(*bytes),
+        Some(Size::Text(text)) => crate::clipboard::parse_size(text)
+            .map_err(|err| anyhow::anyhow!("[{section}] max_bytes: {err}")),
+    }
+}
+
+/// Largest clipboard copy or upload, with the command line taking precedence.
+pub fn clipboard_max(cli: Option<u64>, config: &Config) -> Result<u64> {
+    match cli {
+        Some(bytes) => Ok(bytes),
+        None => max_bytes(config.clipboard.max_bytes.as_ref(), 64 << 20, "clipboard"),
+    }
+}
+
 /// Largest file content one read returns or one write takes, unless the
 /// file says.
 pub const DEFAULT_FILES_MAX: u64 = 64 << 20;
@@ -125,16 +163,10 @@ pub fn files(no_files: bool, config: &Config) -> Result<Option<crate::files::Set
     if no_files || files.enabled == Some(false) {
         return Ok(None);
     }
-    let max_bytes = match &files.max_bytes {
-        None => DEFAULT_FILES_MAX,
-        Some(Size::Bytes(bytes)) => *bytes,
-        Some(Size::Text(text)) => crate::clipboard::parse_size(text)
-            .map_err(|err| anyhow::anyhow!("[files] max_bytes: {err}"))?,
-    };
     Ok(Some(crate::files::Settings {
         roots: files.roots.clone().unwrap_or_else(|| vec!["~".into()]),
         readonly: files.readonly.unwrap_or(false),
-        max_bytes,
+        max_bytes: max_bytes(files.max_bytes.as_ref(), DEFAULT_FILES_MAX, "files")?,
     }))
 }
 
@@ -199,6 +231,12 @@ pub fn socks(cli: bool, config: &Config) -> bool {
     cli || config.socks.unwrap_or(false)
 }
 
+/// Whether a state, runtime or socket directory open to others is refused
+/// (`strict_modes`): unless the file says no, yes.
+pub fn strict_modes(config: &Config) -> bool {
+    config.strict_modes.unwrap_or(true)
+}
+
 /// Whether to forward the SSH agent: `--no-agent` turns it off, else the
 /// file says, else it is on.
 pub fn agent(no_agent: bool, config: &Config) -> bool {
@@ -224,6 +262,15 @@ mod tests {
             vec!["http://x"]
         );
         assert_eq!(allow_origins(vec![], &Config::default()), DEFAULT_ORIGINS);
+    }
+
+    #[test]
+    fn strict_modes_is_on_unless_the_file_turns_it_off() {
+        assert!(strict_modes(&Config::default()));
+        let config: Config = toml::from_str("strict_modes = false").unwrap();
+        assert!(!strict_modes(&config));
+        let config: Config = toml::from_str("strict_modes = true").unwrap();
+        assert!(strict_modes(&config));
     }
 
     #[cfg(feature = "panes")]
@@ -287,6 +334,18 @@ mod tests {
     fn an_unknown_key_is_an_error() {
         assert!(toml::from_str::<Config>("allow_origin = []").is_err());
         assert!(toml::from_str::<Config>("[files]\nroot = []").is_err());
+    }
+
+    #[test]
+    fn clipboard_limit_accepts_bytes_and_reports_invalid_sizes() {
+        let config: Config = toml::from_str("[clipboard]\nmax_bytes = 1000").unwrap();
+        assert_eq!(clipboard_max(None, &config).unwrap(), 1000);
+        let config: Config = toml::from_str("[clipboard]\nmax_bytes = \"lots\"").unwrap();
+        let error = clipboard_max(None, &config).unwrap_err();
+        assert!(
+            error.to_string().contains("[clipboard] max_bytes"),
+            "{error}"
+        );
     }
 
     #[test]

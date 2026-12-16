@@ -109,7 +109,8 @@ fn a_tilr_v1_key_message_decodes_as_pane_input() {
 
 #[test]
 fn the_internal_input_fields_of_tilr_v1_do_not_exist_on_the_bus() {
-    // ClientMessage.input_identity (102), input_probe (103), input_forget (104).
+    // Former ClientMessage fields, now private to PaneCommand:
+    // input_identity (102), input_probe (103), input_forget (104).
     let mut bytes = InputRequest {
         pane_id: "p".into(),
         ..Default::default()

@@ -937,7 +937,7 @@ async fn internal_fields_cannot_be_forged() {
         .await;
     numbered(&victim, &pane.pane_id, 1, "v\n").await.unwrap();
 
-    // `pane.input` with the fields `tilr.v1`'s ClientMessage uses towards pane
+    // `pane.input` with the fields PaneCommand uses towards pane
     // processes (102 input_identity, 103 input_probe, 104 input_forget): not
     // fields of InputRequest, so read as unknown and dropped.
     let mut forged = InputRequest {
@@ -2138,6 +2138,22 @@ mod services {
         .end
         .unwrap_err();
         assert_eq!(error.code, codes::SPAWN_FAILED, "{error}");
+    }
+
+    /// The FIFO of [`fifo_held`] hears its last writer close: the end the
+    /// tests of a program's group wait for, here with no program, in a fixed
+    /// order (open, marker, close).
+    #[tokio::test]
+    async fn fifo_held_hears_the_last_writer_close() {
+        let scratch = common::bus_rights::Scratch(common::Server::scratch_dir());
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let fifo = scratch.0.join("held");
+        let (opened, closed) = fifo_held(&fifo);
+        let mut writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+        std::io::Write::write_all(&mut writer, b"x").unwrap();
+        within(opened).await.expect("the marker is read");
+        drop(writer);
+        within(closed).await.expect("the last writer is gone");
     }
 
     #[tokio::test]

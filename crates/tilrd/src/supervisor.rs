@@ -40,7 +40,9 @@ use crate::metrics::{self, ClientDrop};
 use crate::outbox::{self, Outgoing, ToClient};
 #[cfg(feature = "panes")]
 use crate::shell;
-use crate::{agent, auth, clipboard, cloud, exec, files, host, identity, local, reload, socks};
+use crate::{
+    agent, auth, clipboard, cloud, exec, files, host, identity, local, private, reload, socks,
+};
 
 /// The bus broker (`tilr.bus.v1`), beside `tilr.v1` until `remove-tilr-v1`. A
 /// child of this module so the core's methods (`bus/core/*.rs`) reach the
@@ -300,6 +302,11 @@ pub fn run(options: Options) -> Result<()> {
                 .as_mut()
                 .map(|state| std::mem::take(&mut state.instances))
                 .unwrap_or_default();
+            // Before anything is made or bound in them, a reload's
+            // successor included.
+            private::check_start_dirs(
+                socket_path(state.as_ref(), options.local.as_ref()).as_deref(),
+            )?;
             reload::sweep_stale();
             files::sweep();
             if state.is_some() {
@@ -331,9 +338,6 @@ pub fn run(options: Options) -> Result<()> {
             };
             if listener.is_none() && local.is_none() {
                 anyhow::bail!("nothing to listen on");
-            }
-            if state.is_none() {
-                identity::make_state_dir_private()?;
             }
             let token = if options.auth {
                 Some(
@@ -397,6 +401,9 @@ pub fn run(options: Options) -> Result<()> {
                 next_connection_id: Arc::clone(&next_client_id),
                 client_timeout: options.client_timeout,
             });
+            if let Some(snapshot) = state.as_mut().and_then(|state| state.bus.take()) {
+                bus::acl::restore(&broker, snapshot);
+            }
             let door = Arc::new(Door {
                 allow_origins: options.allow_origins,
                 // 0.0.0.0 or :: is not a host a request names.
@@ -613,6 +620,7 @@ pub fn run(options: Options) -> Result<()> {
 pub fn check(options: &Options, state: &Path) -> Result<()> {
     let state = reload::decode_state(&reload::read_check_file(state)?)?;
     crate::fail::point("supervisor-resume")?;
+    private::check_start_dirs(socket_path(Some(&state), options.local.as_ref()).as_deref())?;
     let mut fds = Vec::new();
     if state.listener >= 0 {
         fds.push(state.listener);
@@ -646,6 +654,15 @@ pub fn check(options: &Options, state: &Path) -> Result<()> {
         auth::token().context("the access token")?;
     }
     Ok(())
+}
+
+/// Where the Unix socket is: the one a previous supervisor handed over, else
+/// the one this server is to take.
+fn socket_path(state: Option<&SupervisorState>, local: Option<&LocalOptions>) -> Option<PathBuf> {
+    match state.and_then(handed_over_socket) {
+        Some((_, _, path)) => Some(path),
+        None => local.map(|local| local.path.clone()),
+    }
 }
 
 /// The Unix socket the previous supervisor handed over, if it did.
@@ -1780,7 +1797,7 @@ impl Supervisor {
             // a frame, rather than left waiting for it.
             Event::Exec(exec::Output::Stuck { client }) => self.drop_stuck(client),
             Event::Host { request, reply } if request.name == host::CLIPBOARD_WRITE => {
-                self.on_shim_copy(&request.pane_id, request.copy_id, reply);
+                self.on_shim_copy(request, reply);
             }
             Event::Host { request, reply } => {
                 let _ = reply.send(self.on_host_event(request));
@@ -1869,7 +1886,14 @@ impl Supervisor {
 
         // The successor shows it can resume from the state as it would be
         // left now, before anything is stopped.
-        let state = prost::Message::encode_to_vec(&self.handover_state(hand_over_socket, &[]).0);
+        let broker = self
+            .bus
+            .broker()
+            .expect("the supervisor has a broker")
+            .clone();
+        let snapshot = bus::acl::with_snapshot(&broker, std::convert::identity);
+        let state =
+            prost::Message::encode_to_vec(&self.handover_state(hand_over_socket, &[], snapshot).0);
         let check = reload::check_successor(
             exe,
             std::env::args_os().skip(1).collect(),
@@ -1912,7 +1936,9 @@ impl Supervisor {
         let ((), instances) =
             tokio::join!(self.tunnel.hold(), bus::runner::hand_over_for_exec(self));
         let err = match crate::fail::point("reload-before-exec") {
-            Ok(()) => self.exec_successor(hand_over_socket, &instances),
+            Ok(()) => bus::acl::with_snapshot(&broker, |snapshot| {
+                self.exec_successor(hand_over_socket, &instances, snapshot)
+            }),
             Err(err) => err,
         };
         tracing::error!("reload failed: {err:#}");
@@ -1949,6 +1975,7 @@ impl Supervisor {
         &self,
         hand_over_socket: bool,
         instances: &[InstanceState],
+        snapshot: tilr_proto::BusState,
     ) -> (SupervisorState, Vec<RawFd>) {
         let listener = self
             .listener
@@ -1981,6 +2008,7 @@ impl Supervisor {
             next_client_id: self.next_client_id.load(Ordering::Relaxed),
             last_copy_id: self.last_copy,
             instances: instances.to_vec(),
+            bus: Some(snapshot),
             panes: Vec::new(),
         };
         (state, inherited)
@@ -1988,8 +2016,13 @@ impl Supervisor {
 
     /// Exec the executable on disk, leaving it the listening socket and the
     /// instances. Returns only on failure, with every descriptor as it was.
-    fn exec_successor(&self, hand_over_socket: bool, instances: &[InstanceState]) -> anyhow::Error {
-        let (state, inherited) = self.handover_state(hand_over_socket, instances);
+    fn exec_successor(
+        &self,
+        hand_over_socket: bool,
+        instances: &[InstanceState],
+        snapshot: tilr_proto::BusState,
+    ) -> anyhow::Error {
+        let (state, inherited) = self.handover_state(hand_over_socket, instances, snapshot);
         let file = match reload::write_state(&state) {
             Ok(file) => file,
             Err(err) => return err.context("write state file"),
@@ -2105,7 +2138,7 @@ impl Supervisor {
         let Some(client) = self.clients.get_mut(&client_id) else {
             return;
         };
-        let mut envelope = match tilr_proto::decode::<ClientMessage>(&packet) {
+        let envelope = match tilr_proto::decode::<ClientMessage>(&packet) {
             Ok(envelope) => envelope,
             Err(err) => return self.send_error(client_id, &format!("bad packet: {err}")),
         };
@@ -2127,10 +2160,13 @@ impl Supervisor {
         // The holder of `pane` stamps the client's input identity into what
         // it passes to a pane process: a packet that would not fit then is
         // refused here, as when the core passed it on.
-        envelope.input_probe = 0;
-        envelope.input_forget = false;
-        envelope.input_identity = client.input_identity.clone();
-        if prost::Message::encoded_len(&envelope) > tilr_proto::MAX_BODY {
+        let stamp = tilr_proto::PaneCommand {
+            input_identity: client.input_identity.clone(),
+            ..Default::default()
+        };
+        if prost::Message::encoded_len(&envelope) + prost::Message::encoded_len(&stamp)
+            > tilr_proto::MAX_BODY
+        {
             return self.send_error(client_id, "bad packet: stamped packet body exceeds limit");
         }
         let input_seq = envelope.input_seq;
@@ -2180,7 +2216,6 @@ impl Supervisor {
                 msg: Some(msg),
                 seq: envelope.seq,
                 input_seq,
-                ..Default::default()
             };
             return bus::forward::route(self, client_id, message);
         }
@@ -2463,22 +2498,37 @@ impl Supervisor {
     /// pane the holder does not have is refused as before.
     fn on_shim_copy(
         &mut self,
-        named: &str,
-        copy_id: Option<u64>,
+        request: host::Request,
         reply: tokio::sync::oneshot::Sender<Result<usize, String>>,
     ) {
         if self.clipboard.is_none() {
             let _ = reply.send(Err("the clipboard is turned off on this server".into()));
             return;
         }
+        let named = &request.pane_id;
         let no_such_pane = format!("no such pane: {named}");
         let Ok(pane_id) = named.parse::<PaneId>() else {
             let _ = reply.send(Err(no_such_pane));
             return;
         };
-        let Some(copy_id) = copy_id else {
+        let Some(inode) = request.copy_id else {
             let _ = reply.send(Err("clipboard-write needs the copy_id of the copy".into()));
             return;
+        };
+        let Some(sha256) = request.sha256.filter(|hash| !hash.is_empty()) else {
+            let _ = reply.send(Err(
+                "clipboard-write requires a SHA-256 digest (sha256)".into()
+            ));
+            return;
+        };
+        let Some(mime) = request.mime else {
+            let _ = reply.send(Err("clipboard-write requires a MIME type (mime)".into()));
+            return;
+        };
+        let copy_id = clipboard::CopyId {
+            inode,
+            mime,
+            sha256,
         };
         if let Some(creator) = self.forwarding.known.get(&pane_id).cloned() {
             let _ = reply.send(self.shim_copy(pane_id, creator, copy_id));
@@ -2509,12 +2559,12 @@ impl Supervisor {
         &mut self,
         pane_id: PaneId,
         creator: String,
-        copy_id: u64,
+        copy_id: clipboard::CopyId,
     ) -> Result<usize, String> {
         let Some(clipboard) = &self.clipboard else {
             return Err("the clipboard is turned off on this server".into());
         };
-        let Some(content) = clipboard.take_copied(copy_id)? else {
+        let Some(content) = clipboard.take_copied(&copy_id)? else {
             // Replaced (or expired) before the server heard of it: what
             // replaced it goes its own way.
             return Ok(0);
