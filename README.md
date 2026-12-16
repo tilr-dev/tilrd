@@ -2036,7 +2036,7 @@ Zig does not read `SDKROOT`: it asks `xcrun --sdk macosx --show-sdk-path`. The
 containing MacOSX26.5.sdk from Apple Developer Downloads if it is absent;
 `scripts/install-tools.sh DIR zig` checks for the selected SDK before downloading Zig.
 Set `DEVELOPER_DIR` and `SDKROOT` to select another installed SDK. The macOS CI and
-release runners select Xcode 16.3's macOS 15.4 SDK this way
+release runners select Xcode 16.3's macOS SDK this way
 ([runner image inventory](https://github.com/actions/runner-images/blob/main/images/macos/macos-15-arm64-Readme.md)). Recheck the installed SDK with
 `DEVELOPER_DIR=/Library/Developer/CommandLineTools xcrun --sdk macosx26.5
 --show-sdk-path` and the default SDK with `xcrun --show-sdk-version`. After
