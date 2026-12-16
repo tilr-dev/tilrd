@@ -798,14 +798,17 @@ pub fn shim(tool: &str, exe: &Path, args: Vec<OsString>) -> ExitCode {
     let dir = std::env::var_os(DIR_ENV)
         .filter(|dir| !dir.is_empty())
         .map_or_else(|| clipboard_dir(&runtime_dir()), PathBuf::from);
+    let fallback = |reason: &str| {
+        let missing = format!("{reason} and no other {tool} is installed");
+        exec_next(tool, exe, &args, &missing)
+    };
     let content = match request {
         Request::Copy(request) => return copy(tool, request, dir),
-        Request::Other => None,
-        _ => Store::at(dir).read(),
+        Request::Other => return fallback("not served by the tilr clipboard"),
+        Request::Types | Request::Get(_) => Store::at(dir).read(),
     };
     let Some(content) = content else {
-        let missing = format!("the tilr clipboard is empty and no other {tool} is installed");
-        return exec_next(tool, exe, &args, &missing);
+        return fallback("the tilr clipboard is empty");
     };
     match answer(tool, &request, &content) {
         Ok(bytes) => {
