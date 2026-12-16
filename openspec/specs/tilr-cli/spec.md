@@ -496,7 +496,7 @@ When the server closes an attached `tilr`'s connection with close code 4000 (`su
 **ID**: tilr-cli-tilr-deploy-installs-and-starts-tilrd-over-ssh
 `tilr deploy [--service] [--archive FILE] [--cdn URL] <dest>` SHALL use SSH to install a locally checked platform release in remote `~/.local/bin`, optionally install its service, start tilrd, and print attach/forward commands and token. Failures SHALL exit non-zero and restore remote files, except reload request failure after installation: retain both new programs, report installation succeeded but reload could not be requested, and omit success output.
 
-**Verified by**: `client::deploy_requests_reload_without_a_default_server_and_keeps_a_refused_installation`, itests `UC-07C` (`uc_07c.py::deploy_installs_and_starts_tilrd_on_a_host_reached_over_ssh`, `uc_07c.py::a_failed_deploy_leaves_the_remote_as_it_was`) and `client::deploy_names_a_platform_without_a_release`, `client::deploy_through_a_stub_ssh_installs_both_and_prints_how_to_connect`, `client::deploy_rolls_back_both_programs_when_remote_start_or_service_fails`, `client::deploy_gets_the_token_before_replacing_an_old_protocol_client`, `client::deploy_restores_service_configuration_when_the_manager_refuses_it`, `client::deploy_restores_the_crontab_after_a_service_failure`, `client::deploy_does_not_start_a_daemon_before_a_failing_service_install`, `client::deploy_rolls_back_service_start_when_token_fails`, `client::deploy_rollback_preserves_other_files_in_created_directories` and `client::deploy_removes_staging_left_by_an_interrupted_install` (crates/tilr/tests/client.rs).
+**Verified by**: `client::deploy_finds_tilrd_on_path_or_in_the_environment`, `client::deploy_reports_missing_local_tilrd_for_release_fetch`, `client::deploy_requests_reload_without_a_default_server_and_keeps_a_refused_installation`, itests `UC-07C` (`uc_07c.py::deploy_installs_and_starts_tilrd_on_a_host_reached_over_ssh`, `uc_07c.py::a_failed_deploy_leaves_the_remote_as_it_was`) and `client::deploy_names_a_platform_without_a_release`, `client::deploy_through_a_stub_ssh_installs_both_and_prints_how_to_connect`, `client::deploy_rolls_back_both_programs_when_remote_start_or_service_fails`, `client::deploy_gets_the_token_before_replacing_an_old_protocol_client`, `client::deploy_restores_service_configuration_when_the_manager_refuses_it`, `client::deploy_restores_the_crontab_after_a_service_failure`, `client::deploy_does_not_start_a_daemon_before_a_failing_service_install`, `client::deploy_rolls_back_service_start_when_token_fails`, `client::deploy_rollback_preserves_other_files_in_created_directories` and `client::deploy_removes_staging_left_by_an_interrupted_install` (crates/tilr/tests/client.rs).
 
 #### Scenario: A fresh host
 - **WHEN** the user runs `tilr deploy user@host` and host runs Linux x86_64 without tilr
@@ -505,6 +505,10 @@ When the server closes an attached `tilr`'s connection with close code 4000 (`su
 #### Scenario: Discover and transfer the remote release
 - **WHEN** the user runs `tilr deploy <dest>`
 - **THEN** deploy uses the user's `ssh` to find the remote platform and sends the matching release archive checked on the local machine
+
+#### Scenario: No local tilrd to fetch the release
+- **WHEN** deploy needs to fetch the release and finds no `tilrd` next to `tilr` or on `PATH`, and `$TILRD` is unset
+- **THEN** it exits non-zero with `no local tilrd to fetch the release with: none next to <tilr>, none on PATH, and $TILRD is not set`
 
 #### Scenario: Install both programs or neither
 - **WHEN** deploy installs the release into remote `~/.local/bin`

@@ -146,7 +146,7 @@ When a command that starts the server (see the `tilr-cli` spec) finds nothing ac
 - **THEN** tilrd's stdin is `/dev/null`, its stdout and stderr are appended to `tilrd.log` (0600) next to the socket, its working directory is `/`, and `TILR_PANE`, `TILR_SOCK`, `TILR_SERVER` and `NOTIFY_SOCKET` are removed from its environment
 
 #### Scenario: Which tilrd
-- **WHEN** `tilr` looks for the executable
+- **WHEN** `tilr` looks for the executable to start the local server
 - **THEN** it takes `tilrd` next to the `tilr` executable, else the first executable `tilrd` on `PATH`, else `$TILRD`, and with none fails with `no tilrd to start: none next to <tilr>, none on PATH, and $TILRD is not set`
 
 #### Scenario: Server fails to start

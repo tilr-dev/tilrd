@@ -188,6 +188,10 @@ is active, the new attempt exits before changing the installation. If the subseq
 reload request fails, deploy keeps both new programs, exits non-zero with an explicit
 request error and prints no connection instructions or token.
 
+Deploy uses a local `tilrd` to fetch and verify the release, even with `--archive`.
+If you see `no local tilrd to fetch the release with`, place `tilrd` next to `tilr`,
+add its directory to `PATH`, or set `TILRD` to its executable path.
+
 **The tmux model.** `tilr` talks to the server of this user on this machine over a Unix
 socket. With no server running it starts one: `tilrd` next to the `tilr` executable, else on
 `PATH`, else `$TILRD`; detached (a grandchild in a session of its own, no controlling
