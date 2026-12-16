@@ -190,7 +190,9 @@ mod tests {
     #[test]
     fn what_is_not_a_regular_file_is_refused() {
         let dir = scratch("kind");
-        let err = read_secret(&dir).unwrap_err().to_string();
+        let path = dir.join("secret");
+        std::fs::create_dir(&path).unwrap();
+        let err = read_secret(&path).unwrap_err().to_string();
         assert!(err.contains("not a regular file"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
