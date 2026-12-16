@@ -19,8 +19,8 @@ use common::bus_instances::{
 #[cfg(feature = "failpoints")]
 use common::bus_rights::{HOUR_US, TestClock};
 use common::bus_rights::{
-    Rights, Scratch, audit_lines, calls, connect, mint, participant, restart, runtime, state_dir,
-    try_mint, wait_logged,
+    Rights, Scratch, audit_lines, calls, connect, mint, participant, restart, revoke_id, runtime,
+    state_dir, try_mint, wait_logged,
 };
 use tilr_bus::bus::MethodSpec;
 use tilr_bus::bus::reload_request::What;
@@ -425,19 +425,6 @@ fn allowed_but_absent(result: Result<String, BusError>) {
         }
         other => panic!("expected the call to pass authorization, got {other:?}"),
     }
-}
-
-async fn revoke_id(bus: &Bus, revocation_id: &str) -> Result<wire::RevokeReply, BusError> {
-    bus.call_typed::<_, wire::RevokeReply>(
-        "bus.revoke",
-        &wire::RevokeRequest {
-            what: Some(wire::revoke_request::What::RevocationId(
-                revocation_id.to_owned(),
-            )),
-        },
-        CallOptions::default(),
-    )
-    .await
 }
 
 #[tokio::test]

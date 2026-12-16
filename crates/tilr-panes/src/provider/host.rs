@@ -19,8 +19,8 @@ use anyhow::{Context, Result};
 use bytes::{Bytes, BytesMut};
 use tilr_bus::{Bus, BusError};
 use tilr_proto::{
-    ClientMessage, ClipboardWrite, CreatePane, Error as ProtoError, PaneExited, PaneStatus,
-    client_message::Msg,
+    ClipboardWrite, CreatePane, Error as ProtoError, PaneCommand, PaneExited, PaneStatus,
+    pane_command::Msg,
 };
 use tokio::io::AsyncReadExt;
 use tokio::net::unix::pipe;
@@ -552,7 +552,7 @@ impl Host {
         if identity.is_empty() {
             return;
         }
-        let command = ClientMessage {
+        let command = PaneCommand {
             input_identity: identity.to_owned(),
             input_forget: true,
             ..Default::default()
@@ -669,7 +669,7 @@ pub fn ask_full_frame(pane_id: PaneId, pane: &mut Pane) {
         return;
     }
     pane.full_asked = true;
-    let ask = ClientMessage::from(Msg::Subscribe(tilr_proto::Subscribe {
+    let ask = PaneCommand::from(Msg::Subscribe(tilr_proto::Subscribe {
         pane_id: pane_id.to_string(),
     }));
     let _ = pane.to_pane.send((tilr_proto::encode(&ask), None));

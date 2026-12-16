@@ -9,6 +9,11 @@ use prost::Message;
 
 include!(concat!(env!("OUT_DIR"), "/tilr.v1.rs"));
 
+// Private to the daemon and its pane processes. Keep the existing Rust
+// paths during the transition away from the legacy protocol.
+#[cfg(feature = "internal")]
+include!(concat!(env!("OUT_DIR"), "/tilrd.internal.v1.rs"));
+
 pub mod local;
 
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -128,6 +133,16 @@ pub fn decode<M: Message + Default>(packet: &[u8]) -> Result<M, DecodeError> {
             M::decode(plain.as_slice()).map_err(DecodeError::Proto)
         }
         other => Err(DecodeError::UnknownFlag(other)),
+    }
+}
+
+#[cfg(feature = "internal")]
+impl From<pane_command::Msg> for PaneCommand {
+    fn from(msg: pane_command::Msg) -> Self {
+        Self {
+            msg: Some(msg),
+            ..Default::default()
+        }
     }
 }
 

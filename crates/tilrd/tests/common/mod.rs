@@ -23,7 +23,6 @@ pub mod bus;
 pub mod bus_instances;
 pub mod bus_panes;
 pub mod bus_profiles;
-pub mod bus_reload;
 pub mod bus_rights;
 pub mod bus_sandbox;
 pub mod bus_services;

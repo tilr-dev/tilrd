@@ -479,8 +479,12 @@ identity is unchanged (the descriptor is the identity), its token is minted agai
 rights are read from `bus.toml` again. An instance the reload finds before its first Hello is
 taken once it says it. An instance that does not resume (it exits, or ends its connection) is
 restarted with backoff; the Rust client resumes (`ConnectOptions::resume_on_reload`). A failed
-exec attaches the connections in place. Tokens, revocations and renewal times are not handed
-over. WebSocket participants (owner, `tilr`, Tilr Web, scripts) reconnect as clients do today.
+exec attaches the connections in place. The supervisor carries two sets of IDs and their absolute Unix
+millisecond deadlines in `bus-state 1` inside `server-<pid>.state`: revocations and tokens
+superseded by renewal. The successor combines each set with its counterpart in `bus-revoked`,
+keeping the later deadline for a repeated ID. An unreadable file still denies all tokens.
+WebSocket participants (owner, `tilr`, Tilr Web, scripts) reconnect with their credentials
+and find their panes under the same identity.
 The pane provider follows the server's reload with its own (T1), so its panes cross it.
 
 #### B14. Protocol version and feature flags
@@ -1332,7 +1336,7 @@ the shared directories) is deferred and redone on top of the bus after `bus-core
   stay (T8).
 - `tilr.v1` clients reconnect as before; their forwarding connections are new (T1).
 - `tilrd state-formats`: `supervisor-state 3`, `pane-state 3`, `panes-state 1`,
-  `unix-socket 1`, `reload-check 1`.
+  `bus-state 1`, `unix-socket 1`, `reload-check 1`.
 
 ## Backpressure
 
@@ -1347,9 +1351,8 @@ their replies, `exec.input` ≤ 4 MiB unacknowledged. Authorization cost bounded
   contract of `bus-broker-core` and frozen schemas of `bus-wire`, and the test names kept (T10).
 - **Two protocols in `main` for a while** (O2): the supervisor serves `tilr.v1` and the bus side
   by side; nothing is released from `main` meanwhile (O5), and `remove-tilr-v1` ends it.
-- **Gaps between changes**: some guarantees hold only once a later change lands (tokens and
-  subscriptions are not handed over a reload until `bus-reload`; non-owner callers see every pane
-  until `bus-pane-rights`; the bus is verified by the old test names only after
+- **Gaps between changes**: some guarantees hold only once a later change lands (non-owner
+  callers see every pane until `bus-pane-rights`; the bus is verified by the old test names after
   `bus-test-clients`). Each such gap is named in the change that leaves it and in the one that
   closes it; `main` is not released in between (O5).
 - Per-keystroke calls add an envelope and a reply versus `tilr.v1`'s fire-and-forget input;
