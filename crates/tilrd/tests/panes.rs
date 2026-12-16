@@ -688,11 +688,11 @@ async fn the_pane_process_title_follows_a_surviving_pipeline_member() {
         test.server.dir.display()
     );
     let point = wait_process_title(&test.controller, &test.hook, test.pid, &running).await;
-    point.release().await;
-    interrupt_foreground(&mut test.client, test.pane).await;
-    let point = wait_process_title(&test.controller, &test.hook, test.pid, &idle).await;
+    // Disarm the polling hook before returning control to the pane so that
+    // further title refreshes cannot pause it while it handles Ctrl+C.
     std::fs::remove_file(test.points).unwrap();
     point.release().await;
+    interrupt_foreground(&mut test.client, test.pane).await;
 }
 
 #[cfg(feature = "failpoints")]
