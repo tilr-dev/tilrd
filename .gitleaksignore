@@ -4,3 +4,5 @@
 # Historical signer fixture generated from the public all-zero Ed25519 test seed.
 # Only this commit is ignored; future keys in the file remain scanned.
 266ac5ab6ef266a62396555fa193ef080961b2c8:scripts/test_sign_update_manifest.py:private-key:37
+# Historical signer probe generated from the public all-zero Ed25519 test seed.
+a624d7068e301613fdab878ec4fef19c1664dfd6:scripts/sign-update-manifest.py:private-key:14
