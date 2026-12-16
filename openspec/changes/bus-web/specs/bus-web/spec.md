@@ -1,6 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: A browser page is a bus participant
+**ID**: bus-web-a-browser-page-is-a-bus-participant
 A page connecting over WebSocket with subprotocol `tilr.bus.v1` and a credential in `Hello` SHALL be a participant like any other: it SHALL be able to call methods, open streams, subscribe to events and provide methods, within its token's rights.
 
 **Verified by**: `bus_web::a_page_calls_subscribes_and_provides` (a WebSocket client sending `Origin: tilr://app`).
@@ -14,6 +15,7 @@ A page connecting over WebSocket with subprotocol `tilr.bus.v1` and a credential
 - **THEN** the page's handler receives `done` and its reply reaches the Python instance
 
 ### Requirement: Browser origins are checked on the bus handshake
+**ID**: bus-web-browser-origins-are-checked-on-the-bus-handshake
 A WebSocket handshake that carries an `Origin` header SHALL be accepted only when the origin is in the allowed list (`--allow-origin`, else `allow_origins` in `server.toml`, else `tilr://app`, `tilr://tilr`, `http://127.0.0.1:7891`, `http://localhost:7891`); otherwise the server MUST answer HTTP 403 and log `rejected connection from disallowed origin`. A handshake without `Origin` MUST pass this check.
 
 **Verified by**: `bus_web::only_allowed_origins_connect`.
@@ -23,6 +25,7 @@ A WebSocket handshake that carries an `Origin` header SHALL be accepted only whe
 - **THEN** the handshake fails with 403
 
 ### Requirement: A token can be bound to an origin
+**ID**: bus-web-a-token-can-be-bound-to-an-origin
 A token minted with `--origin ORIGIN` (or attenuated with `check if origin("ORIGIN")`) SHALL authorize only on a connection whose handshake carried that `Origin`; on any other connection, including one without `Origin`, it MUST be `denied` with reason `origin`.
 
 **Verified by**: `bus_web::a_token_bound_to_an_origin_works_only_there`.
@@ -32,6 +35,7 @@ A token minted with `--origin ORIGIN` (or attenuated with `check if origin("ORIG
 - **THEN** its `Hello` is answered `ConnectionError{code: "denied"}` whose message names `origin`
 
 ### Requirement: A provider that is gone makes calls unavailable
+**ID**: bus-web-a-provider-that-is-gone-makes-calls-unavailable
 When no connection provides a method, a call to it SHALL be answered `unavailable` naming the method; when a providing page's connection ends, its calls in flight SHALL be answered `unavailable`.
 
 **Verified by**: `bus_web::a_closed_window_makes_its_methods_unavailable`.
@@ -41,6 +45,7 @@ When no connection provides a method, a call to it SHALL be answered `unavailabl
 - **THEN** the instance receives `unavailable`
 
 ### Requirement: Two windows with one provider
+**ID**: bus-web-two-windows-with-one-provider
 Of several connections providing a method with `select` `LAST_ACTIVE`, a call without a target SHALL go to the one that sent `Activate` last, else to the one that connected last; when that connection ends, the next call SHALL go to the remaining one; events SHALL reach every subscribed window.
 
 **Verified by**: `bus_web::two_windows_one_provider`.
@@ -50,6 +55,7 @@ Of several connections providing a method with `select` `LAST_ACTIVE`, a call wi
 - **THEN** the first call reaches `b` and the second reaches `a`
 
 ### Requirement: A page keeps its identity and renews its token
+**ID**: bus-web-a-page-keeps-its-identity-and-renews-its-token
 A page's identity SHALL be the participant named in its token (`token:<name>`), the same on every connection and window that uses a token of that name; panes it creates SHALL be its own (`created_by` `token:<name>`) across reconnects. A page SHALL be able to renew its token with `bus.renew` and present the new one with `CredentialUpdate` without reconnecting.
 
 **Verified by**: `bus_web::a_page_keeps_its_identity_and_renews_its_token`.
