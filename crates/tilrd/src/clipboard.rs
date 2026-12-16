@@ -30,7 +30,7 @@ pub use tilrd_common::paths::{SHIMS_ENV, private_dir, runtime_dir};
 pub const SHIMS: [&str; 3] = ["xclip", "wl-paste", "wl-copy"];
 /// Tells the shims where the clipboard is. Set for every pane.
 pub const DIR_ENV: &str = "TILR_CLIPBOARD_DIR";
-/// The largest copy the clipboard takes, in bytes (`--clipboard-max`). Set
+/// The largest copy the clipboard takes, in bytes. Set
 /// for every pane while the clipboard is on.
 pub const MAX_ENV: &str = "TILR_CLIPBOARD_MAX";
 /// How long a copy stays, in seconds (`--clipboard-ttl`); unset: until
@@ -97,6 +97,13 @@ pub fn install_shims(
 pub struct Content {
     pub mime: String,
     pub data: Vec<u8>,
+}
+
+/// A shim's description of its copy. The inode alone can be reused.
+pub struct CopyId {
+    pub inode: u64,
+    pub mime: String,
+    pub sha256: String,
 }
 
 /// The clipboard on disk: one file holding the MIME type, the time the
@@ -259,11 +266,14 @@ impl Receiver {
     /// store holds something else by now (a newer copy or upload, which
     /// goes its own way) or nothing. Content over the limit (the shim
     /// checks it first) is removed.
-    pub fn take_copied(&self, id: u64) -> Result<Option<Content>, String> {
+    pub fn take_copied(&self, id: &CopyId) -> Result<Option<Content>, String> {
         let Some((content, stored)) = self.store.read_with_id() else {
             return Ok(None);
         };
-        if id != stored {
+        if id.inode != stored
+            || id.mime != content.mime
+            || id.sha256 != crate::sha256(&content.data)
+        {
             return Ok(None);
         }
         let size = content.data.len() as u64;
@@ -762,6 +772,8 @@ fn copy(tool: &str, copy: CopyRequest, dir: PathBuf) -> ExitCode {
         path: String::new(),
         args: Vec::new(),
         copy_id: Some(id),
+        mime: Some(mime.to_owned()),
+        sha256: Some(crate::sha256(&data)),
     };
     let told = crate::host::ask(Path::new(&sock), &request);
     if copy.filter {
@@ -1171,7 +1183,12 @@ mod tests {
     fn a_shims_copy_is_taken_only_while_the_store_holds_it() {
         let receiver = receiver("copied", 100);
         let id = receiver.store.publish("text/plain", b"mine", None).unwrap();
-        let taken = receiver.take_copied(id).unwrap().unwrap();
+        let copy = CopyId {
+            inode: id,
+            mime: "text/plain".into(),
+            sha256: crate::sha256(b"mine"),
+        };
+        let taken = receiver.take_copied(&copy).unwrap().unwrap();
         assert_eq!(taken.data, b"mine");
         assert_eq!(receiver.store.read_with_id().unwrap().1, id);
         // Something else replaced it before the server heard of the copy.
@@ -1180,13 +1197,18 @@ mod tests {
             .publish("text/plain", b"other", None)
             .unwrap();
         assert_ne!(other, id);
-        assert_eq!(receiver.take_copied(id).unwrap(), None);
+        assert_eq!(receiver.take_copied(&copy).unwrap(), None);
         // Over the limit: refused and removed.
         let id = receiver
             .store
             .publish("text/plain", &[b'x'; 101], None)
             .unwrap();
-        let error = receiver.take_copied(id).unwrap_err();
+        let large = CopyId {
+            inode: id,
+            sha256: crate::sha256(&[b'x'; 101]),
+            ..copy
+        };
+        let error = receiver.take_copied(&large).unwrap_err();
         assert!(error.starts_with("too large: 101 B"), "{error}");
         assert_eq!(receiver.store.read(), None);
     }

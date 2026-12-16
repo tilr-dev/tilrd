@@ -38,6 +38,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+use sha2::{Digest, Sha256};
 
 /// The build: package version and commit, e.g. `0.1.0-26449dd`.
 pub const VERSION: &str = env!("TILR_VERSION");
@@ -111,9 +112,9 @@ struct Cli {
     #[arg(long)]
     no_clipboard: bool,
 
-    /// Largest clipboard content a client may upload, e.g. 20MB or 512K.
-    #[arg(long, default_value = "20MB", value_parser = clipboard::parse_size)]
-    clipboard_max: u64,
+    /// Largest clipboard copy or upload. Overrides `[clipboard] max_bytes` (default 64MB).
+    #[arg(long, value_parser = clipboard::parse_size)]
+    clipboard_max: Option<u64>,
 
     /// Seconds uploaded clipboard content stays available. 0 = until replaced.
     #[arg(long, default_value_t = 300)]
@@ -249,6 +250,13 @@ enum CloudCommand {
     Logout,
     /// Say whether this machine is linked.
     Status,
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn main() -> anyhow::Result<ExitCode> {
@@ -411,10 +419,14 @@ fn server_options(cli: Cli) -> anyhow::Result<supervisor::Options> {
         allow_origins,
         update_channel: config.update_channel,
         config_path: cli.config.map(std::path::absolute).transpose()?,
-        clipboard: (!cli.no_clipboard).then(|| clipboard::Limits {
-            max_bytes: cli.clipboard_max,
-            ttl: (cli.clipboard_ttl > 0).then(|| Duration::from_secs(cli.clipboard_ttl)),
-        }),
+        clipboard: if cli.no_clipboard {
+            None
+        } else {
+            Some(clipboard::Limits {
+                max_bytes: config::clipboard_max(cli.clipboard_max, &config)?,
+                ttl: (cli.clipboard_ttl > 0).then(|| Duration::from_secs(cli.clipboard_ttl)),
+            })
+        },
         auth: !cli.no_auth,
         cloudflared: cli.cloudflared,
         client_timeout: (cli.client_timeout > 0).then(|| Duration::from_secs(cli.client_timeout)),

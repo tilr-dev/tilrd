@@ -444,16 +444,18 @@ state format; platforms other than `linux-aarch64`.
 
 | Use case | Test |
 |---|---|
-| A pasted image reaches a program through Claude Code's commands, byte for byte | `a_pasted_image_reaches_a_program_that_reads_the_clipboard` |
+| The default clipboard limit is 64 MiB. A pasted image reaches a program through Claude Code's commands, byte for byte | `a_pasted_image_reaches_a_program_that_reads_the_clipboard` |
 | The clipboard is shared by all panes, the next paste replaces it | `the_clipboard_is_shared_by_all_panes_and_replaced_by_the_next_paste` |
-| An upload that is too large is refused, and no old image comes back | `an_upload_over_the_limit_is_refused_and_leaves_no_stale_content` |
+| `--clipboard-max` overrides the configured limit. An upload that is too large is refused, and no old image comes back | `an_upload_over_the_limit_is_refused_and_leaves_no_stale_content` |
 | A flag turns the clipboard off | `the_clipboard_can_be_turned_off` |
 | Clipboard content expires | `pasted_content_expires` |
 | OSC 52 printed in a pane reaches the client watching it that takes copies (`"clipboard-write"`) with the pane, `text/plain;charset=utf-8` and the text, and becomes the clipboard another pane pastes; a watcher without `"clipboard-write"` and a client watching another pane get nothing | `osc_52_in_a_pane_reaches_the_watching_client` |
 | `xclip -selection clipboard -t image/png -i` in a pane: the client gets the image byte for byte, `wl-paste -t image/png` in another pane prints it; `wl-copy TEXT` and `wl-copy` from stdin copy | `xclip_in_a_pane_reaches_the_watching_client` |
 | A 1 MiB copy comes in 4 chunks of one transfer; an 8 MiB copy to a client that reads nothing is cut short by the next copy and never gets its last chunk (a 9 MiB read taking turns with it in the bulk lane ends first) | `a_large_copy_comes_in_chunks_and_a_newer_one_replaces_it` |
 | `--no-clipboard`: OSC 52 in a pane is not sent to a client that takes copies | `nothing_is_copied_to_clients_with_the_clipboard_turned_off` |
-| `--clipboard-max 1K`: `TILR_CLIPBOARD_MAX` is 1024 in the pane; `xclip -i` of 2 KiB exits 1 with `too large: 2 KB, the clipboard takes at most 1 KB` and the clipboard keeps what it held; an OSC 52 copy of 2 KiB is dropped with a log line and not sent | `a_copy_over_the_limit_is_refused` |
+| Reusing an inode for different bytes or a different MIME type cannot forward the replacement under the old pane. A request without SHA-256 fails explicitly and sends nothing | `stale_and_legacy_shim_requests_never_forward_the_current_copy` |
+| Unit: `[clipboard] max_bytes` accepts integer bytes and rejects invalid sizes (`src/config.rs`) | `config::tests::clipboard_limit_accepts_bytes_and_reports_invalid_sizes` |
+| A 1 KiB limit in `[clipboard] max_bytes`: `TILR_CLIPBOARD_MAX` is 1024 in the pane; `xclip -i` of 2 KiB exits 1 with `too large: 2 KB, the clipboard takes at most 1 KB` and the clipboard keeps what it held; an OSC 52 copy of 2 KiB is dropped with a log line and not sent | `a_copy_over_the_limit_is_refused` |
 | A copy no client takes: `xclip -i` exits 0 without running a real `xclip` later on `PATH`, the copy is the clipboard until `--clipboard-ttl`, and a client that subscribes later is not sent it; the next copy starts only after that client's subscription is ready (registration held with a pause hook) | `a_copy_nobody_takes_stays_in_the_shared_buffer` |
 | Unit: `xclip` copy requests (`-i` or no `-o`, `-t`, files, `-rmlastnl`; the primary selection is not ours) (`src/clipboard.rs`) | `clipboard::tests::xclip_copy_requests` |
 | Unit: `wl-copy` requests (`-t`, `--type=`, `-n`, text arguments, `--`; `--primary` and `--clear` are not ours) (`src/clipboard.rs`) | `clipboard::tests::wl_copy_requests` |
