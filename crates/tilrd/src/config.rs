@@ -239,7 +239,6 @@ mod tests {
         assert_eq!(allow_origins(vec![], &Config::default()), DEFAULT_ORIGINS);
     }
 
-    #[cfg(feature = "panes")]
     #[test]
     fn strict_modes_is_on_unless_the_file_turns_it_off() {
         assert!(strict_modes(&Config::default()));
@@ -249,6 +248,7 @@ mod tests {
         assert!(strict_modes(&config));
     }
 
+    #[cfg(feature = "panes")]
     #[test]
     fn profiles_dir_defaults_next_to_the_configuration_file() {
         let config = Config::default();
