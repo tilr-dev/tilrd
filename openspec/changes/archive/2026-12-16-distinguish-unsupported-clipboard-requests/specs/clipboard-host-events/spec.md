@@ -8,7 +8,7 @@ For empty reads and unsupported requests, the server's `xclip`/`wl-paste`/`wl-co
 
 #### Scenario: Nothing pasted yet
 - **WHEN** nothing was pasted and no other `xclip`/`wl-paste` is installed, and a pane runs Claude Code's image check
-- **THEN** the check exits non-zero with the empty-clipboard diagnostic
+- **THEN** the check exits non-zero and each shim writes the empty-clipboard diagnostic to its redirected stderr
 
 #### Scenario: The primary selection
 - **WHEN** a pane runs `echo hi | xclip -selection primary -i` and no other `xclip` is installed
