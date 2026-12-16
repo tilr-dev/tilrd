@@ -14,6 +14,7 @@ mod notify;
 mod outbox;
 #[cfg(all(feature = "failpoints", target_os = "macos"))]
 mod pipe_hook;
+mod private;
 mod ps;
 mod reload_request;
 mod socks;
@@ -322,12 +323,18 @@ fn main() -> anyhow::Result<ExitCode> {
             url,
             server_version,
         }) => ps::run(url.as_deref(), server_version)?,
-        Some(Command::Token) => auth::print()?,
-        Some(Command::Cloud { command }) => match command {
-            CloudCommand::Login { url, name } => cloud::login(&url, name)?,
-            CloudCommand::Logout => cloud::logout()?,
-            CloudCommand::Status => cloud::status()?,
-        },
+        Some(Command::Token) => {
+            apply_strict_modes(cli.config.as_deref())?;
+            auth::print()?;
+        }
+        Some(Command::Cloud { command }) => {
+            apply_strict_modes(cli.config.as_deref())?;
+            match command {
+                CloudCommand::Login { url, name } => cloud::login(&url, name)?,
+                CloudCommand::Logout => cloud::logout()?,
+                CloudCommand::Status => cloud::status()?,
+            }
+        }
         Some(Command::Update { cdn, check }) => {
             let config = config::load(cli.config.as_deref())?;
             if check {
@@ -378,6 +385,21 @@ fn log_filter(
     }
 }
 
+/// `strict_modes` of the configuration `config`, for a command that touches
+/// the state directory as the server does (`token`, `cloud`).
+fn apply_strict_modes(config: Option<&Path>) -> anyhow::Result<()> {
+    let config = config::load(config)?;
+    let strict = config::strict_modes(&config);
+    private::set_strict_modes(strict);
+    if let Some(dir) = identity::state_dir()
+        && let Some(warning) = tilr_proto::local::check_dir(&dir, "state directory", None, strict)
+            .map_err(anyhow::Error::msg)?
+    {
+        tracing::warn!("{warning}");
+    }
+    Ok(())
+}
+
 /// What the command line and the configuration file make of a server.
 fn server_options(cli: Cli) -> anyhow::Result<supervisor::Options> {
     if cli.no_listen && cli.no_socket {
@@ -390,10 +412,14 @@ fn server_options(cli: Cli) -> anyhow::Result<supervisor::Options> {
     let local = (!cli.no_socket).then(|| supervisor::LocalOptions {
         // A socket asked for by name, or the only way in, must work.
         required: cli.socket.is_some() || cli.no_listen,
-        path: cli.socket.unwrap_or_else(tilr_proto::local::socket_path),
+        path: cli.socket.as_deref().map_or_else(
+            tilr_proto::local::socket_path,
+            tilr_proto::local::mapped_socket,
+        ),
         lock_fd: cli.lock_fd,
     });
     let config = config::load(cli.config.as_deref())?;
+    private::set_strict_modes(config::strict_modes(&config));
     if let Some(file) = cli.config.as_deref() {
         config::set_server_file(file);
     }
@@ -430,6 +456,7 @@ fn server_options(cli: Cli) -> anyhow::Result<supervisor::Options> {
 /// where the server would, from the same configuration file.
 fn pane_provider_dirs(config_file: Option<&Path>) -> anyhow::Result<()> {
     let config = config::load(config_file)?;
+    private::set_strict_modes(config::strict_modes(&config));
     if let Some(dir) = config::profiles_dir(config_file, &config)? {
         profile::set_dir(dir);
     }

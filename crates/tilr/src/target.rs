@@ -99,7 +99,7 @@ fn resolve_with(
         bail!("--socket and --connect name two servers: give one");
     }
     if let Some(path) = given.socket {
-        return Ok(Target::Local(path));
+        return Ok(Target::Local(tilr_proto::local::mapped_socket(&path)));
     }
     let url = given.connect.or(if config.socket.is_none() {
         config.connect
@@ -117,11 +117,12 @@ fn resolve_with(
                 .unwrap_or_default();
             Ok(Target::Remote { url, token })
         }
-        None => Ok(Target::Local(
-            config
-                .socket
-                .unwrap_or_else(tilr_proto::local::default_socket_path),
-        )),
+        None => {
+            Ok(Target::Local(config.socket.map_or_else(
+                tilr_proto::local::default_socket_path,
+                |path| tilr_proto::local::mapped_socket(&path),
+            )))
+        }
     }
 }
 
