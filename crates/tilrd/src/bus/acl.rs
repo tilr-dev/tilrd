@@ -916,10 +916,13 @@ struct InstanceSeat {
     family: String,
 }
 
-/// Take both maps under one lock, including changes not yet flushed to disk.
-pub(crate) fn snapshot(broker: &BrokerHandle) -> Option<tilr_proto::BusState> {
-    let acl = acl_of(broker)?;
-    Some(lock(&acl.store.revoked).snapshot())
+/// Exclude concurrent renewals and revocations through the final exec.
+pub(crate) fn with_snapshot<T>(
+    broker: &BrokerHandle,
+    hand_over: impl FnOnce(tilr_proto::BusState) -> T,
+) -> T {
+    let acl = acl_of(broker).expect("the supervisor uses the bus ACL");
+    acl.store.with_snapshot(hand_over)
 }
 
 /// Called before the broker accepts connections or starts its sweeper.
@@ -939,6 +942,11 @@ struct Store {
 }
 
 impl Store {
+    fn with_snapshot<T>(&self, hand_over: impl FnOnce(tilr_proto::BusState) -> T) -> T {
+        let revoked = lock(&self.revoked);
+        hand_over(revoked.snapshot())
+    }
+
     /// Write the set as it is now. Never while the file is broken.
     fn persist(&self) -> Result<(), String> {
         let Some(dir) = &self.dir else {
@@ -2805,6 +2813,19 @@ mod tests {
 
     fn now() -> u64 {
         NOW.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn reload_excludes_changes_until_a_failed_handover_returns() {
+        let fixture = fixture("reload");
+        let store = &fixture.acl.store;
+        store.with_snapshot(|_| {
+            assert!(matches!(
+                store.revoked.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+        });
+        assert!(store.revoked.try_lock().is_ok());
     }
 
     struct Fixture {

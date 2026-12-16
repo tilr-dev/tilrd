@@ -1872,7 +1872,14 @@ impl Supervisor {
 
         // The successor shows it can resume from the state as it would be
         // left now, before anything is stopped.
-        let state = prost::Message::encode_to_vec(&self.handover_state(hand_over_socket, &[]).0);
+        let broker = self
+            .bus
+            .broker()
+            .expect("the supervisor has a broker")
+            .clone();
+        let snapshot = bus::acl::with_snapshot(&broker, std::convert::identity);
+        let state =
+            prost::Message::encode_to_vec(&self.handover_state(hand_over_socket, &[], snapshot).0);
         let check = reload::check_successor(
             exe,
             std::env::args_os().skip(1).collect(),
@@ -1915,7 +1922,9 @@ impl Supervisor {
         let ((), instances) =
             tokio::join!(self.tunnel.hold(), bus::runner::hand_over_for_exec(self));
         let err = match crate::fail::point("reload-before-exec") {
-            Ok(()) => self.exec_successor(hand_over_socket, &instances),
+            Ok(()) => bus::acl::with_snapshot(&broker, |snapshot| {
+                self.exec_successor(hand_over_socket, &instances, snapshot)
+            }),
             Err(err) => err,
         };
         tracing::error!("reload failed: {err:#}");
@@ -1952,6 +1961,7 @@ impl Supervisor {
         &self,
         hand_over_socket: bool,
         instances: &[InstanceState],
+        snapshot: tilr_proto::BusState,
     ) -> (SupervisorState, Vec<RawFd>) {
         let listener = self
             .listener
@@ -1984,7 +1994,7 @@ impl Supervisor {
             next_client_id: self.next_client_id.load(Ordering::Relaxed),
             last_copy_id: self.last_copy,
             instances: instances.to_vec(),
-            bus: self.bus.broker().and_then(bus::acl::snapshot),
+            bus: Some(snapshot),
             panes: Vec::new(),
         };
         (state, inherited)
@@ -1992,8 +2002,13 @@ impl Supervisor {
 
     /// Exec the executable on disk, leaving it the listening socket and the
     /// instances. Returns only on failure, with every descriptor as it was.
-    fn exec_successor(&self, hand_over_socket: bool, instances: &[InstanceState]) -> anyhow::Error {
-        let (state, inherited) = self.handover_state(hand_over_socket, instances);
+    fn exec_successor(
+        &self,
+        hand_over_socket: bool,
+        instances: &[InstanceState],
+        snapshot: tilr_proto::BusState,
+    ) -> anyhow::Error {
+        let (state, inherited) = self.handover_state(hand_over_socket, instances, snapshot);
         let file = match reload::write_state(&state) {
             Ok(file) => file,
             Err(err) => return err.context("write state file"),
