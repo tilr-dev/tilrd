@@ -730,6 +730,11 @@ The id is the same everywhere a pane shows up:
   pane was started (`--cols` and `--rows` unless 80×24, `--cwd`, the command), then
   ` [shell <pid> in <cwd>]`. While another process group is in the foreground, the suffix
   is ` [shell <pid> in <cwd>: <command>]` (up to 80 bytes of the command line).
+  The command comes from the group leader. If it has exited, the title follows a
+  surviving member of that group. For example, in `cat big.log | less`, it shows
+  `less` after `cat` exits. An unreadable command line falls back to the process
+  name. A zombie leader's name remains visible if no live member is left, and an
+  empty group shows `?`.
   The directory follows OSC 7; foreground changes appear within a second, including after
   reload. A title longer than the available argument/environment area is cut. If that
   area cannot hold the start arguments and the start of the suffix, the original arguments
