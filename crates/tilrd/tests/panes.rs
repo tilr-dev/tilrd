@@ -661,6 +661,41 @@ async fn a_pane_is_told_apart_by_its_id_in_its_shell_and_in_ps() {
 }
 
 #[cfg(feature = "failpoints")]
+async fn interrupt_foreground(client: &mut Client, pane: PaneId) {
+    client
+        .send(Msg::Raw(RawInput {
+            pane_id: pane.to_string(),
+            data: Bytes::from_static(b"\x03"),
+        }))
+        .await;
+}
+
+#[cfg(feature = "failpoints")]
+#[tokio::test]
+async fn the_pane_process_title_follows_a_surviving_pipeline_member() {
+    let mut test = TitleTest::start().await;
+    let idle = format!("[shell {} in {}]", test.shell, test.server.dir.display());
+    let point = wait_process_title(&test.controller, &test.hook, test.pid, &idle).await;
+    // The leader exits immediately. Reading the tty keeps cat in the foreground
+    // even after the pipe's writer is gone.
+    test.client
+        .type_line(test.pane, "true | cat - < /dev/tty")
+        .await;
+    point.release().await;
+    let running = format!(
+        "[shell {} in {}: cat -]",
+        test.shell,
+        test.server.dir.display()
+    );
+    let point = wait_process_title(&test.controller, &test.hook, test.pid, &running).await;
+    // Disarm the polling hook before returning control to the pane so that
+    // further title refreshes cannot pause it while it handles Ctrl+C.
+    std::fs::remove_file(test.points).unwrap();
+    point.release().await;
+    interrupt_foreground(&mut test.client, test.pane).await;
+}
+
+#[cfg(feature = "failpoints")]
 #[tokio::test]
 async fn the_pane_process_title_follows_the_directory_and_the_command() {
     let TitleTest {
@@ -692,12 +727,7 @@ async fn the_pane_process_title_follows_the_directory_and_the_command() {
     )
     .await;
     point.release().await;
-    client
-        .send(Msg::Raw(RawInput {
-            pane_id: pane.to_string(),
-            data: Bytes::from_static(b"\x03"),
-        }))
-        .await;
+    interrupt_foreground(&mut client, pane).await;
     let point = wait_process_title(&controller, &hook, pid, &idle).await;
     std::fs::remove_file(points).unwrap();
     point.release().await;
@@ -776,12 +806,7 @@ async fn the_pane_process_title_follows_exec_in_the_same_foreground_group() {
     assert_eq!(process_args(leader), "sleep 30", "exec kept the leader pid");
     std::fs::remove_file(points).unwrap();
     point.release().await;
-    client
-        .send(Msg::Raw(RawInput {
-            pane_id: pane.to_string(),
-            data: Bytes::from_static(b"\x03"),
-        }))
-        .await;
+    interrupt_foreground(&mut client, pane).await;
 }
 
 #[tokio::test]
