@@ -903,7 +903,7 @@ mod tests {
         json!({
             "id": "6f1c2a9e-3b7d-4c1f-9a52-0e8d7b61c3f4",
             "account_tag": "0123456789abcdef0123456789abcdef",
-            "secret": "c2VjcmV0K3NlY3JldC9zZWNyZXQ9PQ==",
+            "secret": "+w8/AA==",
             "hostname": hostname,
         })
     }

@@ -12,6 +12,8 @@ mod local;
 mod metrics;
 mod notify;
 mod outbox;
+#[cfg(all(feature = "failpoints", target_os = "macos"))]
+mod pipe_hook;
 mod ps;
 mod reload_request;
 mod socks;

@@ -841,7 +841,15 @@ fn the_linux_build_runs_in_the_pinned_debian_12_image() {
         .unwrap();
     assert!(from.starts_with("FROM rust:1.99-bookworm@sha256:"));
     assert_eq!(from.split("sha256:").nth(1).unwrap().len(), 64);
-    assert!(docker.contains("protobuf-compiler"));
+    let docker = docker.replace("\\\n", " ");
+    let packages = docker
+        .split("&&")
+        .map(str::trim)
+        .find_map(|command| command.strip_prefix("apt-get install "))
+        .expect("Linux image must explicitly install its system packages");
+    let packages: Vec<_> = packages.split_whitespace().collect();
+    assert!(packages.contains(&"protobuf-compiler"));
+    assert!(packages.contains(&"python3"));
     assert!(docker.contains("install-tools.sh /opt/tilr-tools zig nextest"));
     let linux = active(&text_file("scripts/linux.sh"));
     assert!(linux.contains("scripts/linux.Dockerfile"));

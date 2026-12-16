@@ -553,8 +553,9 @@ impl Request {
     }
 
     /// End the connection (as [`Bus::close`]) once this call's reply, or a stream's
-    /// `End`, is queued: it goes out before the close. A handler aborted by a `Cancel`
-    /// does not close it.
+    /// `End`, is queued: it goes out before the close. A `Cancel` that aborts
+    /// the handler before it finishes prevents the close. Once the handler
+    /// finishes, a `Cancel` may suppress the reply but the connection still closes.
     pub fn close_after_reply(&self) {
         self.close_after_reply.store(true, Ordering::SeqCst);
     }
