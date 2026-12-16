@@ -1900,7 +1900,10 @@ The stand checks pane and shell exit events as well as the supervisor.
 
 The cleanup stand owns a temporary directory for each case and removes it, including
 notification and runtime sockets, after cleaning its processes. It runs an ignored
-test fixture outside the normal suite. It waits for
+test fixture outside the normal suite. Before readiness, the stand bounds
+each startup step to 30 seconds. Only a new progress marker resets the wait.
+The fixture reports progress at entry, after copying
+a private executable and on receipt of `READY=1`. The stand waits for
 the server's ready notification before interrupting the test process, checks the
 server PID (and `pgrep` on macOS), and removes its own processes even when a check
 fails. Success requires an exit event for that exact PID (kqueue on macOS,
@@ -1927,10 +1930,18 @@ four hold supervisor event processing; socket tasks keep running. Configure only
 the hits needed and release each before awaiting another supervisor response.
 The test client's `pause_reads` acknowledges the pause on return; its handle's
 `resume` permits reads again, while sending remains possible throughout.
-`cloud-link-read` (in `cloud.rs`) holds the Cloud connection loop between noting when the
-link file changed and reading it; `check-successor-before-startup` holds a resume check
-child before it runs.
 Without it those tests are left out and the rest runs. A release is built without it.
+
+With `failpoints`, set `TILR_TEST_STATE_FORMATS_STARTUP=1` only for test
+successors that support the startup handshake. The supervisor logs launch
+and startup separately for `state-formats` and the resume check. The child
+writes `tilrd-state-formats-started` followed by a newline, then reads
+`continue` and a newline on stdin. The ten-second execution deadline starts
+before the parent sends that acknowledgment. The pause points
+`state-formats-before-startup` and `check-successor-before-startup` hold
+the child before its marker. Ordinary checks, scoped pane provider probes
+and builds without failpoints keep their existing deadlines.
+
 Tests can also set `TILR_TEST_TIME_FILE` to a file containing Unix microseconds and replace
 that file atomically between protocol events. The supervisor reads it for pane timestamps,
 and pane processes use it for frame timing. Raw SOCKS sessions use the same clock for their

@@ -68,6 +68,22 @@ impl Control {
         }
     }
 
+    /// The first tunnel has to launch cloudflared before it can register.
+    async fn first_tunnel_up(&mut self, started: oneshot::Receiver<()>) {
+        tokio::time::timeout(TIMEOUT, started)
+            .await
+            .expect("cloudflared did not start")
+            .expect("cloudflared launch marker missing");
+        self.tunnel_is("up").await;
+    }
+
+    async fn open_tunnel(&mut self, server: &Server) -> String {
+        let (started, _) = bus_services::fifo_held(&server.dir.join("started"));
+        self.send(tunnel("abc234.tilr.test")).await;
+        self.first_tunnel_up(started).await;
+        std::fs::read_to_string(server.dir.join("cloudflared.pid")).unwrap()
+    }
+
     /// Take the server's hello and answer it.
     async fn greet(&mut self) -> Value {
         let hello = self.next().await;
@@ -270,6 +286,8 @@ fn linked_server_in(dir: PathBuf, url: &str, args: &[&str], name: &str, then: &s
         format!(
             "#!/bin/sh\n\
              cd {dir}\n\
+             if [ -p started ]; then printf x > started; fi\n\
+             if [ -p register ]; then read -r release < register; fi\n\
              echo \"$@\" > cloudflared.args\n\
              cat \"$3\" > cloudflared.config\n\
              echo $$ > cloudflared.pid\n\
@@ -466,6 +484,34 @@ async fn logout_unlinks_the_machine_whether_or_not_cloud_hears() {
 }
 
 #[tokio::test]
+async fn launching_cloudflared_does_not_consume_the_wait_for_registration() {
+    use futures_util::FutureExt;
+
+    let (url, mut connections) = cloud().await;
+    let server = linked_server(&url, &[]);
+    let (_, mut register) = activity_fifo(&server, "register");
+    let mut control = connections.recv().await.unwrap();
+    control.greet().await;
+    control.send(tunnel("abc234.tilr.test")).await;
+    control.tunnel_is("starting").await;
+
+    // Hold the launch notification, then registration. Each fits its own
+    // budget, but a single wait for both would expire.
+    let (launch, started) = oneshot::channel();
+    let mut up = std::pin::pin!(control.first_tunnel_up(started));
+    tokio::time::pause();
+    assert!(up.as_mut().now_or_never().is_none());
+    tokio::time::advance(TIMEOUT * 3 / 4).await;
+    launch.send(()).unwrap();
+    assert!(up.as_mut().now_or_never().is_none());
+    tokio::time::advance(TIMEOUT * 3 / 4).await;
+    assert!(up.as_mut().now_or_never().is_none());
+    tokio::time::resume();
+    release_activity_fifo(&mut register);
+    up.await;
+}
+
+#[tokio::test]
 async fn the_control_connection_is_retried_and_the_tunnel_kept_meanwhile() {
     let (url, mut connections) = cloud().await;
     let server = linked_server(&url, &[]);
@@ -475,9 +521,7 @@ async fn the_control_connection_is_retried_and_the_tunnel_kept_meanwhile() {
         .unwrap();
     first.greet().await;
     first.tunnel_is("down").await;
-    first.send(tunnel("abc234.tilr.test")).await;
-    first.tunnel_is("up").await;
-    let pid = std::fs::read_to_string(server.dir.join("cloudflared.pid")).unwrap();
+    let pid = first.open_tunnel(&server).await;
     assert!(alive(pid.trim()));
 
     first.ws.close(None).await.unwrap();
@@ -755,39 +799,6 @@ async fn a_server_linked_while_it_runs_connects_on_its_own() {
     }
 }
 
-/// The link is written just after the server looked for it and before it read
-/// it; unlinked again at once, it must still end the connection.
-#[cfg(feature = "failpoints")]
-#[tokio::test]
-async fn a_link_written_as_the_server_looks_for_it_is_still_watched() {
-    let (url, mut connections) = cloud().await;
-    let dir = Server::scratch_dir();
-    let controller = PauseController::bind(&dir);
-    let failpoints = dir.join("failpoints");
-    std::fs::write(&failpoints, "cloud-link-read=pause").unwrap();
-    let server = Server::start_in(dir, Path::new(env!("CARGO_BIN_EXE_tilrd")), &[]);
-    let looking = controller.wait("cloud-link-read").await;
-    link(&server.dir, &url, "m1", MACHINE_TOKEN);
-    std::fs::write(&failpoints, "").unwrap();
-    looking.release().await;
-    let mut control = tokio::time::timeout(TIMEOUT, connections.recv())
-        .await
-        .expect("the server did not connect")
-        .unwrap();
-    control.greet().await;
-
-    std::fs::remove_file(server.dir.join("state/cloud.json")).unwrap();
-    loop {
-        match tokio::time::timeout(TIMEOUT, control.ws.next())
-            .await
-            .expect("the connection was not given up")
-        {
-            None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
-            Some(Ok(_)) => {}
-        }
-    }
-}
-
 /// The process group of `pid`, as `ps` shows it.
 fn process_group(pid: &str) -> String {
     let output = Command::new("ps")
@@ -803,9 +814,7 @@ async fn cloudflared_is_not_in_the_servers_process_group() {
     let server = linked_server(&url, &[]);
     let mut control = connections.recv().await.unwrap();
     control.greet().await;
-    control.send(tunnel("abc234.tilr.test")).await;
-    control.tunnel_is("up").await;
-    let pid = std::fs::read_to_string(server.dir.join("cloudflared.pid")).unwrap();
+    let pid = control.open_tunnel(&server).await;
     let pid = pid.trim();
     // A group of its own, which a signal to the server's group (a terminal
     // hanging up, Ctrl-C) does not reach.

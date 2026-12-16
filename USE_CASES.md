@@ -176,11 +176,11 @@ real Linux containers with the same FIFO barrier.
 | Fetch-release checks a foreign-platform archive and rejects a bad checksum without executing its programs | `fetch_release_writes_a_checked_archive`, `fetch_release_refuses_a_bad_checksum` |
 | Copying a private installation keeps destination writers out of unrelated forked children (FIFO-controlled Linux regression) | `copying_a_program_does_not_leak_its_writer_into_an_unrelated_fork` |
 | `tilr update --cdn` runs in the local server against a loopback release feed, updates an isolated installation, and waits for a connection after reload | `tilr_update_runs_the_update_in_the_local_server_and_waits_for_the_reload` |
-| A launch of the server held 2 s (a FIFO-gated tilrd) does not use up the 1 s the update test gives the local server to request the release: the wait starts once the server logs the update client | `a_held_launch_of_tilr_update_does_not_use_up_the_wait_for_the_release_request` |
+| The release request wait begins when the server logs the update client, even with its launch held by a FIFO | `a_held_launch_of_tilr_update_does_not_use_up_the_wait_for_the_release_request` |
 | The client requests no update execution timeout and keeps waiting through a day of virtual time until the command exits successfully | `conn::update_wait_tests::update_waits_for_command_exit_after_a_long_launch_delay` |
 | `tilr edit` in a pane sends the request to `$TILR_SOCK` with an absolute path | `tilr_edit_in_a_pane_asks_the_server_of_the_pane` |
 | In a terminal (a pty): input gets through, after a server reload the client comes back on its own, Ctrl+] d detaches, the pane stays | `attached_in_a_terminal_it_types_reconnects_after_a_reload_and_detaches` |
-| A server launch held 4 s by an attached `tilr` does not use up the 3 s the test waits for the first answer: the wait starts once the socket accepts | `a_held_server_launch_does_not_use_up_the_wait_for_the_first_answer` |
+| The first terminal response wait begins once the socket accepts, even with the server launch held by a FIFO | `a_held_server_launch_does_not_use_up_the_wait_for_the_first_answer` |
 | On initial attach and reconnect, a terminal sends its current size before Subscribe, restoring a pane resized by another client | `reconnect_restores_terminal_size_before_subscribing` |
 | An attached `tilr` uses the same client id in `PaneInfo.viewed_by` before and after a server reload | `reconnects_say_the_same_client_id` |
 | `tilr kill` closes a pane by id or via `$TILR_PANE`, waits for each to disappear, and reports `no panes` when none remain | `kill_closes_the_named_pane_and_the_current_one` |
@@ -242,7 +242,7 @@ Cloud repository.
 | A tunnel description that would extend the `cloudflared` config (another service) is rejected | `a_tunnel_that_would_lead_elsewhere_is_refused` |
 | On a server reload the old `cloudflared` is stopped and the successor starts its own | `a_reload_replaces_cloudflared_with_one_of_the_new_server` |
 | A server linked while running connects on its own; one unlinked disconnects | `a_server_linked_while_it_runs_connects_on_its_own` |
-| A link written just after the server looked for it and before it read it is still watched: unlinked again at once, the connection ends | `a_link_written_as_the_server_looks_for_it_is_still_watched` (`failpoints`) |
+| A delayed cloudflared launch leaves the entire registration wait available (FIFO and virtual time) | `launching_cloudflared_does_not_consume_the_wait_for_registration` |
 | `cloudflared` runs in a process group of its own, not the server's | `cloudflared_is_not_in_the_servers_process_group` |
 | A server killed with SIGKILL leaves a `cloudflared` (one that ignores SIGTERM, so even Linux's parent-death signal leaves it): the next server on the runtime directory stops it before it starts its own, and says so | `a_cloudflared_left_by_a_killed_server_is_stopped` |
 | A `cloudflared` that ignores SIGTERM is killed 3 s into a reload, which then completes; only the successor's runs | `a_cloudflared_ignoring_sigterm_does_not_hold_back_a_reload` |
@@ -415,6 +415,7 @@ state format; platforms other than `linux-aarch64`.
 | † A pane process crashed while taking over: that pane is lost (its shell ended), the others are intact | `a_pane_that_crashes_taking_over_is_lost_and_the_others_carry_on` |
 | † The new version crashed after taking over: the server and all shells are lost (the limit of reloading, there is no way back); no orphaned shells are left | `a_version_that_crashes_taking_over_ends_the_server_and_its_shells` |
 | † The server killed in the middle of a reload: the shells end, no orphans are left | `a_server_killed_in_the_middle_of_a_reload_leaves_no_shell_behind` |
+| The stand continues waiting while the OS holds an opted-in format probe before startup | `a_held_formats_launch_does_not_expire_the_stands_wait` (failpoints) |
 | † The executable replaced again while a reload was under way: no shell is lost | `a_second_atomic_replacement_before_exec_keeps_the_shells` |
 | † The new version panics resuming in its check run: no exec, the same pid, connection and shell, no state or check file left | `a_successor_that_panics_resuming_is_not_reloaded_into` |
 | The new version rejects the server's command line (`--socket`): no exec, the log names the argument, the socket stays | `a_successor_that_rejects_the_command_line_is_not_reloaded_into` |

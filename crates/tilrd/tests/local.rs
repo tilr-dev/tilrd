@@ -20,8 +20,7 @@ struct Daemon {
     dir: PathBuf,
     socket: PathBuf,
     log: Arc<Mutex<Vec<String>>>,
-    /// Set once the log has been read to its end.
-    log_read: Arc<std::sync::atomic::AtomicBool>,
+    log_changed: Arc<LogEvents>,
     /// Where it says `READY=1` once it has started, as it does to a service
     /// manager; `None` if the test hands it a `NOTIFY_SOCKET` of its own.
     notify: Option<std::os::unix::net::UnixDatagram>,
@@ -62,16 +61,9 @@ impl Daemon {
         owner.configure(&mut command);
         let mut child = spawn_copied(&mut command);
         let log = Arc::new(Mutex::new(Vec::new()));
-        let log_read = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let sink = Arc::clone(&log);
-        let read = Arc::clone(&log_read);
+        let log_changed = Arc::new(LogEvents::default());
         let stderr = child.stderr.take().unwrap();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                sink.lock().unwrap().push(line);
-            }
-            read.store(true, Ordering::Relaxed);
-        });
+        log_changed.drain(BufReader::new(stderr).lines(), Arc::clone(&log));
         let socket = match args.iter().position(|arg| *arg == "--socket") {
             Some(at) => PathBuf::from(args[at + 1]),
             None => dir.join("runtime/tilrd.sock"),
@@ -82,7 +74,7 @@ impl Daemon {
             dir: dir.to_owned(),
             socket,
             log,
-            log_read,
+            log_changed,
             notify,
         }
     }
@@ -98,7 +90,7 @@ impl Daemon {
     /// the way: its socket takes connections before that (and before its
     /// token is written), and they are served only once it has.
     fn wait_ready(&mut self) {
-        self.wait_ready_within(TIMEOUT);
+        self.wait_ready_with_clock(std::time::Instant::now);
     }
 
     /// [`Daemon::wait_ready`] with a bound that counts from the server's
@@ -106,18 +98,19 @@ impl Daemon {
     /// executable (the first run of a new file can take seconds), which no
     /// bound on the server's own startup covers. A server that exits meanwhile
     /// is reported at once.
-    fn wait_ready_within(&mut self, bound: Duration) {
+    fn wait_ready_with_clock(&mut self, mut now: impl FnMut() -> std::time::Instant) {
         let mut deadline = None;
         while !self.said_ready() {
             if let Some(status) = self.child.try_wait().unwrap() {
                 panic!("tilrd exited {status}: {}", self.log_text());
             }
+            let current = now();
             if deadline.is_none() && !self.log.lock().unwrap().is_empty() {
-                deadline = Some(std::time::Instant::now() + bound);
+                deadline = Some(current + TIMEOUT);
             }
             assert!(
-                deadline.is_none_or(|deadline| std::time::Instant::now() < deadline),
-                "tilrd not ready within {bound:?} of starting: {}",
+                deadline.is_none_or(|deadline| current < deadline),
+                "tilrd not ready within {TIMEOUT:?} of starting: {}",
                 self.log_text()
             );
             std::thread::sleep(Duration::from_millis(20));
@@ -162,7 +155,8 @@ impl Daemon {
             if let Some(status) = self.child.try_wait().unwrap() {
                 // The log thread reads what was written before the exit.
                 let deadline = std::time::Instant::now() + TIMEOUT;
-                while !self.log_read.load(Ordering::Relaxed) && std::time::Instant::now() < deadline
+                while !self.log_changed.eof.load(Ordering::Acquire)
+                    && std::time::Instant::now() < deadline
                 {
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -183,9 +177,13 @@ impl Daemon {
 
     fn signal(&self, signal: libc::c_int) {
         // SAFETY: kill has no memory-safety preconditions.
-        unsafe {
-            libc::kill(self.child.id() as libc::pid_t, signal);
-        }
+        let status = unsafe { libc::kill(self.child.id() as libc::pid_t, signal) };
+        assert_eq!(
+            status,
+            0,
+            "signal {signal}: {}",
+            std::io::Error::last_os_error()
+        );
     }
 
     /// `tilrd ps` without --url: through the socket.
@@ -903,92 +901,57 @@ fn wait_log(daemon: &Daemon, what: &str, done: impl Fn(&str) -> bool) {
     }
 }
 
+/// A private installation must share the warmed inode even when Cargo's
+/// target directory is on another volume. A fresh copy incurs a new macOS
+/// assessment before the daemon writes its first log line.
+fn install_local_server(scratch: &Scratch) -> PathBuf {
+    let exe = scratch.0.join("tilrd");
+    link_executable(&exe);
+    exe
+}
+
 /// An executable the system is slow to launch must not eat the time the
 /// server has to start: the stand holds it before it runs, for longer than the
 /// bound, and the bound counts from its first log line.
 #[test]
 fn the_time_to_launch_a_server_is_not_the_time_it_has_to_start() {
-    const BOUND: Duration = Duration::from_secs(1);
+    use std::os::unix::fs::MetadataExt;
     let scratch = Scratch::new();
-    let real = scratch.0.join("tilrd-real");
-    link_executable(&real);
-    let (gate, mut release) = fifo_in(&scratch.0, "launch-gate");
-    let launcher = scratch.0.join("tilrd");
-    std::fs::write(
-        &launcher,
-        format!(
-            "#!/bin/sh\nread _ < '{}'\nexec '{}' \"$@\"\n",
-            gate.display(),
-            real.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let real = install_local_server(&scratch);
+    assert!(std::fs::metadata(&real).unwrap().nlink() > 1, "fresh inode");
+    let launcher = scratch.0.join("launcher");
+    let mut release = fifo::held_launcher(&launcher, &real);
     let mut daemon = Daemon::spawn_exe(&launcher, &scratch.0, &[]);
-    let held = std::thread::spawn(move || {
-        std::thread::sleep(BOUND + BOUND / 2);
-        release_activity_fifo(&mut release);
+    let mut ticks = 0;
+    daemon.wait_ready_with_clock(|| {
+        ticks += 1;
+        if ticks == 2 {
+            release_activity_fifo(&mut release);
+        }
+        let now = std::time::Instant::now();
+        if ticks == 1 { now } else { now + TIMEOUT * 2 }
     });
-    daemon.wait_ready_within(BOUND);
-    held.join().unwrap();
+    assert!(ticks >= 2);
 }
 
-#[test]
-fn a_server_on_its_socket_alone_does_not_reload_into_one_that_cannot_take_it() {
-    // An older tilrd reads the same state but knows nothing of the socket.
+/// An older tilrd reads the same state but knows nothing of the socket.
+async fn assert_socket_takeover_refused(args: &[&str]) {
     let scratch = Scratch::new();
-    let exe = scratch.0.join("tilrd");
-    link_executable(&exe);
+    let exe = install_local_server(&scratch);
     let mut daemon = Daemon::spawn_env(
         &exe,
         &scratch.0,
-        &["--no-listen"],
+        args,
         &[("TILR_TEST_STATE_FORMATS_STARTUP", Path::new("1"))],
     );
     daemon.wait_ready();
     replace_with_one_that_cannot_take_the_socket(&scratch, &exe);
-    assert!(
-        Command::new("kill")
-            .args(["-USR1", &daemon.child.id().to_string()])
-            .status()
-            .unwrap()
-            .success()
-    );
+    daemon.signal(libc::SIGUSR1);
     #[cfg(feature = "failpoints")]
-    wait_logged(&daemon, "state-formats successor started");
-    wait_logged(
-        &daemon,
-        "cannot take over the Unix socket this server serves",
-    );
-    assert!(daemon.running());
-    daemon.assert_ps("the server answers");
-}
-
-/// With a TCP port too, the server used to reload into it serving TCP
-/// alone, leaving the socket file with nobody behind it: the next `tilr`
-/// started a second server.
-#[test]
-fn a_server_with_a_port_does_not_reload_into_one_that_cannot_take_its_socket() {
-    let scratch = Scratch::new();
-    let exe = scratch.0.join("tilrd");
-    link_executable(&exe);
-    let mut daemon = Daemon::spawn_env(
-        &exe,
-        &scratch.0,
-        &[],
-        &[("TILR_TEST_STATE_FORMATS_STARTUP", Path::new("1"))],
-    );
-    daemon.wait_ready();
-    replace_with_one_that_cannot_take_the_socket(&scratch, &exe);
-    assert!(
-        Command::new("kill")
-            .args(["-USR1", &daemon.child.id().to_string()])
-            .status()
-            .unwrap()
-            .success()
-    );
-    #[cfg(feature = "failpoints")]
-    wait_logged(&daemon, "state-formats successor started");
+    daemon
+        .log_changed
+        .wait_probe(&daemon.log, "state-formats successor", 0)
+        .await;
     wait_logged(
         &daemon,
         "cannot take over the Unix socket this server serves",
@@ -996,6 +959,19 @@ fn a_server_with_a_port_does_not_reload_into_one_that_cannot_take_its_socket() {
     assert!(!daemon.log_text().contains("resumed after reload"));
     assert!(daemon.running());
     daemon.assert_ps("served through the socket");
+}
+
+#[tokio::test]
+async fn a_server_on_its_socket_alone_does_not_reload_into_one_that_cannot_take_it() {
+    assert_socket_takeover_refused(&["--no-listen"]).await;
+}
+
+/// With a TCP port too, the server used to reload into it serving TCP
+/// alone, leaving the socket file with nobody behind it: the next `tilr`
+/// started a second server.
+#[tokio::test]
+async fn a_server_with_a_port_does_not_reload_into_one_that_cannot_take_its_socket() {
+    assert_socket_takeover_refused(&[]).await;
 }
 
 /// A reload refused by the check of the successor leaves the socket, its

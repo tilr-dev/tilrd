@@ -34,11 +34,9 @@ class ReadyEventTest(unittest.TestCase):
         # 30 s deadline, and the whole start takes 80 s. Only silence is late.
         process = Mock(pid=123)
         clock = [0.0]
-        waits = []
 
         def select_with_clock(readable, _w, _x, timeout):
             self.assertEqual(timeout, stand.READY_DEADLINE)
-            waits.append(clock[0])
             clock[0] += 20
             return readable, [], []
 
@@ -54,7 +52,18 @@ class ReadyEventTest(unittest.TestCase):
     def test_silence_is_not_a_ready(self):
         process = Mock(pid=123)
         with patch.object(stand.select, "select", return_value=([], [], [])):
-            with self.assertRaisesRegex(RuntimeError, "silent for"):
+            with self.assertRaisesRegex(RuntimeError, "no fixture progress"):
+                stand.ready_pid(process)
+
+    def test_repeated_progress_and_logs_do_not_mask_a_stall(self):
+        process = Mock(pid=123)
+        with patch.object(stand.time, "monotonic", side_effect=[0, 0, 10, 10, 30, 41]), \
+                patch.object(stand.select, "select", return_value=([process.stdout], [], [])), \
+                patch.object(stand.os, "read", side_effect=[
+                    b"TILR_STAND_PROGRESS started\n", b"unrelated log\n",
+                    b"TILR_STAND_PROGRESS started\n",
+                ]):
+            with self.assertRaisesRegex(RuntimeError, "no fixture progress"):
                 stand.ready_pid(process)
 
     def test_pid_split_across_pipe_reads(self):

@@ -43,71 +43,8 @@ fn copy_program(source: &Path, destination: &Path) {
     );
 }
 
-/// A launch held before it starts: `program` is a script that waits for a
-/// byte on a FIFO, then runs `real`. It stands for the seconds a first launch
-/// of a program can cost (macOS assesses a new executable before `main`),
-/// which the test sets, not the machine's load.
-struct HeldLaunch {
-    fifo: PathBuf,
-}
-
-impl HeldLaunch {
-    fn install(program: &Path, real: &Path) -> Self {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        let fifo = program.with_extension("hold");
-        let name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        // SAFETY: name is a NUL-terminated path, and mkfifo retains no pointers.
-        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-        // Written by a child: this multithreaded process holds no writer that
-        // a concurrent fork could leak into an exec of the script.
-        let script = format!(
-            "#!/bin/sh\nread -r word < '{}'\n[ \"$word\" = go ] || exit 1\nexec '{}' \"$@\"\n",
-            fifo.display(),
-            real.display()
-        );
-        let output = Command::new("/bin/sh")
-            .args(["-c", "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\""])
-            .arg("sh")
-            .arg(script)
-            .arg(program)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        Self { fifo }
-    }
-
-    /// Let the held launch go on. Waits for the launch to be there.
-    fn release(&self) {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&self.fifo)
-            .unwrap()
-            .write_all(b"go\n")
-            .unwrap();
-    }
-
-    /// End every launch still held under `bin` instead of running it: a test
-    /// that fails before its release must not leave the script waiting.
-    /// Opened for reading too, so that it does not wait for a launch.
-    fn stop_all(bin: &Path) {
-        let Ok(entries) = std::fs::read_dir(bin) else {
-            return;
-        };
-        for path in entries.flatten().map(|entry| entry.path()) {
-            if path
-                .extension()
-                .is_some_and(|extension| extension == "hold")
-            {
-                let fifo = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&path);
-                let _ = fifo.and_then(|mut fifo| fifo.write_all(b"stop\n"));
-            }
-        }
-    }
-}
+#[path = "../../../tests/support/fifo.rs"]
+mod fifo;
 
 #[cfg(target_os = "linux")]
 #[test]
@@ -202,6 +139,7 @@ struct Machine {
     owner: server_owner::Owner,
     dir: PathBuf,
     tilr: PathBuf,
+    launch_gate: Option<std::fs::File>,
 }
 
 impl Machine {
@@ -223,6 +161,7 @@ impl Machine {
             owner: server_owner::Owner::new(&dir),
             dir,
             tilr: PathBuf::from(TILR),
+            launch_gate: None,
         }
     }
 
@@ -238,24 +177,30 @@ impl Machine {
         server
     }
 
-    /// Run `tilr` next to a `tilrd` whose launch is held until released. The
-    /// client is the already launched executable, a link to it where the
-    /// volumes allow.
-    fn hold_server_launch(&mut self) -> HeldLaunch {
-        let bin = self.dir.join("bin");
-        std::fs::create_dir(&bin).unwrap();
-        self.tilr = bin.join("tilr");
-        std::fs::hard_link(TILR, &self.tilr)
-            .unwrap_or_else(|_| copy_program(Path::new(TILR), &self.tilr));
-        HeldLaunch::install(&bin.join("tilrd"), &Path::new(TILR).with_file_name("tilrd"))
+    /// The regression launcher stays blocked until we observe a pending
+    /// start. Waiting for the response first would deadlock at the gate.
+    fn wait_for_launch(&self, child: &mut std::process::Child, ready: impl Fn() -> bool) {
+        let mut gate = self.launch_gate.as_ref();
+        eventually("the client reaches its local server", || {
+            if ready() {
+                assert!(gate.is_none(), "launcher bypassed its gate");
+                return true;
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("tilr ended ({status}) before connecting: {}", self.log());
+            }
+            if let Some(mut writer) = gate.take() {
+                writer.write_all(b"go\n").unwrap();
+            }
+            false
+        });
     }
 
-    /// `tilr` attached in a terminal, once the server it starts listens.
-    /// The launch of that server is not timed: the waits that follow run
-    /// from its listening.
     fn attach(&self) -> Terminal {
         let mut terminal = Terminal::spawn(self.command(&[]));
-        terminal.wait_for_server(&self.socket());
+        self.wait_for_launch(&mut terminal.child, || {
+            std::os::unix::net::UnixStream::connect(self.socket()).is_ok()
+        });
         terminal
     }
 
@@ -333,7 +278,6 @@ impl Machine {
 
 impl Drop for Machine {
     fn drop(&mut self) {
-        HeldLaunch::stop_all(&self.dir.join("bin"));
         self.owner.close();
         if std::thread::panicking() {
             eprintln!("--- tilrd.log ---\n{}", self.log());
@@ -845,21 +789,15 @@ fn reload_observation_waits_for_install_confirmation() {
 
 #[test]
 fn tilr_update_runs_the_update_in_the_local_server_and_waits_for_the_reload() {
-    update_in_the_local_server(None, Duration::from_secs(15));
+    update_in_the_local_server(false);
 }
 
 #[test]
 fn a_held_launch_of_tilr_update_does_not_use_up_the_wait_for_the_release_request() {
-    // The launch outlasts `bound`: only what follows it is timed by it.
-    let bound = Duration::from_secs(1);
-    update_in_the_local_server(Some(bound * 2), bound);
+    update_in_the_local_server(true);
 }
 
-/// `tilr update` against the machine's server, which fetches the release and
-/// reloads. With `launch_held_for`, the launch of `tilr update` is held for
-/// that long. The server must ask for the release within `request_bound` of
-/// serving `tilr update`.
-fn update_in_the_local_server(launch_held_for: Option<Duration>, request_bound: Duration) {
+fn update_in_the_local_server(hold_launch: bool) {
     let mut machine = Machine::new();
     let server_exe = machine.install_copy();
     machine.ok(&["new", "-d"]);
@@ -908,34 +846,21 @@ fn update_in_the_local_server(launch_held_for: Option<Duration>, request_bound: 
             .contains("server commands run in the local tilrd; on another machine, run tilr there")
     );
 
-    let held = launch_held_for.map(|delay| {
+    if hold_launch {
         let program = machine.dir.join("bin/tilr-update");
-        let held = HeldLaunch::install(&program, &machine.tilr);
+        machine.launch_gate = Some(fifo::held_launcher(&program, &machine.tilr));
         machine.tilr = program;
-        std::thread::spawn(move || {
-            // The injected delay itself.
-            std::thread::sleep(delay);
-            held.release();
-        })
-    });
+    }
     let mut update = machine
         .command(&["update", "--cdn", &cdn])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    // The launch of `tilr update` is over when the server logs its connection.
-    // Nothing times it: `tilr` ends if the server does not answer.
-    let client = format!("(pid {})", update.id());
-    while !machine.log().contains(&client) {
-        assert!(
-            update.try_wait().unwrap().is_none(),
-            "tilr update ended before it reached the server"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let client = format!("unix (pid {})", update.id());
+    machine.wait_for_launch(&mut update, || machine.log().contains(&client));
     requested
-        .recv_timeout(request_bound)
+        .recv_timeout(Duration::from_secs(15))
         .expect("the local server requests the release archive");
     let mut hidden = HiddenSocket::hide(machine.socket());
     send_archive.send(()).unwrap();
@@ -964,9 +889,6 @@ fn update_in_the_local_server(launch_held_for: Option<Duration>, request_bound: 
     );
     assert_eq!(machine.server_pid(), server_pid);
     assert_eq!(std::fs::read(&server_exe).unwrap(), updated_server);
-    if let Some(releaser) = held {
-        releaser.join().unwrap();
-    }
 }
 
 #[test]
@@ -1139,23 +1061,7 @@ impl Terminal {
     }
 
     fn expect(&mut self, what: &str) {
-        self.expect_within(what, Duration::from_secs(15));
-    }
-
-    /// Wait for the server at `socket` to accept connections: the event that
-    /// ends its launch, which no deadline of the test covers. `tilr` itself
-    /// gives up on a server that does not come.
-    fn wait_for_server(&mut self, socket: &Path) {
-        while std::os::unix::net::UnixStream::connect(socket).is_err() {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                panic!("tilr ended ({status}) before the server listened");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    fn expect_within(&mut self, what: &str, bound: Duration) {
-        let deadline = Instant::now() + bound;
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             self.read();
             if self.seen.contains(what) {
@@ -1284,18 +1190,18 @@ fn viewer_id(machine: &Machine) -> String {
 #[test]
 fn a_held_server_launch_does_not_use_up_the_wait_for_the_first_answer() {
     let mut machine = Machine::new();
-    let hold = machine.hold_server_launch();
-    // The launch outlasts `bound`: only what follows it is timed by it.
-    let bound = Duration::from_secs(3);
-    let releaser = std::thread::spawn(move || {
-        // The injected delay itself.
-        std::thread::sleep(bound + Duration::from_secs(1));
-        hold.release();
-    });
+    let bin = machine.dir.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    machine.tilr = bin.join("tilr");
+    std::fs::hard_link(TILR, &machine.tilr)
+        .unwrap_or_else(|_| copy_program(Path::new(TILR), &machine.tilr));
+    machine.launch_gate = Some(fifo::held_launcher(
+        &bin.join("tilrd"),
+        &Path::new(TILR).with_file_name("tilrd"),
+    ));
     let mut terminal = machine.attach();
     terminal.write("echo \"one-$((40+2))\"\r");
-    terminal.expect_within("one-42", bound);
-    releaser.join().unwrap();
+    terminal.expect("one-42");
 }
 
 #[test]

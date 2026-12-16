@@ -246,16 +246,19 @@ fn pause(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Announce entry into user code for a test-only state-formats probe. The
+#[cfg(feature = "failpoints")]
+pub(crate) const PROBE_STARTED: &[u8] = b"tilrd-state-formats-started\n";
+
+/// Announce entry into user code for a test-only compatibility probe. The
 /// parent starts the execution deadline before acknowledging this event.
 #[cfg(feature = "failpoints")]
-pub fn state_formats_started() -> Result<()> {
+pub fn probe_started() -> Result<()> {
     use std::io::{Read, Write};
     if std::env::var_os("TILR_TEST_STATE_FORMATS_STARTUP").as_deref()
         == Some(std::ffi::OsStr::new("child"))
     {
         let mut stdout = std::io::stdout().lock();
-        writeln!(stdout, "tilrd-state-formats-started")?;
+        stdout.write_all(PROBE_STARTED)?;
         stdout.flush()?;
         drop(stdout);
         let mut ack = [0; 9];

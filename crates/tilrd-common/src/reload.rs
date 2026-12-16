@@ -47,9 +47,10 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Only explicitly selected compatibility tests separate OS launch admission
 /// from execution. Production always includes both in the ten-second limit.
 #[cfg(feature = "failpoints")]
-fn await_state_formats_startup() -> bool {
-    std::env::var_os("TILR_TEST_STATE_FORMATS_STARTUP").as_deref()
-        == Some(std::ffi::OsStr::new("1"))
+fn await_probe_startup() -> bool {
+    crate::fail::scope().is_none()
+        && std::env::var_os("TILR_TEST_STATE_FORMATS_STARTUP").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
 }
 
 /// Set for a process that only checks it could resume: the path of the copy
@@ -145,10 +146,15 @@ pub async fn check_executable(exe: &Path) -> Result<bool> {
     #[cfg(feature = "failpoints")]
     if let Some(scope) = crate::fail::scope() {
         command.env(crate::fail::SCOPE_ENV, scope);
-    } else if await_state_formats_startup() {
-        return check_started_executable(command, exe).await;
     }
+    // Ordinary formats checks include spawning in their deadline.
+    #[cfg(feature = "failpoints")]
+    let started = start_probe(&mut command, exe, "state-formats successor").await?;
     let output = async {
+        #[cfg(feature = "failpoints")]
+        if let Some(child) = started {
+            return probe_output(child).await;
+        }
         spawn_unblocked(|| command.spawn())?
             .wait_with_output()
             .await
@@ -165,52 +171,50 @@ pub async fn check_executable(exe: &Path) -> Result<bool> {
     }
 }
 
-/// The opt-in handshake uses the existing pipes. Keep the buffered reader
-/// through output collection: it may already contain formats after the marker.
+/// Read exactly the startup marker, leaving both output pipes attached for
+/// wait_with_output to drain concurrently (including a rejected command line).
 #[cfg(feature = "failpoints")]
-async fn check_started_executable(
-    mut command: tokio::process::Command,
+async fn start_probe(
+    command: &mut tokio::process::Command,
     exe: &Path,
-) -> Result<bool> {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    probe: &str,
+) -> Result<Option<tokio::process::Child>> {
+    use tokio::io::AsyncReadExt;
+    if !await_probe_startup() {
+        return Ok(None);
+    }
     command
         .env("TILR_TEST_STATE_FORMATS_STARTUP", "child")
         .stdin(Stdio::piped());
+    tracing::info!("launching {probe}");
     let mut child =
         spawn_unblocked(|| command.spawn()).with_context(|| format!("run {}", exe.display()))?;
-    let mut stdout = BufReader::new(child.stdout.take().context("state-formats stdout")?);
-    let mut marker = String::new();
-    stdout
-        .read_line(&mut marker)
+    let mut marker = [0; crate::fail::PROBE_STARTED.len()];
+    child
+        .stdout
+        .as_mut()
+        .context("probe stdout")?
+        .read_exact(&mut marker)
         .await
         .context("read successor startup")?;
-    if marker != "tilrd-state-formats-started\n" {
-        bail!("{} state-formats did not signal startup", exe.display());
+    if marker != crate::fail::PROBE_STARTED {
+        bail!("{} {probe} did not signal startup", exe.display());
     }
-    tracing::info!("state-formats successor started");
-    let execution = async {
-        // This acknowledgment is inside the execution deadline. A child can
-        // start its work only after the parent has installed that deadline.
-        child
-            .stdin
-            .take()
-            .context("state-formats stdin")?
-            .write_all(b"continue\n")
-            .await?;
-        let mut output = Vec::new();
-        stdout.read_to_end(&mut output).await?;
-        let status = child.wait().await?;
-        anyhow::Ok((status, output))
-    };
-    match check_timeout("check-formats", execution).await {
-        Ok(Ok((status, output))) if status.success() => {
-            check_formats(&String::from_utf8_lossy(&output))
-                .with_context(|| format!("{} cannot take over", exe.display()))
-        }
-        Ok(Ok((status, _))) => bail!("{} state-formats: {}", exe.display(), status),
-        Ok(Err(err)) => Err(err).with_context(|| format!("run {}", exe.display())),
-        Err(_) => bail!("{} state-formats did not finish", exe.display()),
+    tracing::info!("{probe} started");
+    Ok(Some(child))
+}
+
+/// Only a probe that signaled startup has a piped stdin. It may begin work
+/// once the parent installs the deadline.
+async fn probe_output(child: tokio::process::Child) -> std::io::Result<Output> {
+    #[cfg(feature = "failpoints")]
+    let mut child = child;
+    #[cfg(feature = "failpoints")]
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        stdin.write_all(b"continue\n").await?;
     }
+    child.wait_with_output().await
 }
 
 /// Have the executable at `exe` show that it can resume from `state`: run it
@@ -233,9 +237,17 @@ pub async fn check_successor(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let child =
-        spawn_unblocked(|| command.spawn()).with_context(|| format!("run {}", exe.display()))?;
-    match check_timeout("check-successor", child.wait_with_output()).await {
+    #[cfg(feature = "failpoints")]
+    let started = start_probe(&mut command, exe, "check-successor").await?;
+    #[cfg(not(feature = "failpoints"))]
+    let started = None;
+    let child = match started {
+        Some(child) => child,
+        None => {
+            spawn_unblocked(|| command.spawn()).with_context(|| format!("run {}", exe.display()))?
+        }
+    };
+    match check_timeout("check-successor", probe_output(child)).await {
         Ok(Ok(output)) => verdict(&output),
         Ok(Err(err)) => Err(err).with_context(|| format!("run {}", exe.display())),
         Err(_) => bail!("it did not answer within {} s", CHECK_TIMEOUT.as_secs()),
@@ -957,7 +969,12 @@ mod tests {
     fn delayed_state_formats_obeys_the_selected_policy() {
         for setting in [None, Some("true"), Some("1")] {
             let startup = cfg!(feature = "failpoints") && setting == Some("1");
-            for outcome in ["complete", "stall"] {
+            for (probe, outcome) in [
+                ("formats", "complete"),
+                ("formats", "stall"),
+                ("resume", "complete"),
+                ("resume", "stall"),
+            ] {
                 let mut command = std::process::Command::new(std::env::current_exe().unwrap());
                 command
                     .args([
@@ -969,6 +986,7 @@ mod tests {
                         "TILR_DELAYED_FORMATS_FIXTURE",
                         if startup { outcome } else { "bounded" },
                     )
+                    .env("TILR_DELAYED_PROBE", probe)
                     .env_remove("TILR_TEST_STATE_FORMATS_STARTUP");
                 if let Some(setting) = setting {
                     command.env("TILR_TEST_STATE_FORMATS_STARTUP", setting);
@@ -976,7 +994,7 @@ mod tests {
                 let output = command.output().unwrap();
                 assert!(
                     output.status.success(),
-                    "setting={setting:?}, {outcome}: {output:?}"
+                    "{probe}, setting={setting:?}, {outcome}: {output:?}"
                 );
                 assert!(
                     String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
@@ -1026,6 +1044,12 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
+        let resume = std::env::var("TILR_DELAYED_PROBE").unwrap() == "resume";
+        let timeout = if resume {
+            "it did not answer within 10 s"
+        } else {
+            "state-formats did not finish"
+        };
         let scratch = Scratch(scratch("delayed-formats"));
         let dir = &scratch.0;
         let arrived = dir.join("arrived");
@@ -1060,12 +1084,18 @@ mod tests {
                 start.display(),
                 executing.display(),
                 finish.display(),
-                formats()
+                if resume { "ok".to_owned() } else { formats() }
             ),
         )
         .unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut probe = Box::pin(check_executable(&exe));
+        let mut probe = Box::pin(async {
+            if resume {
+                check_successor(&exe, vec![], dir.join("check"), b"state").await
+            } else {
+                check_executable(&exe).await.map(|socket| assert!(socket))
+            }
+        });
         assert!(
             std::future::poll_fn(|cx| Poll::Ready(probe.as_mut().poll(cx)))
                 .await
@@ -1080,10 +1110,7 @@ mod tests {
             let Poll::Ready(Err(err)) = verdict else {
                 panic!("a held successor must time out: {verdict:?}");
             };
-            assert!(
-                err.to_string().contains("state-formats did not finish"),
-                "{err:#}"
-            );
+            assert!(err.to_string().contains(timeout), "{err:#}");
             return;
         }
         assert!(
@@ -1100,7 +1127,7 @@ mod tests {
         }
         if policy == "complete" {
             finish_writer.write_all(b"finish\n").unwrap();
-            assert!(probe.await.unwrap());
+            probe.await.unwrap();
         } else {
             tokio::time::pause();
             tokio::time::advance(CHECK_TIMEOUT + Duration::from_secs(1)).await;
@@ -1108,10 +1135,7 @@ mod tests {
             let Poll::Ready(Err(err)) = verdict else {
                 panic!("execution must still time out: {verdict:?}");
             };
-            assert!(
-                err.to_string().contains("state-formats did not finish"),
-                "{err:#}"
-            );
+            assert!(err.to_string().contains(timeout), "{err:#}");
         }
     }
 
