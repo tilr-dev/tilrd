@@ -918,7 +918,10 @@ fn the_time_to_launch_a_server_is_not_the_time_it_has_to_start() {
     use std::os::unix::fs::MetadataExt;
     let scratch = Scratch::new();
     let real = install_local_server(&scratch);
-    assert!(std::fs::metadata(&real).unwrap().nlink() > 1, "fresh inode");
+    assert!(
+        std::fs::metadata(&real).unwrap().nlink() > 1,
+        "the server must be a hard link of the warmed executable, not a fresh inode"
+    );
     let launcher = scratch.0.join("launcher");
     let mut release = fifo::held_launcher(&launcher, &real);
     let mut daemon = Daemon::spawn_exe(&launcher, &scratch.0, &[]);

@@ -9,6 +9,8 @@ check can hit the same delay.
 - Apply the same explicit test opt-in to both kinds of compatibility probe.
 - Keep ordinary checks and production builds on their existing deadlines.
 - Exercise slow launches and stalled execution separately.
+- Bound each startup step of the cleanup stand by its own progress, not the
+  whole start.
 
 ## Impact
 
