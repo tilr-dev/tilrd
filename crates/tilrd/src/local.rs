@@ -26,8 +26,6 @@ use anyhow::{Context, Result, anyhow, bail};
 use tilr_proto::local;
 use tokio::net::{UnixListener, UnixStream};
 
-use crate::clipboard;
-
 /// How often taking the lock is tried again when its file was replaced
 /// between opening and locking it (another server removing it on exit).
 const LOCK_TRIES: usize = 5;
@@ -72,7 +70,7 @@ pub fn claim(path: &Path, lock: Option<RawFd>) -> Result<Local, ClaimError> {
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .context("the socket path has no directory")?;
-    clipboard::private_dir(dir)?;
+    tilrd_common::paths::socket_dir(dir)?;
     let lock_path = local::lock_path(path);
     let mut lock = match lock {
         Some(fd) => adopt_lock(fd, &lock_path)?,

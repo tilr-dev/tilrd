@@ -17,7 +17,9 @@
 
 use std::fs::{File, Metadata};
 use std::io::{ErrorKind, Read};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
@@ -68,13 +70,13 @@ fn judge_secret(path: &Path, meta: &Metadata, euid: u32) -> Result<(), String> {
     if !meta.is_file() {
         return Err(format!("{path} is not a regular file"));
     }
+    let mode = meta.mode() & 0o7777;
     if meta.uid() != euid {
         return Err(format!(
-            "{path} belongs to another user (uid {}), not to this one (uid {euid})",
+            "{path} belongs to another user (uid {}), not to this one (uid {euid}); mode {mode:04o}. Restore a trusted file owned by uid {euid} with mode 0600 (`chmod 600 {path}`)",
             meta.uid()
         ));
     }
-    let mode = meta.mode() & 0o7777;
     if mode & 0o077 != 0 {
         return Err(format!(
             "{path} is open to other users (mode {mode:04o}); it must be 0600: \
@@ -88,21 +90,33 @@ fn judge_secret(path: &Path, meta: &Metadata, euid: u32) -> Result<(), String> {
 /// Refused (an error naming the file and the way out) unless it is a regular
 /// file of this user, 0600.
 pub fn read_secret(path: &Path) -> Result<Option<String>> {
-    let opened = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NOCTTY | libc::O_NONBLOCK)
-        .open(path);
-    let mut file: File = match opened {
-        Ok(file) => file,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+    let dir = path.parent().context("missing state directory")?;
+    let Some((parent, _)) = local::open_checked_dir(dir, "state directory", None, strict_modes())
+        .map_err(|err| anyhow!(err))?
+    else {
+        return Ok(None);
+    };
+    let name = std::ffi::CString::new(path.file_name().context("missing secret name")?.as_bytes())?;
+    let flags =
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NOCTTY | libc::O_NONBLOCK;
+    // SAFETY: parent and the NUL-terminated name live through the call.
+    // No creation flag is set, so openat takes no mode argument.
+    let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == ErrorKind::NotFound {
+            return Ok(None);
+        }
+        if err.raw_os_error() == Some(libc::ELOOP) {
             return Err(anyhow!(
                 "{} is a symbolic link, not a regular file",
                 path.display()
             ));
         }
-        Err(err) => return Err(err).with_context(|| format!("open {}", path.display())),
-    };
+        return Err(err).with_context(|| format!("open {}", path.display()));
+    }
+    // SAFETY: openat returned a new descriptor, owned only by this File.
+    let mut file = unsafe { File::from_raw_fd(fd) };
     let meta = file
         .metadata()
         .with_context(|| format!("stat {}", path.display()))?;
@@ -123,7 +137,7 @@ mod tests {
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("tilrd-private-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir(&dir).unwrap();
+        tilrd_common::paths::private_dir(&dir).unwrap();
         dir
     }
 
@@ -192,6 +206,10 @@ mod tests {
         // Another user's: the owner cannot be changed without root, the
         // judgement is given another uid instead.
         let err = judge_secret(&path, &meta, meta.uid() + 1).unwrap_err();
+        assert!(
+            err.contains("mode 0600") && err.contains("chmod 600"),
+            "{err}"
+        );
         assert!(
             err.contains(&format!(
                 "belongs to another user (uid {}), not to this one (uid {})",

@@ -440,6 +440,15 @@ async fn a_cloud_link_open_to_others_is_logged_and_status_says_so() {
     use std::os::unix::fs::PermissionsExt;
     let dir = Server::scratch_dir();
     let path = link(&dir, "http://127.0.0.1:9", "m1", MACHINE_TOKEN);
+    let state = path.parent().unwrap();
+    std::fs::set_permissions(state, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = command_output(cloud_command(&dir, &["status"])).await;
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("chmod 700"),
+        "{output:?}"
+    );
+    std::fs::set_permissions(state, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
 
     let output = command_output(cloud_command(&dir, &["status"])).await;

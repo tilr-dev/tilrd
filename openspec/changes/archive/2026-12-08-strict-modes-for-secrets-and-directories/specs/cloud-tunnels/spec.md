@@ -12,4 +12,4 @@
 
 #### Scenario: Link open to others
 - **WHEN** `cloud.json` has mode 0644 and `tilrd cloud status` runs
-- **THEN** it exits non-zero, stderr has the path, `mode 0644` and `chmod 600 <path>`, and stdout has no `Linked to`
+- **THEN** the exit code was 0, now 1, stderr has the path, `mode 0644` and `chmod 600 <path>`, and stdout has no `Linked to`

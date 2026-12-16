@@ -385,15 +385,22 @@ fn log_filter(
     }
 }
 
-/// What the command line and the configuration file make of a server.
 /// `strict_modes` of the configuration `config`, for a command that touches
 /// the state directory as the server does (`token`, `cloud`).
 fn apply_strict_modes(config: Option<&Path>) -> anyhow::Result<()> {
     let config = config::load(config)?;
-    private::set_strict_modes(config::strict_modes(&config));
+    let strict = config::strict_modes(&config);
+    private::set_strict_modes(strict);
+    if let Some(dir) = identity::state_dir()
+        && let Some(warning) = tilr_proto::local::check_dir(&dir, "state directory", None, strict)
+            .map_err(anyhow::Error::msg)?
+    {
+        tracing::warn!("{warning}");
+    }
     Ok(())
 }
 
+/// What the command line and the configuration file make of a server.
 fn server_options(cli: Cli) -> anyhow::Result<supervisor::Options> {
     if cli.no_listen && cli.no_socket {
         anyhow::bail!("nothing to listen on: --no-socket and --no-listen");

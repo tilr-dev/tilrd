@@ -5,7 +5,6 @@
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, anyhow};
@@ -50,7 +49,12 @@ pub fn strict_modes() -> bool {
 /// directory of this user, 0700 (not changed). Not there: fine. Says nothing
 /// of a mode that `strict_modes = false` allows: the server logs it at startup.
 pub fn check_existing_dir(dir: &Path) -> Result<()> {
-    tilr_proto::local::check_dir(dir, "directory", None, strict_modes())
+    let strict = strict_modes() || (dir != runtime_dir() && state_dir().as_deref() != Some(dir));
+    check_mode(dir, strict)
+}
+
+fn check_mode(dir: &Path, strict: bool) -> Result<()> {
+    tilr_proto::local::check_dir(dir, "directory", None, strict)
         .map(|_| ())
         .map_err(|err| anyhow!(err))
 }
@@ -58,12 +62,22 @@ pub fn check_existing_dir(dir: &Path) -> Result<()> {
 /// Create `dir` readable by its owner only, and make sure it is ours: under
 /// a shared /tmp somebody else could have made it first.
 pub fn private_dir(dir: &Path) -> Result<()> {
+    create_dir(dir)?;
+    check_existing_dir(dir)
+}
+
+/// A custom socket directory also falls under the configured directory policy.
+pub fn socket_dir(dir: &Path) -> Result<()> {
+    create_dir(dir)?;
+    check_mode(dir, strict_modes())
+}
+
+fn create_dir(dir: &Path) -> Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(dir)
-        .with_context(|| format!("create {}", dir.display()))?;
-    check_existing_dir(dir)
+        .with_context(|| format!("create {}", dir.display()))
 }
 
 /// Where a socket of the server's named `name` (relative, possibly with a

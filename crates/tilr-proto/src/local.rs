@@ -19,7 +19,7 @@
 //! directory ([`check_runtime_dir`]) and the server's uid.
 
 use std::ffi::OsString;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 /// Overrides the socket's path.
@@ -137,14 +137,47 @@ pub fn check_dir(
     way_out: Option<&str>,
     strict: bool,
 ) -> Result<Option<String>, String> {
-    let meta = match std::fs::symlink_metadata(dir) {
-        Ok(meta) => meta,
+    Ok(open_checked_dir(dir, kind, way_out, strict)?.and_then(|(_, warning)| warning))
+}
+
+/// Keep the checked descriptor for opening a secret relative to its directory.
+/// A missing directory has no descriptor. An allowed loose mode carries a warning.
+pub fn open_checked_dir(
+    dir: &Path,
+    kind: &str,
+    way_out: Option<&str>,
+    strict: bool,
+) -> Result<Option<(std::fs::File, Option<String>)>, String> {
+    // O_PATH also works on search-only directories. With O_NOFOLLOW it
+    // returns a handle to the link itself, which judge_dir rejects.
+    #[cfg(target_os = "linux")]
+    let flags = libc::O_PATH;
+    #[cfg(not(target_os = "linux"))]
+    let flags = libc::O_DIRECTORY;
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir);
+    let error = |err| format!("the {kind} {}: {err}", dir.display());
+    let file = match opened {
+        Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(format!("the {kind} {}: {err}", dir.display())),
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+            // Only distinguish the diagnostic after open has already failed.
+            let why = if dir.is_symlink() {
+                "is a symbolic link, not a directory"
+            } else {
+                "is not a directory"
+            };
+            return Err(format!("the {kind} {} {why}", dir.display()));
+        }
+        Err(err) => return Err(error(err)),
     };
+    let meta = file.metadata().map_err(error)?;
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
-    judge_dir(dir, kind, way_out, &meta, uid, strict)
+    let warning = judge_dir(dir, kind, way_out, &meta, uid, strict)?;
+    Ok(Some((file, warning)))
 }
 
 fn judge_dir(
@@ -172,14 +205,14 @@ fn judge_dir(
             or(": remove it, or ")
         ));
     }
+    let mode = meta.mode() & 0o7777;
     if meta.uid() != uid {
         return Err(format!(
-            "the {kind} {dir} belongs to another user (uid {}), not to this one (uid {uid}){}",
+            "the {kind} {dir} belongs to another user (uid {}), not to this one (uid {uid}); mode {mode:04o}. Use a directory owned by uid {uid} with mode 0700 (`chmod 700 {dir}`){}",
             meta.uid(),
             or(": ")
         ));
     }
-    let mode = meta.mode() & 0o7777;
     if mode & 0o077 == 0 {
         return Ok(None);
     }
@@ -365,7 +398,12 @@ mod tests {
             err.contains(&format!("belongs to another user (uid {})", meta.uid())),
             "{err}"
         );
-        assert!(err.contains("not to this one"), "{err}");
+        assert!(
+            err.contains("not to this one")
+                && err.contains("mode 0700")
+                && err.contains("chmod 700"),
+            "{err}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

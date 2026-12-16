@@ -390,11 +390,11 @@ The server checks what it keeps private as sshd checks `authorized_keys` (Strict
 never fixes it for you: it refuses, says what is wrong and the command that fixes it.
 
 - **Secret files:** `token`, `bus-root.key`, `bus-revoked` and `cloud.json` in the state
-  directory. Each is opened without following a symbolic link and judged by the opened file
-  itself: a regular file, owned by the user the server runs as, with no group or other bits
-  (0600). Else it is refused with its path, the mode found and the fix:
-  `/home/me/.local/state/tilr/token is open to other users (mode 0644); it must be 0600: run
-  `chmod 600 /home/me/.local/state/tilr/token``. A bad `token` stops the server at start and
+  directory. The server checks the open directory descriptor, opens each file relative
+  to it without following a symbolic link, then checks and reads the same descriptor. It requires a regular file, owned by the user the server runs as, with no group or other bits
+  (0600). An unsafe mode produces the path and the fix, for example
+  ``/home/me/.local/state/tilr/token is open to other users (mode 0644); it must be 0600: run
+  `chmod 600 /home/me/.local/state/tilr/token` ``. A bad `token` stops the server at start and
   `tilrd token`; a bad `cloud.json` is logged (once) and `tilrd cloud status` reports it, the
   Cloud link is not used; a bad `bus-root.key` or `bus-revoked` makes the server refuse every
   bus token. There is no setting that relaxes this.
@@ -402,8 +402,9 @@ never fixes it for you: it refuses, says what is wrong and the command that fixe
   Unix socket (whatever its path). At start, and when a reload checks its successor (a
   refused reload leaves the old server running), one that exists must be a real directory
   (not a link) of the user's with no group or other bits (0700); a missing one is made
-  0700. Else: `the state directory ~/.local/state/tilr is open to other users (mode 0755);
-  it must be 0700: run `chmod 700 ~/.local/state/tilr``. Was: an existing state directory
+  0700. Example error for a loose directory
+  ``the state directory ~/.local/state/tilr is open to other users (mode 0755);
+  it must be 0700: run `chmod 700 ~/.local/state/tilr` ``. Was: an existing state directory
   and the default runtime directory were set to 0700, a directory of a non-default socket
   kept its mode. Now: refused, left as it is.
 - **`strict_modes = false`** in `server.toml` (default `true`) turns only the "directory
@@ -596,8 +597,8 @@ What Cloud can and cannot do:
 
 The link (`cloud.json`, next to the token) holds a token of the machine's own for Cloud; it
 is not the access token. Like the token it must be 0600 and the user's: one open to
-others is logged and not used, and `tilrd cloud status` says so (see "Private files and
-directories"). `--url` or `TILR_CLOUD` names another Cloud than
+others is logged and refused. For an unsafe link file, the exit code of `tilrd cloud status`
+was 0, now 1 (see "Private files and directories"). `--url` or `TILR_CLOUD` names another Cloud than
 `https://wss.tilr.dev`.
 
 ## SOCKS proxy
