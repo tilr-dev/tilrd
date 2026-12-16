@@ -9,6 +9,8 @@
 //   clipboard.put  PutRequest  -> PutReply   one call per chunk
 //   clipboard.get  GetRequest  => ClipboardData chunks (at most 256 KiB each), End
 //                                 stream, bulk lane
+//   clipboard.offer  OfferRequest -> OfferReply  one call per chunk; the holder
+//                                 of the namespace pane only
 //
 // A copy made in a pane is the event pane.copied (tilr.pane.v1.Copied); its
 // content is fetched with clipboard.get.
@@ -23,7 +25,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file tilr/clipboard/v1/clipboard.proto.
  */
 export const file_tilr_clipboard_v1_clipboard: GenFile = /*@__PURE__*/
-  fileDesc("CiF0aWxyL2NsaXBib2FyZC92MS9jbGlwYm9hcmQucHJvdG8SEXRpbHIuY2xpcGJvYXJkLnYxIl8KClB1dFJlcXVlc3QSEwoLdHJhbnNmZXJfaWQYASABKAQSDAoEbWltZRgCIAEoCRISCgp0b3RhbF9zaXplGAMgASgEEgwKBGRhdGEYBCABKAwSDAoEbGFzdBgFIAEoCCIrCghQdXRSZXBseRITCgt0cmFuc2Zlcl9pZBgBIAEoBEoECAIQA0oECAMQBCIhCgpHZXRSZXF1ZXN0EhMKC3RyYW5zZmVyX2lkGAEgASgEImsKDUNsaXBib2FyZERhdGESEwoLdHJhbnNmZXJfaWQYASABKAQSDwoHcGFuZV9pZBgCIAEoCRIMCgRtaW1lGAMgASgJEhIKCnRvdGFsX3NpemUYBCABKAQSDAoEZGF0YRgFIAEoDEoECAYQB2IGcHJvdG8z");
+  fileDesc("CiF0aWxyL2NsaXBib2FyZC92MS9jbGlwYm9hcmQucHJvdG8SEXRpbHIuY2xpcGJvYXJkLnYxIl8KClB1dFJlcXVlc3QSEwoLdHJhbnNmZXJfaWQYASABKAQSDAoEbWltZRgCIAEoCRISCgp0b3RhbF9zaXplGAMgASgEEgwKBGRhdGEYBCABKAwSDAoEbGFzdBgFIAEoCCIrCghQdXRSZXBseRITCgt0cmFuc2Zlcl9pZBgBIAEoBEoECAIQA0oECAMQBCIhCgpHZXRSZXF1ZXN0EhMKC3RyYW5zZmVyX2lkGAEgASgEImsKDUNsaXBib2FyZERhdGESEwoLdHJhbnNmZXJfaWQYASABKAQSDwoHcGFuZV9pZBgCIAEoCRIMCgRtaW1lGAMgASgJEhIKCnRvdGFsX3NpemUYBCABKAQSDAoEZGF0YRgFIAEoDEoECAYQByKAAQoMT2ZmZXJSZXF1ZXN0EhAKCG9mZmVyX2lkGAEgASgEEg8KB3BhbmVfaWQYAiABKAkSDwoHY3JlYXRvchgDIAEoCRIMCgRtaW1lGAQgASgJEhIKCnRvdGFsX3NpemUYBSABKAQSDAoEZGF0YRgGIAEoDBIMCgRsYXN0GAcgASgIIjMKCk9mZmVyUmVwbHkSEAoIb2ZmZXJfaWQYASABKAQSEwoLdHJhbnNmZXJfaWQYAiABKARiBnByb3RvMw");
 
 /**
  * Replaces the server's clipboard. Content goes up in calls of one chunk each,
@@ -152,4 +154,89 @@ export type ClipboardData = Message<"tilr.clipboard.v1.ClipboardData"> & {
  */
 export const ClipboardDataSchema: GenMessage<ClipboardData> = /*@__PURE__*/
   messageDesc(file_tilr_clipboard_v1_clipboard, 3);
+
+/**
+ * A copy made in a pane, handed to the clipboard by the provider of the panes
+ * (the holder of the namespace pane): in calls of one chunk each, sharing one
+ * `offer_id`, as PutRequest's. The answer to the call with `last` names the copy
+ * (`transfer_id`), and the core tells it as the event pane.copied, scoped to the
+ * pane and owned by `creator`.
+ *
+ * @generated from message tilr.clipboard.v1.OfferRequest
+ */
+export type OfferRequest = Message<"tilr.clipboard.v1.OfferRequest"> & {
+  /**
+   * Chosen by the provider, distinct from its previous offer.
+   *
+   * @generated from field: uint64 offer_id = 1;
+   */
+  offerId: bigint;
+
+  /**
+   * The pane the copy was made in, and its creator (an identity). First chunk only.
+   *
+   * @generated from field: string pane_id = 2;
+   */
+  paneId: string;
+
+  /**
+   * @generated from field: string creator = 3;
+   */
+  creator: string;
+
+  /**
+   * MIME type of the content. First chunk only.
+   *
+   * @generated from field: string mime = 4;
+   */
+  mime: string;
+
+  /**
+   * Size of the whole content in bytes. First chunk only.
+   *
+   * @generated from field: uint64 total_size = 5;
+   */
+  totalSize: bigint;
+
+  /**
+   * @generated from field: bytes data = 6;
+   */
+  data: Uint8Array;
+
+  /**
+   * @generated from field: bool last = 7;
+   */
+  last: boolean;
+};
+
+/**
+ * Describes the message tilr.clipboard.v1.OfferRequest.
+ * Use `create(OfferRequestSchema)` to create a new message.
+ */
+export const OfferRequestSchema: GenMessage<OfferRequest> = /*@__PURE__*/
+  messageDesc(file_tilr_clipboard_v1_clipboard, 4);
+
+/**
+ * The answer to each chunk; `transfer_id` is set on the answer to the last one.
+ *
+ * @generated from message tilr.clipboard.v1.OfferReply
+ */
+export type OfferReply = Message<"tilr.clipboard.v1.OfferReply"> & {
+  /**
+   * @generated from field: uint64 offer_id = 1;
+   */
+  offerId: bigint;
+
+  /**
+   * @generated from field: uint64 transfer_id = 2;
+   */
+  transferId: bigint;
+};
+
+/**
+ * Describes the message tilr.clipboard.v1.OfferReply.
+ * Use `create(OfferReplySchema)` to create a new message.
+ */
+export const OfferReplySchema: GenMessage<OfferReply> = /*@__PURE__*/
+  messageDesc(file_tilr_clipboard_v1_clipboard, 5);
 

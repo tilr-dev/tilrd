@@ -258,7 +258,7 @@ fn update(exe: &Path, cdn: &str) -> std::process::Output {
 }
 
 /// Start an update in which things go wrong where `failpoints` says, see
-/// `src/fail.rs`.
+/// `tilrd-common/src/fail.rs`.
 fn update_failing(exe: &Path, cdn: &str, failpoints: &str) -> Child {
     spawn_copied(
         configured_update(exe, None)

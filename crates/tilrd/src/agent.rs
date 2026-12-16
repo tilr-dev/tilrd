@@ -39,8 +39,6 @@ use uuid::Uuid;
 use crate::outbox::ToClient;
 use crate::{clipboard, host};
 
-/// Set in every pane to the path of its socket.
-pub const SOCK_ENV: &str = "SSH_AUTH_SOCK";
 /// `StreamOpen.kind` of an agent stream.
 pub const KIND: &str = "ssh-agent";
 /// Most bytes in one `StreamData` the server sends.
@@ -104,13 +102,6 @@ pub fn socket_path(pane_id: Uuid) -> PathBuf {
             .join(std::process::id().to_string())
             .join(format!("{pane_id}.sock")),
     )
-}
-
-/// Where a server from before the per-server directories put the socket of
-/// a pane, `agent/<pane id>.sock`: a pane started by one has it in
-/// `SSH_AUTH_SOCK`, so after a reload into this one it is made there again.
-fn legacy_path(pane_id: Uuid) -> PathBuf {
-    host::runtime_socket(&Path::new("agent").join(format!("{pane_id}.sock")))
 }
 
 /// Remove the sockets a server that did not get to clean up (SIGKILL, a
@@ -184,18 +175,6 @@ impl Agent {
     /// goes without the agent.
     pub fn listen(&mut self, pane_id: Uuid) -> Option<PathBuf> {
         self.listen_at(pane_id, socket_path(pane_id))
-    }
-
-    /// Make the socket of a pane taken over in a reload, at the path its
-    /// shell has: [`socket_path`], or the one a server from before the
-    /// per-server directories gave it, if that socket is still there.
-    pub fn listen_resumed(&mut self, pane_id: Uuid) -> Option<PathBuf> {
-        let legacy = legacy_path(pane_id);
-        let path = match std::fs::symlink_metadata(&legacy) {
-            Ok(meta) if meta.file_type().is_socket() => legacy,
-            _ => socket_path(pane_id),
-        };
-        self.listen_at(pane_id, path)
     }
 
     fn listen_at(&mut self, pane_id: Uuid, path: PathBuf) -> Option<PathBuf> {

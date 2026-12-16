@@ -823,6 +823,16 @@ The screen backend SHALL expose an erase operation that clears the active screen
 - **WHEN** erase is called with history deletion disabled or enabled
 - **THEN** existing scrollback is respectively preserved or removed, and all active screen cells are erased
 
+### Requirement: Linux image build progress is visible
+**ID**: release-process-linux-image-build-progress-is-visible
+
+`scripts/linux.sh` SHALL show Docker image build progress on standard error, preserving standard output for the command run in the container.
+
+#### Scenario: Docker emits build progress
+- **WHEN** Docker emits image build progress
+- **THEN** the wrapper sends the progress to standard error
+- **AND** Docker build output is absent from the container command's standard output stream
+
 ## Notes
 
 - Release scripts and workflow contracts are covered by `crates/tilrd/tests/release.rs`; workflow checks inspect source text and do not execute GitHub Actions.

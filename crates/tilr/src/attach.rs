@@ -213,8 +213,10 @@ impl Attach<'_> {
             subscribe(conn, self.pane_id).await?;
         }
         let mut ping = tokio::time::interval(PING_EVERY);
-        let mut retry = RETRY_FIRST;
-        let mut attempts = 0u32;
+        let mut backoff = Backoff::default();
+        // Whether the server has served the subscription on this connection
+        // (its first frame of the pane); until then a loss is a failed attempt.
+        let mut served = true;
         let mut next_attempt = Instant::now();
         loop {
             let Some(live) = &mut conn else {
@@ -240,46 +242,38 @@ impl Attach<'_> {
                         }
                     }
                 };
-                attempts += 1;
+                backoff.attempts += 1;
                 match outcome {
                     Attempt::Connected(mut fresh) => {
                         for ack in &fresh.applied_input {
                             delivery.acknowledge(ack);
                         }
-                        let mut failed = false;
+                        let mut failed = None;
                         for message in delivery.pending() {
                             if let Err(err) = fresh.send_message(message.clone()).await {
-                                status(&format!("tilr: replay interrupted: {err}"))?;
-                                failed = true;
+                                failed = Some(format!("replay interrupted: {err}"));
                                 break;
                             }
                         }
-                        if failed {
-                            next_attempt = Instant::now() + retry;
-                            continue;
+                        if failed.is_none()
+                            && let Err(err) = subscribe(&mut fresh, self.pane_id).await
+                        {
+                            failed = Some(err.to_string());
                         }
-                        if let Err(err) = subscribe(&mut fresh, self.pane_id).await {
-                            status(&format!("tilr: disconnected ({err}), reconnecting…"))?;
-                            next_attempt = Instant::now() + retry;
+                        if let Some(why) = failed {
+                            next_attempt = backoff.failed(&why)?;
                             continue;
                         }
                         conn = Some(fresh);
                         // A new connection numbers its transfers afresh.
                         self.copy = Incoming::default();
-                        retry = RETRY_FIRST;
-                        attempts = 0;
+                        served = false;
                     }
                     Attempt::PaneGone => return Ok(Exit::PaneGone),
                     Attempt::ServerGone => return Ok(Exit::ServerGone),
                     Attempt::Superseded => return Ok(Exit::Superseded),
                     Attempt::Untrusted(err) => return Err(err),
-                    Attempt::Failed(err) => {
-                        status(&format!(
-                            "tilr: disconnected ({err}), reconnecting… (attempt {attempts}; Ctrl+] d detaches)"
-                        ))?;
-                        next_attempt = Instant::now() + retry;
-                        retry = (retry * 2).min(RETRY_LAST);
-                    }
+                    Attempt::Failed(err) => next_attempt = backoff.failed(&err)?,
                 }
                 continue;
             };
@@ -290,6 +284,9 @@ impl Attach<'_> {
                         None
                     }
                     Ok(server_message::Msg::Frame(frame)) if frame.pane_id == self.pane_id => {
+                        if !std::mem::replace(&mut served, true) {
+                            backoff = Backoff::default();
+                        }
                         self.capture_mouse(frame.mouse_tracking)?;
                         draw(&frame)?;
                         None
@@ -336,10 +333,14 @@ impl Attach<'_> {
             };
             if let Some(why) = lost {
                 conn = None;
-                status(&format!(
-                    "tilr: disconnected ({why}), reconnecting… (Ctrl+] d detaches)"
-                ))?;
-                next_attempt = Instant::now() + RETRY_FIRST;
+                next_attempt = if served {
+                    status(&format!(
+                        "tilr: disconnected ({why}), reconnecting… (Ctrl+] d detaches)"
+                    ))?;
+                    Instant::now() + RETRY_FIRST
+                } else {
+                    backoff.failed(&why)?
+                };
             }
         }
     }
@@ -375,6 +376,36 @@ impl Attach<'_> {
             return Keyed::Nothing;
         }
         key_message(self.pane_id, key).map_or(Keyed::Nothing, Keyed::Send)
+    }
+}
+
+/// Reconnect attempts since the server last served the subscription, and
+/// the wait before the next one.
+struct Backoff {
+    attempts: u32,
+    retry: Duration,
+}
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Self {
+            attempts: 0,
+            retry: RETRY_FIRST,
+        }
+    }
+}
+
+impl Backoff {
+    /// The current attempt failed: show why on the status line and return
+    /// when to try again, doubling the wait up to [`RETRY_LAST`].
+    fn failed(&mut self, why: &str) -> Result<Instant> {
+        status(&format!(
+            "tilr: disconnected ({why}), reconnecting… (attempt {}; Ctrl+] d detaches)",
+            self.attempts
+        ))?;
+        let next = Instant::now() + self.retry;
+        self.retry = (self.retry * 2).min(RETRY_LAST);
+        Ok(next)
     }
 }
 

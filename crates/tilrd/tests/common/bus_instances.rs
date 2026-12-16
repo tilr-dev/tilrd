@@ -235,6 +235,15 @@ pub async fn listing(bus: &Bus) -> InstancesReply {
     .expect("bus.instances")
 }
 
+/// The names of `listing`, in its order.
+pub fn names(listing: &InstancesReply) -> Vec<&str> {
+    listing
+        .instances
+        .iter()
+        .map(|info| info.name.as_str())
+        .collect()
+}
+
 /// One instance of the listing.
 pub async fn info(bus: &Bus, name: &str) -> InstanceInfo {
     listing(bus)

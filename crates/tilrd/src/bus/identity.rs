@@ -187,6 +187,12 @@ pub struct Seat {
     pub transport: Transport,
     pub peer: Peer,
     pub check: Option<HelloCheck>,
+    /// A connection handed over by a reload of the server: what comes before its
+    /// `Hello` is skipped.
+    pub resumed: bool,
+    /// Of a connection handed over by a reload: what the previous image had read
+    /// past the last whole envelope, the start of the next one; empty otherwise.
+    pub unread: bytes::Bytes,
 }
 
 /// Cancellation of one call, shared by the broker and the handler

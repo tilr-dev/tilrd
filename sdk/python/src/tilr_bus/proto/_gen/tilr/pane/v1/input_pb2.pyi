@@ -148,8 +148,10 @@ class InputAck(_message.Message):
     def __init__(self, pane_id: _Optional[str] = ..., seq: _Optional[int] = ...) -> None: ...
 
 class AppliedRequest(_message.Message):
-    __slots__ = ()
-    def __init__(self) -> None: ...
+    __slots__ = ("pane_ids",)
+    PANE_IDS_FIELD_NUMBER: _ClassVar[int]
+    pane_ids: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, pane_ids: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class AppliedReply(_message.Message):
     __slots__ = ("applied",)

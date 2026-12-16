@@ -26,6 +26,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import pwd
 import re
 import shlex
 import shutil
@@ -588,15 +589,28 @@ class Session:
         import pty
         import struct
         import termios
+        credentials = {}
+        if user is not None:
+            account = pwd.getpwuid(user)
+            credentials = {
+                "user": user,
+                "group": account.pw_gid,
+                "extra_groups": os.getgrouplist(account.pw_name, account.pw_gid),
+            }
         self.t, self.name = t, name
         self.master, slave = pty.openpty()
-        # A terminal of 100x30, as a window has.
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
-        os.set_blocking(self.master, False)
-        # setsid -c: a new session whose controlling terminal is stdin (the pty).
-        self.p = subprocess.Popen(["setsid", "-c", *argv], stdin=slave, stdout=slave, stderr=slave,
-                                  env=env, close_fds=True, user=user)
-        os.close(slave)
+        try:
+            # A terminal of 100x30, as a window has.
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+            os.set_blocking(self.master, False)
+            # setsid -c: a new session whose controlling terminal is stdin (the pty).
+            self.p = subprocess.Popen(["setsid", "-c", *argv], stdin=slave, stdout=slave, stderr=slave,
+                                      env=env, close_fds=True, **credentials)
+        except BaseException:
+            os.close(self.master)
+            raise
+        finally:
+            os.close(slave)
         self.pid = self.p.pid
         self.output = b""
 
@@ -894,6 +908,14 @@ class LocalCdn:
         """The checksum file of a release archive."""
         return archive.with_name(archive.name + ".sha256")
 
+    @staticmethod
+    def released(archive: Path) -> dict[str, str]:
+        """The programs of a release archive (tilrd, tilr): name -> sha256 of its content."""
+        import hashlib
+        import tarfile
+        with tarfile.open(archive) as tar:
+            return {m.name: hashlib.sha256(tar.extractfile(m).read()).hexdigest() for m in tar.getmembers()}
+
     def write_checksum(self, archive: Path):
         """(Re)write the checksum file of an archive as it is now."""
         import hashlib
@@ -930,7 +952,6 @@ class User:
     XDG_RUNTIME_DIR, no ~/.config), commands run as it with a clean login environment."""
 
     def __init__(self, t: "T", name: str, shell: str = "/bin/bash"):
-        import pwd
         self.t, self.name, self.shell = t, name, shell
         t.run("useradd", "-m", "-s", shell, name, check=True, quiet=True)
         pw = pwd.getpwnam(name)
@@ -1188,6 +1209,27 @@ class T:
                 return False
         return [p for p in self.procs(r"(^|/)tilrd( |$)") if not re.search(r"(^|/)tilrd pane ", p.cmdline)
                 and "state-formats" not in p.cmdline and not checking(p.pid)]
+
+    def installed_release(self, bin: Path, archive: Path, user: "User"):
+        """Check that tilrd and tilr of a release archive are installed in `bin`: files with the
+        archive's content, mode 0755, owned by `user`."""
+        import hashlib
+        released = LocalCdn.released(archive)
+        for name in ("tilrd", "tilr"):
+            path = bin / name
+            self.ok(path.is_file(), f"{path} is installed")
+            self.eq(hashlib.sha256(path.read_bytes()).hexdigest(), released[name], f"{name} is the one in the release")
+            st = path.stat()
+            self.eq(oct(st.st_mode & 0o777), "0o755", f"{name} is executable")
+            self.eq(st.st_uid, user.uid, f"{name} belongs to {user.name}")
+
+    def one_tilrd_of(self, user: "User", bin: Path) -> Proc:
+        """Check that exactly one server runs, the tilrd of `bin`, as `user`; that server."""
+        daemons = self.tilrd_daemons()
+        self.eq(len(daemons), 1, "one tilrd")
+        self.has(daemons[0].cmdline, str(bin / "tilrd"))
+        self.eq(os.stat(f"/proc/{daemons[0].pid}").st_uid, user.uid, f"tilrd runs as {user.name}")
+        return daemons[0]
 
     def install(self, exe: str = SERVER_EXE, name: str = "tilrd") -> Path:
         """A copy of the server in a directory of its own, where an update may replace it."""

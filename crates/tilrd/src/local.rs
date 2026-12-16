@@ -26,7 +26,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use tilr_proto::local;
 use tokio::net::{UnixListener, UnixStream};
 
-use crate::{clipboard, pty};
+use crate::clipboard;
 
 /// How often taking the lock is tried again when its file was replaced
 /// between opening and locking it (another server removing it on exit).
@@ -110,8 +110,8 @@ pub fn claim(path: &Path, lock: Option<RawFd>) -> Result<Local, ClaimError> {
 
 /// Take over the socket and its lock from the server this one replaced.
 pub fn inherit(listener: RawFd, lock: RawFd, path: PathBuf) -> Result<Local> {
-    pty::set_cloexec(listener, true)?;
-    pty::set_cloexec(lock, true)?;
+    crate::pane_env::set_cloexec(listener, true)?;
+    crate::pane_env::set_cloexec(lock, true)?;
     // SAFETY: the supervisor that exec'd this process left both descriptors
     // open for it and nothing else here owns them.
     let (listener, lock) = unsafe {
@@ -187,7 +187,7 @@ fn take_lock(path: &Path) -> Result<File, ClaimError> {
 /// The lock a `tilr` took and passed on: it must be the lock file's, and
 /// locked.
 fn adopt_lock(fd: RawFd, path: &Path) -> Result<File, ClaimError> {
-    pty::set_cloexec(fd, true).context("the lock descriptor passed")?;
+    crate::pane_env::set_cloexec(fd, true).context("the lock descriptor passed")?;
     // SAFETY: the process that started this one left the descriptor open for
     // it (--lock-fd) and nothing else here owns it.
     let file = unsafe { File::from_raw_fd(fd) };

@@ -24,7 +24,7 @@ On every main-protocol connection the server SHALL send a WebSocket ping every t
 **ID**: client-liveness-a-silent-client-is-dropped
 When nothing at all (no message, no pong) has come from a client for the whole client timeout, the server SHALL drop it: log "client went silent", close the connection with WebSocket close code 4002 and reason `timeout`, remove it from the viewers of its panes and push the updated `PaneList` to the other clients. This MUST also apply to a connection that finished the WebSocket handshake and never sent `Hello`.
 
-**Verified by**: `reconnect::a_client_that_vanishes_without_closing_is_dropped`, the unit test `a_client_is_judged_silent_or_deaf_by_what_it_sends_and_answers` in crates/tilrd/src/supervisor.rs, and itests UC-040 (`uc_040.py::a_frozen_connection_is_dropped_by_both_sides_and_the_client_returns_to_the_same_pane`) and UC-039 (`uc_039.py::a_websocket_that_never_says_hello_is_dropped_by_the_client_timeout`).
+**Verified by**: `reconnect::a_client_that_vanishes_without_closing_is_dropped`, `supervisor::tests::a_client_whose_ping_sender_stalls_is_dropped_as_silent`, the unit test `a_client_is_judged_silent_or_deaf_by_what_it_sends_and_answers` in crates/tilrd/src/supervisor.rs, and itests UC-040 (`uc_040.py::a_frozen_connection_is_dropped_by_both_sides_and_the_client_returns_to_the_same_pane`) and UC-039 (`uc_039.py::a_websocket_that_never_says_hello_is_dropped_by_the_client_timeout`).
 
 #### Scenario: Network drops out without a close
 - **WHEN** a subscribed client of a server with `--client-timeout 1` stops reading and sending, its connection left open
@@ -39,7 +39,7 @@ When nothing at all (no message, no pong) has come from a client for the whole c
 **ID**: client-liveness-a-client-that-no-longer-hears-the-server-is-dropped
 The server SHALL drop a client that still sends (something within the last ping interval) but has answered no ping for the whole client timeout: the way from the server to it is cut. What the client sends, `Ping` included, MUST NOT keep such a connection alive. The log MUST say "client stopped answering pings" (not "client went silent") and the close MUST use code 4002 `timeout`. A client that stopped sending only recently MUST be judged silent at the end of its timeout, not deaf earlier.
 
-**Verified by**: `reconnect::a_client_that_still_sends_but_no_longer_hears_the_server_is_dropped`, the unit test `a_client_is_judged_silent_or_deaf_by_what_it_sends_and_answers` in crates/tilrd/src/supervisor.rs, and itests UC-041 (`uc_041.py::a_client_that_still_talks_but_no_longer_hears_is_dropped_by_the_server`, `uc_041.py::a_cut_of_server_to_client_only_is_noticed_by_the_client_and_both_sides_let_go`, `uc_041.py::a_cut_of_client_to_server_only_is_noticed_by_the_server_and_by_a_client_that_counts_pongs`).
+**Verified by**: `supervisor::tests::a_client_that_still_sends_but_no_longer_hears_the_server_is_dropped`, the unit test `a_client_is_judged_silent_or_deaf_by_what_it_sends_and_answers` in crates/tilrd/src/supervisor.rs, and itests UC-041 (`uc_041.py::a_client_that_still_talks_but_no_longer_hears_is_dropped_by_the_server`, `uc_041.py::a_cut_of_server_to_client_only_is_noticed_by_the_client_and_both_sides_let_go`, `uc_041.py::a_cut_of_client_to_server_only_is_noticed_by_the_server_and_by_a_client_that_counts_pongs`).
 
 #### Scenario: Pings out, nothing in
 - **WHEN** a subscribed client of a server with `--client-timeout 1` sends a `Ping` every 100 ms but reads nothing

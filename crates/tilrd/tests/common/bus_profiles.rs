@@ -54,7 +54,7 @@ pub fn start_with(server_toml: &str) -> ProfileServer {
     start_failing(server_toml, "")
 }
 
-/// [`start_with`], with `TILR_FAILPOINTS` set to `failpoints` (src/fail.rs).
+/// [`start_with`], with `TILR_FAILPOINTS` set to `failpoints` (tilrd-common/src/fail.rs).
 pub fn start_failing(server_toml: &str, failpoints: &str) -> ProfileServer {
     start_full(server_toml, failpoints, &[])
 }

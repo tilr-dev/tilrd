@@ -5,8 +5,9 @@
 //! segment, or a trailing `>` for one or more (NATS subjects): `pane.*` matches
 //! `pane.bell`, `pane.>` also `pane.x.y`.
 
-/// Namespaces only `tilrd` provides and emits in.
-pub const RESERVED_NAMESPACES: &[&str] = &["bus", "pane", "server", "fs", "exec", "clipboard"];
+/// Namespaces only `tilrd` provides and emits in. Any other namespace may be held
+/// by one participant named in `bus.toml` (`[namespaces]`): `pane` is.
+pub const RESERVED_NAMESPACES: &[&str] = &["bus", "server", "fs", "exec", "clipboard"];
 
 fn valid_segment(segment: &str) -> bool {
     !segment.is_empty()
@@ -130,8 +131,9 @@ mod tests {
 
     #[test]
     fn the_core_namespaces_are_reserved() {
-        assert!(is_reserved("pane.create"));
+        assert!(!is_reserved("pane.create"));
         assert!(is_reserved("bus.ping"));
+        assert!(is_reserved("clipboard.put"));
         assert!(!is_reserved("host.open"));
         assert!(!is_reserved("ssh_agent.request"));
         assert!(!is_reserved("panes.x"));

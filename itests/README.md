@@ -84,8 +84,14 @@ Check the stand and the real UC-033 runner path in an isolated network namespace
 
 ```sh
 docker run --rm --network none -v "$PWD":/src:ro -w /src python:3.12-slim \
-  python3 -m unittest discover -s itests/tests -v
+  python3 -m unittest discover -s itests/tests -p test_port_stand.py -v
 ```
+
+The image has Python only: the command selects `test_port_stand.py`, which needs no
+cargo, git or network. The other tests under `itests/tests` need host tools
+(`test_fresh.py` and `test_build.py` run cargo, `test_coverage.py` runs git) and fail
+in this image. `tests/test_readme.py` runs this command as written (skipped without a
+running docker) and checks that it passes and reaches the UC-033 runner test.
 
 ## Controlled UC-043 echo delay
 
@@ -130,7 +136,9 @@ before the delayed close arrives, then resumes and verifies recovery.
    tilrd and tilr of the same source with `TILR_BUILD_VERSION=0.1.1`, in a target dir
    of its own so the two version strings never rebuild each other. Cached by Dagger
    until the source changes. Every build runs through `tt-fresh` (see
-   [Fresh builds](#fresh-builds)).
+   [Fresh builds](#fresh-builds)). The build also runs
+   `cargo build --locked -p tilr-bus --example test_runtime` and exports the
+   executable as `examples/test_runtime`.
 2. **rust** — one runtime container per test, running the copied executable with
    `--exact NAME --test-threads=1`. Sources sit at `/src/tilrd`, the failpoints server at
    `/target/debug/tilrd` and `tilr` next to it (`crates/tilr/tests` run that `tilr`,
@@ -152,6 +160,9 @@ before the delayed close arrives, then resumes and verifies recovery.
    their compiled paths (`/target/.../output`, or `.../run/stdout` with Cargo 1.100's
    build-dir layout), so both `build_script` suites can
    inspect the actual test build's output without access to the shared Cargo cache.
+   Each Rust runtime receives that same example at `/out/examples/test_runtime`
+   for the `tilr-bus` tests and at `/target/debug/examples/test_runtime` for the
+   `tilrd` tests that locate it relative to the daemon.
    Rust runtimes also copy the toolchain from the pinned `RUST_IMAGE` and install
    `gcc` and `libc6-dev` for native linking. The
    `tilrd/build_script::release_builds_cannot_trust_the_debug_fixture_key` regression
@@ -199,6 +210,8 @@ The deterministic regression in `tests/test_fresh.py` uses a dependency-free Car
 build script to generate Rust from a schema, fails between the two target builds,
 then restores old source mtimes to model a new mount. Run it with
 `python3 -m unittest discover -s itests/tests -p test_fresh.py` from the repo root.
+`tests/test_build.py` (the build packager, run on a dependency-free Cargo workspace)
+also needs cargo on the host: `python3 -m unittest discover -s itests/tests -p test_build.py`.
 
 Checked by building three trees in a row with `./dt call --commit X --source DIR server`:
 A, then B (A with one more value in `enum FsChange` of tilr.proto and nothing else),
@@ -340,7 +353,7 @@ def a_reconnecting_client_finds_its_shell(t: T):
 | `found_server(log, dir, env)` | a tilrd started some other way (from a session), found by its log |
 | `install(exe=)` | a copy of the server in a writable dir (for updates) |
 | `driver(name)` | a tilr-driver: `.cmd(name, **args)`, `.connect(server)`, `.shell_pane()`, `.line()`, `.key()`, `.wait_for()`, `.screen()`, `.text()`, `.value(pane, "$X")`, `.run(pane, cmd)` → exit status, `.list()`, `.wait_event(ev, since=d.mark())`; events carry `_at` (the case's clock) |
-| `session(*argv, env=, user=)` | a terminal login session (pty of 100×30, setsid, controlling tty): `.write() .expect(re) .prompt()` (a `$ ` from a shell, or as `tilr` draws it: `$` and the cursor after the blank) `.screen()` (escapes taken out) `.wait_exit() .hangup()`; `t.session("tilr", env=t.user_env())` is a user attached with the real client |
+| `session(*argv, env=, user=)` | a terminal login session (pty of 100×30, setsid, controlling tty): `.write() .expect(re) .prompt()` (a `$ ` from a shell, or as `tilr` draws it: `$` and the cursor after the blank) `.screen()` (escapes taken out) `.wait_exit() .hangup()`; `t.session("tilr", env=t.user_env())` is a user attached with the real client; `user=UID` runs it with that user's uid, primary gid and supplementary groups (from passwd and group) |
 | `user_env(name)`, `tilr(*args, env=)`, `tilrd_daemons()` | a user with no daemon yet (own `XDG_RUNTIME_DIR` 0700, state, config; the socket is `$XDG_RUNTIME_DIR/tilr/tilrd.sock`); `tilr ARGS` without a terminal; running tilrd that are not pane processes |
 | `proxy(port)` | the layer-1 fault proxy in front of a port (below): `.url .freeze() .resume() .cut() .set() .stats()` |
 | `proxy_service()` | the same proxy in a container of its own (`services=["proxy"]`); `.target(host, port)` first |
@@ -447,7 +460,7 @@ by `::ClassName::test_name`. The report preserves those citations in separate
 `cargo_tests` and `python_tests` JSON fields and identifies both kinds in Markdown.
 Capability-level Purpose citations do not cover individual requirements. Named
 citations record evidence; coverage generation does not run or check those tests.
-Without a local report, it preserves the last run from the current `coverage.json`; use `./dt coverage --report PATH` to read another `report.json` explicitly. A missing `--report PATH` or an unreadable previous `coverage.json` is an error (exit 2) that leaves the existing coverage files untouched: delete the file or pass `--report`.
+Without a local report, it preserves the last run from the current `coverage.json`. Use `./dt coverage --report PATH` to read another `report.json` explicitly. A missing explicit report, an unreadable or malformed selected report, or an unreadable previous `coverage.json` causes exit 2 with the file path and reason on stderr and leaves both coverage files untouched. If the previous `coverage.json` is unreadable, delete it or pass a valid `--report PATH`.
 
 ## Gotchas
 

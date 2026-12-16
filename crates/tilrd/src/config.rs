@@ -39,9 +39,27 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-/// Overrides the directory the configuration file is looked for in.
-const CONFIG_DIR_ENV: &str = "TILR_CONFIG_DIR";
-const FILE: &str = "server.toml";
+pub use tilrd_common::paths::default_config_path as default_path;
+
+/// The configuration file the server was given, absolute ([`set_server_file`]).
+static SERVER_FILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Keep the configuration file the server was given (`--config` or
+/// `TILR_CONFIG`), made absolute against the directory it starts in, for what it
+/// starts that must read the same file: the built-in pane provider, which runs
+/// elsewhere (`bus::config`).
+pub fn set_server_file(path: &Path) {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let _ = SERVER_FILE.set(path);
+}
+
+/// The file [`set_server_file`] kept; `None`: the server reads the default one.
+pub fn server_file() -> Option<&'static Path> {
+    SERVER_FILE.get().map(PathBuf::as_path)
+}
+
+/// Names an explicit server configuration file.
+pub const CONFIG_ENV: &str = "TILR_CONFIG";
 
 /// Browser origins allowed when neither the file nor the command line says:
 /// the Tilr app's page (`tilr://app`), its terminal app (`tilr://tilr`), and
@@ -120,18 +138,6 @@ pub fn files(no_files: bool, config: &Config) -> Result<Option<crate::files::Set
     }))
 }
 
-/// Where the file is looked for when `--config` is not given.
-pub fn default_path() -> Option<PathBuf> {
-    let set = |name: &str| std::env::var_os(name).filter(|dir| !dir.is_empty());
-    if let Some(dir) = set(CONFIG_DIR_ENV) {
-        return Some(PathBuf::from(dir).join(FILE));
-    }
-    if let Some(dir) = set("XDG_CONFIG_HOME") {
-        return Some(Path::new(&dir).join("tilr").join(FILE));
-    }
-    Some(std::env::home_dir()?.join(".config/tilr").join(FILE))
-}
-
 /// Reads the file at `path`, or the default one. A file that is not there
 /// gives the default configuration; one named by `--config` must exist.
 pub fn load(path: Option<&Path>) -> Result<Config> {
@@ -172,6 +178,7 @@ pub fn allow_origins(cli: Vec<String>, config: &Config) -> Vec<String> {
 /// the configuration file in use (`path` is `--config`; without it the default one),
 /// made absolute against the directory the server starts in. `None`: no configuration
 /// file to be next to, so no profiles.
+#[cfg(feature = "panes")]
 pub fn profiles_dir(path: Option<&Path>, config: &Config) -> Result<Option<PathBuf>> {
     if let Some(dir) = &config.profiles_dir {
         let home = crate::profile::home();
@@ -219,6 +226,7 @@ mod tests {
         assert_eq!(allow_origins(vec![], &Config::default()), DEFAULT_ORIGINS);
     }
 
+    #[cfg(feature = "panes")]
     #[test]
     fn profiles_dir_defaults_next_to_the_configuration_file() {
         let config = Config::default();
@@ -236,6 +244,7 @@ mod tests {
         assert!(err.contains("profiles_dir"), "{err}");
     }
 
+    #[cfg(feature = "panes")]
     #[test]
     fn a_relative_configuration_file_gives_an_absolute_profiles_dir() {
         let cwd = std::env::current_dir().unwrap();

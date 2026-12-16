@@ -1,0 +1,29 @@
+[package]
+name = "tilrd-common"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "What the tilrd server and its pane provider share: private state files, the reload check, the JSON mapping of the bus payloads, the measurement clock, failpoints"
+
+[features]
+# Fault injection for the tests, see src/fail.rs.
+failpoints = []
+
+[dependencies]
+tilr-proto.workspace = true
+tilr-bus = { path = "../tilr-bus" }
+anyhow.workspace = true
+base64 = "0.23"
+bytes.workspace = true
+libc = "0.2"
+prost.workspace = true
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "process", "signal", "time", "fs"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

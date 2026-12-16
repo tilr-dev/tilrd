@@ -35,7 +35,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
 
 use super::authz::{AuthzRequest, HelloContext};
-use super::broker::{BrokerHandle, ConnId, ConnState};
+use super::broker::{BrokerHandle, ConnId, ConnState, NamespaceRule};
 use super::identity::{Peer, Principal, Seat, Transport};
 use crate::outbox::{self, Outgoing, ToClient};
 use crate::supervisor::{
@@ -113,6 +113,23 @@ pub struct Out {
     bulk_queued: Arc<AtomicUsize>,
     /// Their bytes.
     bulk_bytes: Arc<AtomicUsize>,
+    /// A stream connection held across a reload of the server.
+    hold: Arc<StreamHold>,
+}
+
+/// How a reload of the server holds an instance's stream connection (D2): the reader
+/// stops between two envelopes, then the writer writes out what is queued (the
+/// `ConnectionError{reloading}`) and stops; neither closes the socket, whose
+/// descriptor crosses the exec.
+#[derive(Default)]
+pub struct StreamHold {
+    reader: Notify,
+    reader_held: Notify,
+    writer: Notify,
+    writer_held: Notify,
+    /// What the reader had read past the last whole envelope when it stopped: the
+    /// start of the next one, which the successor's reader goes on from.
+    unread: std::sync::Mutex<Bytes>,
 }
 
 impl Out {
@@ -285,6 +302,39 @@ impl Out {
         false
     }
 
+    /// Hold a stream connection for a reload of the server: stop reading, send
+    /// `ConnectionError{reloading}`, write out what is queued and stop writing, the
+    /// socket left open. Answers what the reader had read of an envelope not yet
+    /// whole, for the successor to read on from; `None` if either side did not stop
+    /// in time (a stuck writer, or a WebSocket, which is never held).
+    pub async fn hold_for_reload(&self) -> Option<Bytes> {
+        if self.framing != Framing::Stream {
+            return None;
+        }
+        let hold = &self.hold;
+        hold.reader.notify_one();
+        if tokio::time::timeout(CLOSE_TIMEOUT, hold.reader_held.notified())
+            .await
+            .is_err()
+        {
+            return None;
+        }
+        let unread =
+            std::mem::take(&mut *hold.unread.lock().unwrap_or_else(|err| err.into_inner()));
+        self.send(
+            Msg::ConnectionError(connection_error(
+                codes::RELOADING,
+                "the server is reloading: say Hello again on this connection",
+            )),
+            Lane::Interactive,
+        );
+        hold.writer.notify_one();
+        tokio::time::timeout(CLOSE_TIMEOUT, hold.writer_held.notified())
+            .await
+            .ok()
+            .map(|()| unread)
+    }
+
     /// Close at once with a WebSocket close code.
     pub fn close(&self, code: u16, reason: &'static str) {
         self.closing.store(true, Ordering::Relaxed);
@@ -418,6 +468,7 @@ pub(super) fn out(
             queued_bytes: Arc::new(AtomicUsize::new(0)),
             bulk_queued: Arc::new(AtomicUsize::new(0)),
             bulk_bytes: Arc::new(AtomicUsize::new(0)),
+            hold: Arc::default(),
         },
         outbox,
         closing,
@@ -454,15 +505,28 @@ fn accept_hello(
                 format!("{:?} is not a method name", spec.method),
             ));
         }
-        if names::is_reserved(&spec.method) {
-            return Err(connection_error(
-                codes::RESERVED,
-                format!(
-                    "{} is in the namespace {} of tilrd",
-                    spec.method,
-                    names::namespace(&spec.method)
-                ),
-            ));
+        match broker.namespace_rule(&spec.method) {
+            NamespaceRule::Core => {
+                return Err(connection_error(
+                    codes::RESERVED,
+                    format!(
+                        "{} is in the namespace {} of tilrd",
+                        spec.method,
+                        names::namespace(&spec.method)
+                    ),
+                ));
+            }
+            NamespaceRule::Held(holder) if holder != principal.identity.to_string() => {
+                return Err(connection_error(
+                    codes::RESERVED,
+                    format!(
+                        "{} is in the namespace {}, which only {holder} provides",
+                        spec.method,
+                        names::namespace(&spec.method)
+                    ),
+                ));
+            }
+            NamespaceRule::Held(_) | NamespaceRule::Open => {}
         }
         broker
             .authorizer()
@@ -808,9 +872,53 @@ pub(super) fn spawn_stream(
     broker: BrokerHandle,
     id: ConnId,
     fd: OwnedFd,
-    seat: Seat,
+    mut seat: Seat,
     state: watch::Sender<ConnState>,
 ) {
+    let (peer, transport, resumed) = (seat.peer, seat.transport, seat.resumed);
+    let unread = std::mem::take(&mut seat.unread);
+    serve_stream(
+        broker,
+        id,
+        fd,
+        (peer, transport, resumed, unread),
+        Some(seat),
+        state,
+    );
+}
+
+/// Serve a stream socket of tilrd's own (`tilr.v1` forwarding): no seat, greeted
+/// as a connection on the Unix socket.
+pub(super) fn spawn_in_process(
+    broker: BrokerHandle,
+    id: ConnId,
+    fd: OwnedFd,
+    state: watch::Sender<ConnState>,
+) {
+    let how = (
+        Peer::Unix { pid: None },
+        Transport::UnixSocket,
+        false,
+        Bytes::new(),
+    );
+    serve_stream(broker, id, fd, how, None, state);
+}
+
+fn serve_stream(
+    broker: BrokerHandle,
+    id: ConnId,
+    fd: OwnedFd,
+    (peer, transport, resumed, unread): (Peer, Transport, bool, Bytes),
+    seat: Option<Seat>,
+    state: watch::Sender<ConnState>,
+) {
+    // A test holds the reader here once it has read part of an envelope
+    // (`bus-partial-read:<instance>`), so that a reload finds it so.
+    #[cfg(feature = "failpoints")]
+    let mut partial_point = match seat.as_ref().map(|seat| &seat.identity) {
+        Some(super::identity::Identity::Instance(name)) => Some(format!("bus-partial-read:{name}")),
+        _ => None,
+    };
     tokio::spawn(async move {
         let stream = std::os::unix::net::UnixStream::from(fd);
         let stream = match stream
@@ -829,10 +937,24 @@ pub(super) fn spawn_stream(
         let mut outbox = WriterQueue::new(outbox, &out);
         let drained = Arc::clone(&out.drained);
         let written = Written::new(&out, &broker);
+        let hold = Arc::clone(&out.hold);
+        let writer_hold = Arc::clone(&hold);
         let mut write = tokio::spawn(async move {
             loop {
                 let outgoing = tokio::select! {
                     biased;
+                    () = writer_hold.writer.notified() => {
+                        while let Some(Outgoing { packet, .. }) = outbox.try_recv() {
+                            if writer.write_all(&packet).await.is_err() {
+                                break;
+                            }
+                        }
+                        let _ = writer.flush().await;
+                        // Held for the exec: the socket stays open, unread and unwritten.
+                        writer_hold.writer_held.notify_one();
+                        std::future::pending::<()>().await;
+                        unreachable!()
+                    }
                     how = closing.recv() => {
                         if matches!(how, Some(Closing::Flush)) {
                             while let Some(Outgoing { packet, .. }) = outbox.try_recv() {
@@ -858,18 +980,37 @@ pub(super) fn spawn_stream(
             }
             let _ = writer.shutdown().await;
         });
-        let peer = seat.peer;
-        let transport = seat.transport;
-        let mut seat = Some(seat);
+        let mut seat = seat;
         let mut greeted = false;
         let mut buf = BytesMut::with_capacity(64 << 10);
+        // Read by the previous image, ahead of what is still in the socket.
+        buf.extend_from_slice(&unread);
         let why = loop {
             let envelope = match codec::decode_stream(&mut buf) {
                 Ok(Some(envelope)) => envelope,
                 Ok(None) => {
+                    #[cfg(feature = "failpoints")]
+                    if !buf.is_empty()
+                        && let Some(point) =
+                            partial_point.take_if(|point| crate::fail::armed(point))
+                    {
+                        crate::fail::point_async(point).await;
+                    }
                     let read = tokio::select! {
                         biased;
                         _ = &mut write => break "closed by the broker".to_owned(),
+                        () = hold.reader.notified() => {
+                            // Held for the exec: nothing more is read here. What
+                            // was read of the next envelope goes to the successor,
+                            // which reads on from it.
+                            *hold
+                                .unread
+                                .lock()
+                                .unwrap_or_else(|err| err.into_inner()) = buf.split().freeze();
+                            hold.reader_held.notify_one();
+                            std::future::pending::<()>().await;
+                            unreachable!()
+                        }
                         read = reader.read_buf(&mut buf) => read,
                     };
                     match read {
@@ -883,6 +1024,10 @@ pub(super) fn spawn_stream(
             };
             if greeted {
                 broker.on_envelope(id, envelope);
+            } else if resumed && !matches!(envelope.msg, Some(Msg::Hello(_))) {
+                // A connection handed over by a reload: what the instance wrote before
+                // its new Hello answers what the previous image was told (D2).
+                continue;
             } else {
                 broker.ready().await;
                 greeted = greet(

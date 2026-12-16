@@ -24,8 +24,10 @@ below check the latency threshold and the distinction between lag and silence.
 
 import time
 import urllib.request
+from collections.abc import Callable
 
 from tt import T, Counter, case
+from tt.proxy import Proxy
 
 NETEM = "delay 500ms 200ms distribution normal loss 30%"
 WINDOW_S = 60
@@ -153,9 +155,11 @@ def fixed_network_delay_moves_echo_p90_across_five_seconds(t: T):
     t.eq(server_drops(server), 0, "the server never drops the delayed client")
 
 
-@case(fixture="server_state", spec=["client-liveness/a-lagging-client-skips-to-the-latest-screen"])
-def a_session_through_a_lossy_slow_proxy_keeps_moving_without_a_disconnect(t: T):
-    """UC-043: report 300-700 ms per chunk and 30% retransmission stalls, then verify recovery."""
+def proxy_session(t: T, degrade: Callable[[Proxy], None]) -> dict[str, float]:
+    """Run a session through a proxy that degrade() shapes for 30 s, then heal it and verify recovery.
+
+    Returns the metrics the degraded window produced (each is also recorded on t).
+    """
     server = t.server(state=t.root / "state")
     proxy = t.proxy(server.port)
     observer = t.driver("observer")
@@ -168,7 +172,7 @@ def a_session_through_a_lossy_slow_proxy_keeps_moving_without_a_disconnect(t: T)
     typing = client.shell_pane(100, 10)
     client.line(typing, "cat >/dev/null")
     client.cmd("keepalive", interval_ms=2000, timeout_ms=15_000, auto_reconnect=True, attempt_timeout_ms=10_000)
-    proxy.set(delay_ms=300, jitter_ms=400, loss_pct=30, loss_stall_ms=200)
+    degrade(proxy)
     since = client.mark()
     client.latency(reset=True)
     start = time.monotonic()
@@ -181,53 +185,42 @@ def a_session_through_a_lossy_slow_proxy_keeps_moving_without_a_disconnect(t: T)
             last_tick, last_move = now_tick, now
         longest_stall = max(longest_stall, now - last_move)
     lat = client.latency()
-    record_connection_metrics(t, server, client, since)
-    t.metric("frames_skipped", frames_skipped(server))
-    t.metric("longest_screen_stall_ms", round(longest_stall * 1000))
+    metrics = {}
+
+    def metric(name: str, value: float):
+        metrics[name] = value
+        t.metric(name, value)
+
+    metrics["server_drops"], metrics["disconnects"] = record_connection_metrics(t, server, client, since)
+    metric("frames_skipped", frames_skipped(server))
+    metric("longest_screen_stall_ms", round(longest_stall * 1000))
     for k in ("count", "p50_ms", "p90_ms", "max_ms"):
-        t.metric(f"input_latency_{k}", lat[k])
-    # The proxy's random retransmission stalls grow exponentially. They impose no
-    # five-second echo or ten-second screen bound, nor a guarantee against silence
-    # timeouts. The fixed-delay case tests the threshold with complete samples.
+        metric(f"input_latency_{k}", lat[k])
     proxy.set(delay_ms=0, jitter_ms=0, loss_pct=0)
     counter.check_screen(client)
     t.eq(observer.viewers(pane), 1, "one viewer")
     counter.check_log()
     client.interrupt(typing)
     t.eq(client.run(typing, "echo typed-after"), 0, "input works after the proxy heals")
+    return metrics
+
+
+@case(fixture="server_state", spec=["client-liveness/a-lagging-client-skips-to-the-latest-screen"])
+def a_session_through_a_lossy_slow_proxy_keeps_moving_without_a_disconnect(t: T):
+    """UC-043: report 300-700 ms per chunk and 30% retransmission stalls, then verify recovery."""
+    # The proxy's random retransmission stalls grow exponentially. They impose no
+    # five-second echo or ten-second screen bound, nor a guarantee against silence
+    # timeouts. The fixed-delay case tests the threshold with complete samples.
+    proxy_session(t, lambda proxy: proxy.set(delay_ms=300, jitter_ms=400, loss_pct=30, loss_stall_ms=200))
 
 
 @case(fixture="server_state", spec=["itest-echo-delay/controlled-input-echo-threshold-check"])
 def fixed_delay_does_not_fail_the_lossy_proxy_recovery_case(t: T):
     """UC-043: a known six-second echo must not invalidate transport recovery."""
-    make_proxy = t.proxy
-    record_metric = t.metric
-    metrics = {}
-
-    def metric(name, value):
-        metrics[name] = value
-        record_metric(name, value)
-
-    def controlled_proxy(port):
-        proxy = make_proxy(port)
-        set_knobs = proxy.set
-
-        def controlled_set(**knobs):
-            if knobs.get("loss_pct"):
-                knobs = dict(delay_ms=3000, jitter_ms=0, loss_pct=0)
-            set_knobs(**knobs)
-
-        proxy.set = controlled_set
-        return proxy
-
-    t.proxy, t.metric = controlled_proxy, metric
-    try:
-        a_session_through_a_lossy_slow_proxy_keeps_moving_without_a_disconnect(t)
-        t.ok(metrics["input_latency_p90_ms"] > 5000, "the injected delay crosses the old limit")
-        t.eq(metrics["disconnects"], 0, "fixed delay alone does not disconnect")
-        t.eq(metrics["server_drops"], 0, "fixed delay alone does not cause server timeouts")
-    finally:
-        t.proxy, t.metric = make_proxy, record_metric
+    metrics = proxy_session(t, lambda proxy: proxy.set(delay_ms=3000, jitter_ms=0, loss_pct=0))
+    t.ok(metrics["input_latency_p90_ms"] > 5000, "the injected delay crosses the old limit")
+    t.eq(metrics["disconnects"], 0, "fixed delay alone does not disconnect")
+    t.eq(metrics["server_drops"], 0, "fixed delay alone does not cause server timeouts")
 
 
 @case(fixture="server_state", spec=["client-liveness/a-silent-client-is-dropped"])

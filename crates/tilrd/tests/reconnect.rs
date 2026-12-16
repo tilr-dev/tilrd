@@ -4,6 +4,57 @@ mod common;
 
 use common::*;
 
+#[test]
+#[should_panic(
+    expected = "ps for PID 42 failed (exit status: 1): stdout=\"\", stderr=\"Operation not permitted\""
+)]
+fn process_alive_reports_ps_failure() {
+    let output = Command::new("sh")
+        .args(["-c", "echo 'Operation not permitted' >&2; exit 1"])
+        .output()
+        .unwrap();
+    process_alive_from_ps(42, Ok(output));
+}
+
+#[test]
+#[should_panic(
+    expected = "ps for PID 42 failed (exit status: 0): stdout=\"\", stderr=\"Failure calling sysctl"
+)]
+fn process_alive_reports_ps_stderr_on_success() {
+    let output = Command::new("sh")
+        .args(["-c", "echo 'Failure calling sysctl' >&2; exit 0"])
+        .output()
+        .unwrap();
+    process_alive_from_ps(42, Ok(output));
+}
+
+#[test]
+#[should_panic(expected = "ps for PID 42 failed (exit status: 2)")]
+fn process_alive_reports_unexpected_ps_status() {
+    let output = Command::new("sh").args(["-c", "exit 2"]).output().unwrap();
+    process_alive_from_ps(42, Ok(output));
+}
+
+#[test]
+#[should_panic(expected = "could not run ps for PID 42: Operation not permitted")]
+fn process_alive_reports_ps_spawn_failure() {
+    let error = std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "Operation not permitted",
+    );
+    process_alive_from_ps(42, Err(error));
+}
+
+#[test]
+fn process_alive_checks_running_and_reaped_processes() {
+    assert!(process_alive(std::process::id()));
+
+    let mut child = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+    let pid = child.id();
+    assert!(child.wait().unwrap().success());
+    assert!(!process_alive(pid));
+}
+
 /// Walk each reconnect boundary under explicit controller release. The FIFO
 /// makes output happen only after Unsubscribe has been acknowledged. The ready
 /// marker has no trailing bytes that could produce another frame after it is seen.
@@ -382,101 +433,6 @@ async fn a_client_that_vanishes_without_closing_is_dropped() {
     returns.subscribe(pane_id).await;
     assert_eq!(returns.run(pane_id, "true").await, 0);
     eventually_viewers(&mut returns, 2).await;
-}
-
-/// `deaf` never reads, but from the moment it subscribes it sends, so that
-/// the server judges it by its pongs and not by its silence. `stays` is read
-/// all the while, so that no stall of `deaf`'s setup (here or in the server,
-/// which `hold` may stretch past the timeout) leaves it unanswering. `hold`
-/// runs beside them and ends the delay. Without a `hold` the drop must be
-/// the pong judgement and `deaf` must be seen subscribed; with one the
-/// supervisor may log the connection as gone instead (see below).
-async fn a_deaf_client_is_dropped_and_the_listening_one_stays<F: Future<Output = ()>>(
-    server: Server,
-    held: bool,
-    hold: impl FnOnce(PaneId) -> F,
-) {
-    let mut stays = Client::connect(&server).await;
-    let pane_id = stays.open_pane().await;
-    let hold = hold(pane_id);
-
-    // The way from the server to `deaf` is cut: it reads nothing, so it
-    // answers no ping, but what it sends (its own pings) still arrives.
-    let talking = async {
-        let mut deaf = Client::connect(&server).await;
-        deaf.subscribe(pane_id).await;
-        for nonce in 0..u64::MAX {
-            let ping = ClientMessage::from(Msg::Ping(Ping { nonce }));
-            let _ = deaf
-                .ws
-                .send(Message::Binary(tilr_proto::encode(&ping)))
-                .await;
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    };
-    let listening = async {
-        if !held {
-            stays
-                .wait_for(|msg| match msg {
-                    server_message::Msg::PaneList(list) if list.request_id == 0 => {
-                        (list.panes[0].viewers == 2).then_some(())
-                    }
-                    _ => None,
-                })
-                .await;
-        }
-        stays.wait_for(|_| None::<()>).await
-    };
-    let dropped = async {
-        // The reader task of `deaf` judges NoPong and sends ClientGone, but
-        // a supervisor held in Subscribe (supervisor.rs, the
-        // reconnect-subscribe point) handles events in order: once released
-        // it sends `deaf` its frame, finds the connection closed and drops
-        // the client as "disconnected" (drop_stuck, supervisor.rs: tx.closed)
-        // before it reads that ClientGone, which then finds no client.
-        tokio::join!(
-            hold,
-            server.wait_log("the deaf client dropped", |log| log.iter().any(|line| {
-                line.contains("client stopped answering pings")
-                    || (held && line.contains("client disconnected client=2"))
-            }))
-        );
-    };
-    tokio::select! {
-        () = talking => unreachable!(),
-        _ = listening => unreachable!(),
-        () = dropped => {}
-    }
-    assert!(!server.logged("client went silent"));
-    assert_eq!(stays.run(pane_id, "true").await, 0);
-    assert_eq!(stays.list_panes().await[0].viewers, 1);
-}
-
-#[tokio::test]
-async fn a_client_that_still_sends_but_no_longer_hears_the_server_is_dropped() {
-    let server = Server::start(&["--client-timeout", "1"]);
-    a_deaf_client_is_dropped_and_the_listening_one_stays(server, false, |_| std::future::ready(()))
-        .await;
-}
-
-/// The server takes longer than the timeout over `deaf`'s Subscribe. Neither
-/// client may be taken for silent meanwhile: `stays` is read, `deaf` sends.
-#[cfg(feature = "failpoints")]
-#[tokio::test]
-async fn a_slow_subscribe_does_not_make_the_clients_silent() {
-    let server = Server::start(&["--client-timeout", "1"]);
-    let controller = PauseController::bind(&server.dir);
-    let points = server.dir.join("failpoints");
-    let hold = |pane_id: PaneId| {
-        let name = format!("reconnect-subscribe:{pane_id}");
-        std::fs::write(points, format!("{name}=pause")).unwrap();
-        async move {
-            let hit = controller.wait(&name).await;
-            tokio::time::sleep(Duration::from_millis(2500)).await;
-            hit.release().await;
-        }
-    };
-    a_deaf_client_is_dropped_and_the_listening_one_stays(server, true, hold).await;
 }
 
 #[tokio::test]
