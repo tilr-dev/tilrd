@@ -2013,6 +2013,26 @@ fn deploy_refuses_a_damaged_archive_before_sending_it() {
 }
 
 #[test]
+fn deploy_reports_missing_local_tilrd_for_release_fetch() {
+    let mut machine = Machine::new();
+    std::fs::remove_file(machine.install_copy()).unwrap();
+    let bin = deploy_ssh(&machine, deploy_uname());
+    let output = machine
+        .command(&["deploy", "user@host"])
+        .env("PATH", bin)
+        .env_remove("TILRD")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let err = String::from_utf8_lossy(&output.stderr);
+    let expected = format!(
+        "no local tilrd to fetch the release with: none next to {}, none on PATH, and $TILRD is not set",
+        machine.tilr.canonicalize().unwrap().display()
+    );
+    assert!(err.contains(&expected), "{err}");
+}
+
+#[test]
 fn deploy_finds_tilrd_on_path_or_in_the_environment() {
     for on_path in [true, false] {
         let mut machine = Machine::new();
