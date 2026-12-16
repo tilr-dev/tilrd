@@ -23,6 +23,7 @@ not (
   | test(=a_cloudflared_that_exits_is_reported_and_started_again)
   | test(=a_client_answering_only_the_latest_ping_gets_the_whole_file)
   | test(=output_printed_during_a_reload_is_not_lost)
+  | test(=a_pre_bus_server_refuses_the_bus_build_and_keeps_its_clients_and_panes)
   | test(=update_requires_authentic_metadata_before_downloading)
   | test(=a_cloudflared_left_by_a_killed_server_is_stopped)
   | test(=signals_during_restoration_wait_for_the_queued_reload)

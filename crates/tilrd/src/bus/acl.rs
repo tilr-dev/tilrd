@@ -77,6 +77,7 @@ use super::authz::{Authorizer, AuthzConfig, AuthzRequest, Denied, ForCall, Hello
 use super::broker::{BrokerHandle, ConnId};
 use super::core::{Core, Registry};
 use super::identity::{CallCtx, Identity, Principal, Rights, Transport};
+use super::state::Revoked;
 use super::streams::NativeMethod;
 
 /// The root key's file in the state directory.
@@ -915,19 +916,19 @@ struct InstanceSeat {
     family: String,
 }
 
-#[derive(Default)]
-struct Revoked {
-    /// Revocation id → Unix ms until which it is kept: it ends every token it is
-    /// one of the [`Parsed::ending_ids`] of.
-    ids: HashMap<String, u64>,
-    /// The authority revocation ids of renewed tokens → Unix ms until which each is
-    /// kept: it ends that token (and those attenuated from it) only, not its family
-    /// or the tokens its holder minted.
-    renewed: HashMap<String, u64>,
-    /// The file could not be read: every token is refused, and the file is never
-    /// written (so it stays broken, and refused, after a restart) until the
-    /// operator fixes or removes it.
-    broken: Option<String>,
+/// Exclude concurrent renewals and revocations through the final exec.
+pub(crate) fn with_snapshot<T>(
+    broker: &BrokerHandle,
+    hand_over: impl FnOnce(tilr_proto::BusState) -> T,
+) -> T {
+    let acl = acl_of(broker).expect("the supervisor uses the bus ACL");
+    acl.store.with_snapshot(hand_over)
+}
+
+/// Called before the broker accepts connections or starts its sweeper.
+pub(crate) fn restore(broker: &BrokerHandle, snapshot: tilr_proto::BusState) {
+    let acl = acl_of(broker).expect("the supervisor uses the bus ACL");
+    lock(&acl.store.revoked).restore(snapshot, acl.now_ms());
 }
 
 /// The revocation set and `<state dir>/bus-revoked`.
@@ -941,6 +942,11 @@ struct Store {
 }
 
 impl Store {
+    fn with_snapshot<T>(&self, hand_over: impl FnOnce(tilr_proto::BusState) -> T) -> T {
+        let revoked = lock(&self.revoked);
+        hand_over(revoked.snapshot())
+    }
+
     /// Write the set as it is now. Never while the file is broken.
     fn persist(&self) -> Result<(), String> {
         let Some(dir) = &self.dir else {
@@ -2791,6 +2797,19 @@ mod tests {
 
     fn now() -> u64 {
         NOW.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn reload_excludes_changes_until_a_failed_handover_returns() {
+        let fixture = fixture("reload");
+        let store = &fixture.acl.store;
+        store.with_snapshot(|_| {
+            assert!(matches!(
+                store.revoked.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+        });
+        assert!(store.revoked.try_lock().is_ok());
     }
 
     struct Fixture {

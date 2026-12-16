@@ -4,6 +4,32 @@ mod common;
 
 use common::*;
 
+#[test]
+fn missing_clipboard_tools_report_why_the_shim_cannot_serve_the_request() {
+    use std::os::unix::process::CommandExt;
+
+    let dir = bus_rights::Scratch(Server::scratch_dir());
+    let unsupported = "not served by the tilr clipboard";
+    for (tool, args, reason) in [
+        ("wl-copy", &["--clear"][..], unsupported),
+        ("xclip", &["-selection", "primary", "-i"], unsupported),
+        ("wl-paste", &[], "the tilr clipboard is empty"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_tilrd"))
+            .arg0(tool)
+            .args(args)
+            .env("PATH", &dir.0)
+            .env("TILR_CLIPBOARD_DIR", &dir.0)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            format!("{tool}: {reason} and no other {tool} is installed\n")
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_pasted_image_reaches_a_program_that_reads_the_clipboard() {
     let server = Server::start(&[]);

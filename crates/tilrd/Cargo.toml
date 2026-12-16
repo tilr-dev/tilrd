@@ -21,7 +21,7 @@ failpoints = ["tilrd-common/failpoints", "tilr-panes?/failpoints"]
 
 [dependencies]
 tilr-websocket.workspace = true
-tilr-proto.workspace = true
+tilr-proto = { workspace = true, features = ["internal"] }
 # `attenuate`: `Credential::attenuate`, which the bus tests use.
 tilr-bus = { path = "../tilr-bus", features = ["attenuate"] }
 tilr-screen.workspace = true

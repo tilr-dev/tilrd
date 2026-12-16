@@ -36,7 +36,7 @@ Each executable SHALL carry a version `<package>-<commit>`: `<package>` is `TILR
 
 ### Requirement: Linux binaries are built in a Debian 12 container
 **ID**: release-process-linux-binaries-are-built-in-a-debian-12-container
-`scripts/linux-build.sh` SHALL run `cargo build --release -p tilrd -p tilr` (no `failpoints`) through `scripts/linux.sh` in the image of `scripts/linux.Dockerfile` (`rust:1.99-bookworm` pinned by digest: glibc 2.36, `protobuf-compiler`, Zig 0.15.2 from `scripts/install-tools.sh`) for the architecture `TILR_LINUX_PLATFORM` names (default the host's), passing `TILR_BUILD_VERSION` and `TILR_BUILD_COMMIT` in, and copy the results to `dist/linux-<arch>/tilrd` and `dist/linux-<arch>/tilr`.
+`scripts/linux-build.sh` SHALL run `cargo build --release -p tilrd -p tilr` (no `failpoints`) via `scripts/linux.sh` in the image from `scripts/linux.Dockerfile` (`rust:1.99-bookworm` pinned by digest: glibc 2.36, `protobuf-compiler`, Zig 0.15.2 and cargo-nextest 0.9.149 from `scripts/install-tools.sh`) for `TILR_LINUX_PLATFORM` (default: host architecture), passing `TILR_BUILD_VERSION` and `TILR_BUILD_COMMIT`, and copy them to `dist/linux-<arch>/tilrd` and `dist/linux-<arch>/tilr`.
 
 **Verified by**: `release::the_linux_build_runs_in_the_pinned_debian_12_image` (static: `scripts/linux.Dockerfile` and `scripts/linux-build.sh`).
 
@@ -486,7 +486,7 @@ them or they do not exist.
 **Verified by**: `release::the_linux_dev_container_builds_with_line_tables_only_debuginfo` (static: `scripts/linux.sh`).
 
 #### Scenario: Tests in the container
-- **WHEN** `scripts/linux.sh` runs `cargo test` or `cargo build` in the dev profile
+- **WHEN** `scripts/linux.sh` runs its default command (`cargo nextest run --workspace --features tilrd/failpoints --locked`) or runs `cargo build` in the dev profile
 - **THEN** cargo in the container sees `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and builds `target/debug/tilrd` with line tables only, not full debuginfo
 
 #### Scenario: Override from the host
@@ -803,25 +803,6 @@ CI SHALL run on `main` every night and on a manual run with the full tier and SH
 #### Scenario: The nightly run
 - **WHEN** the schedule fires
 - **THEN** CI runs on `main` with every test on Linux and macOS 15 and the itests job
-
-### Requirement: Direct terminal screen erase
-**ID**: release-process-direct-terminal-screen-erase
-
-The screen backend SHALL expose an erase operation that clears the active screen, moves the cursor to absolute cell (0,0), and optionally removes its scrollback. It SHALL call the native terminal API without feeding bytes through the program parser or writing to the PTY. It SHALL preserve terminal modes, scrolling margins, current rendition and incomplete program sequences.
-
-#### Scenario: Erase between program sequence chunks
-- **WHEN** erase is called between fixed chunks of CSI, OSC or DCS output
-- **THEN** the remaining chunk completes the original command and the next printable character has the intended rendition without literal command fragments
-- **AND** no PTY bytes are emitted by erase
-
-#### Scenario: Origin mode and scrolling region
-- **WHEN** erase is called with origin mode and nondefault scrolling margins
-- **THEN** the next printable character starts at absolute (0,0)
-- **AND** subsequent program cursor addressing and scrolling still use the original mode and margins
-
-#### Scenario: History policy
-- **WHEN** erase is called with history deletion disabled or enabled
-- **THEN** existing scrollback is respectively preserved or removed, and all active screen cells are erased
 
 ### Requirement: Linux image build progress is visible
 **ID**: release-process-linux-image-build-progress-is-visible
