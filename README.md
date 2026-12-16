@@ -344,7 +344,7 @@ cannot listen there.
 | `--no-auth` | | Do not ask clients for the [access token](#who-may-connect) |
 | `--cloudflared PATH` | `cloudflared` | The `cloudflared` to run for a [tunnel](#tilr-cloud) (also `TILR_CLOUDFLARED`) |
 | `--no-clipboard` | | Turn the [shared clipboard](#pasting-images-the-shared-clipboard) off |
-| `--clipboard-max SIZE` | `20MB` | Largest clipboard upload (`512K`, `20MB`, `1G`) |
+| `--clipboard-max SIZE` | `64MB` | Largest clipboard copy or upload (`512K`, `64MB`, `1G`), overrides `[clipboard] max_bytes` |
 | `--clipboard-ttl SECS` | `300` | How long uploaded content stays; `0` = until replaced |
 | `--client-timeout SECS` | `30` | Drop a client that stays silent, or does not answer the server's pings, this long; `0` = never |
 | `--socks` | the configuration file's `socks`, else off | Serve the [SOCKS proxy](#socks-proxy) on the same port |
@@ -457,6 +457,11 @@ profiles_dir = "~/.config/tilr/profiles"
 # files and directories"). false: only a warning in the log; a foreign owner, a
 # link and the modes of the secret files (0600) are refused anyway. Default true.
 strict_modes = true
+
+# Shared clipboard limit for copies and uploads, in bytes or as a size
+# in powers of 1024. Default 64MB (67108864 bytes). --clipboard-max wins.
+[clipboard]
+max_bytes = "64MB"
 
 # The files protocol.
 [files]
@@ -896,13 +901,22 @@ computer, as it does over ssh in a terminal that takes OSC 52, and as in tmux.
 
 Rules:
 
+- After publishing a copy, the shim sends the server a `clipboard-write` request with
+  the file's inode (`copy_id`), MIME type (`mime`) and hex SHA-256 digest of the bytes
+  (`sha256`). The server forwards the stored copy only if all three match. This keeps
+  a delayed request from sending another pane's copy when the inode is reused.
+  An older shim that omits the digest gets an explicit error. The copy stays in the
+  shared clipboard and no client receives it. Use the shims from the updated server.
 - A copy nobody takes (no client that takes copies watches the pane) stays only in the
   server's clipboard: it is not handed to a real `xclip` / `wl-copy`, and a client that
   attaches later is not sent it. The shim exits 0 either way.
-- A copy over `--clipboard-max` is refused: the shim exits 1 with `too large: …, the
-  clipboard takes at most …` and the clipboard keeps what it held; an OSC 52 copy over it
-  is dropped, with `clipboard: a copy over the limit was dropped` in the log. The panes
-  have the limit in `TILR_CLIPBOARD_MAX` (bytes).
+- The copy limit was `20MB` and now defaults to `64MB`. Set `max_bytes` under
+  `[clipboard]` in the [configuration file](#the-configuration-file) or override it
+  with `--clipboard-max`. Above the limit the shim exits 1 with
+  `too large: …, the clipboard takes at most …` and the clipboard keeps what it held.
+  The server drops oversized OSC 52 copies and logs
+  `clipboard: a copy over the limit was dropped`. Panes get the limit in bytes in
+  `TILR_CLIPBOARD_MAX`.
 - A newer copy ends one still being sent to a client: a program copying in a loop holds one
   copy per client in the server, the last.
 - OSC 52 reads (`?`) are never answered: a program in a pane cannot read the user's
@@ -1355,8 +1369,8 @@ the subscribers that may access the pane as its creator made it; `clipboard.get`
 `transfer_id` streams the content until a newer copy replaces it, then answers `not_found`.
 An OSC 52 copy is the pane provider's to hand over: it offers it to the clipboard with
 `clipboard.offer`, naming the pane's creator, and the server keeps it and tells it as above
-only with the clipboard on and within `--clipboard-max` (over it: `bad_request` and the log
-line of a copy over the limit). A copy from `xclip`/`wl-copy` comes to the server directly,
+only with the clipboard on and within the configured limit. An oversized offer returns
+`bad_request` and logs the dropped copy. A copy from `xclip`/`wl-copy` goes to the server,
 which takes the pane's creator from `pane.list` (asked then, within 2 s, for a pane it has
 not listed yet; a pane the pane provider does not list is refused).
 

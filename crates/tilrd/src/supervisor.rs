@@ -1797,7 +1797,7 @@ impl Supervisor {
             // a frame, rather than left waiting for it.
             Event::Exec(exec::Output::Stuck { client }) => self.drop_stuck(client),
             Event::Host { request, reply } if request.name == host::CLIPBOARD_WRITE => {
-                self.on_shim_copy(&request.pane_id, request.copy_id, reply);
+                self.on_shim_copy(request, reply);
             }
             Event::Host { request, reply } => {
                 let _ = reply.send(self.on_host_event(request));
@@ -2498,22 +2498,37 @@ impl Supervisor {
     /// pane the holder does not have is refused as before.
     fn on_shim_copy(
         &mut self,
-        named: &str,
-        copy_id: Option<u64>,
+        request: host::Request,
         reply: tokio::sync::oneshot::Sender<Result<usize, String>>,
     ) {
         if self.clipboard.is_none() {
             let _ = reply.send(Err("the clipboard is turned off on this server".into()));
             return;
         }
+        let named = &request.pane_id;
         let no_such_pane = format!("no such pane: {named}");
         let Ok(pane_id) = named.parse::<PaneId>() else {
             let _ = reply.send(Err(no_such_pane));
             return;
         };
-        let Some(copy_id) = copy_id else {
+        let Some(inode) = request.copy_id else {
             let _ = reply.send(Err("clipboard-write needs the copy_id of the copy".into()));
             return;
+        };
+        let Some(sha256) = request.sha256.filter(|hash| !hash.is_empty()) else {
+            let _ = reply.send(Err(
+                "clipboard-write requires a SHA-256 digest (sha256)".into()
+            ));
+            return;
+        };
+        let Some(mime) = request.mime else {
+            let _ = reply.send(Err("clipboard-write requires a MIME type (mime)".into()));
+            return;
+        };
+        let copy_id = clipboard::CopyId {
+            inode,
+            mime,
+            sha256,
         };
         if let Some(creator) = self.forwarding.known.get(&pane_id).cloned() {
             let _ = reply.send(self.shim_copy(pane_id, creator, copy_id));
@@ -2544,12 +2559,12 @@ impl Supervisor {
         &mut self,
         pane_id: PaneId,
         creator: String,
-        copy_id: u64,
+        copy_id: clipboard::CopyId,
     ) -> Result<usize, String> {
         let Some(clipboard) = &self.clipboard else {
             return Err("the clipboard is turned off on this server".into());
         };
-        let Some(content) = clipboard.take_copied(copy_id)? else {
+        let Some(content) = clipboard.take_copied(&copy_id)? else {
             // Replaced (or expired) before the server heard of it: what
             // replaced it goes its own way.
             return Ok(0);

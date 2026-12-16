@@ -13,7 +13,7 @@
 //! that pane that announced "host-events" in its `Hello`, then answers `{"ok": true, "clients": 2}`, or `{"ok": false,
 //! "error": "no tilr client attached"}` when nobody would hear it.
 //!
-//! `{"name": "clipboard-write", "pane_id": "6f1c…", "copy_id": 1234}` is the
+//! A `clipboard-write` with pane_id, copy_id, mime and sha256 is the
 //! server's `xclip` or `wl-copy` saying it has put a copy in the clipboard's
 //! store (see [`crate::clipboard`]): the server sends it to the clients
 //! watching the pane as `ClipboardWrite` and answers `{"ok": true, "clients":
@@ -68,10 +68,14 @@ pub struct Request {
     pub path: String,
     #[serde(default)]
     pub args: Vec<String>,
-    /// For [`CLIPBOARD_WRITE`]: the store's id of the copy (see
-    /// [`clipboard::Store::publish`]), so that nothing else is sent for it.
+    /// For [`CLIPBOARD_WRITE`]: the inode, MIME type and SHA-256 of the bytes.
+    /// The file system can reuse an inode after a replacement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 fn open() -> String {
@@ -381,6 +385,8 @@ pub fn run(command: Command) -> ExitCode {
         path,
         args,
         copy_id: None,
+        mime: None,
+        sha256: None,
     };
     match ask(Path::new(&sock), &request) {
         Ok(Reply { ok: true, .. }) => ExitCode::SUCCESS,
