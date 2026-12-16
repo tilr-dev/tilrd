@@ -178,7 +178,7 @@ impl Store {
     }
 }
 
-/// `--clipboard-max` as the server put it in this process's environment;
+/// The effective clipboard limit set by the server in this process's environment;
 /// `None` when the clipboard is off.
 pub fn max_from_env() -> Option<u64> {
     std::env::var(MAX_ENV).ok()?.parse().ok()
