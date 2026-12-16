@@ -318,7 +318,6 @@ Cloud repository.
 | A push to `release/X.Y` without a release tags the next candidate `vX.Y.Z-rc.N` (patch after a stable release, rc after the highest one, the same tag on a re-run) and refuses a branch not named `release/X.Y` | `release::releases_run_only_on_release_branches` |
 | A release candidate is built, checked and attached like a release, with the tag's version in the binaries, and publishes only to the CDN beta channel | `a_release_candidate_is_built_like_a_release_and_publishes_to_beta` |
 | `release.sh` builds the version `TILR_BUILD_VERSION` names, when set, instead of the one in `Cargo.toml` | `a_release_is_named_after_the_build_version_when_given` |
-| The spec-change check compares `main` with GitHub's test merge through `spec_merge.py`, both shared scripts fetched from a fixed gitpm commit and checked against their digests | `the_spec_change_check_compares_main_with_the_test_merge` |
 | The CDN job runs after assets and uploads only built platforms | `the_cdn_job_runs_after_the_assets_and_uploads_only_what_was_built` |
 | The pinned macOS SDK is selected in clean worktrees and release workflows; the Zig installer checks it before downloading | `the_pinned_zig_selects_a_compatible_macos_sdk`, `the_macos_zig_installer_checks_its_sdk_before_download` |
 

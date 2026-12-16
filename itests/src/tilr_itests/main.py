@@ -46,7 +46,7 @@ NEXT_PACKAGE_VERSION = "0.1.1"
 SOURCE_IGNORE = ["*", "!Cargo.toml", "!Cargo.lock", "!crates/", "!tests/", "crates/*/target/", "!rustfmt.toml",
                  "!.rustfmt.toml", "!clippy.toml", "!scripts/", "!.github/workflows/ci.yml",
                  "!.github/workflows/release.yml", "!.github/workflows/release-upstream.yml",
-                 "!.github/workflows/spec-change.yml", "!.config/nextest.toml",
+                 "!.config/nextest.toml",
                  "!.cargo/config.toml", "!.gitignore",
                  "!AGENTS.md", "!README.md", "!USE_CASES.md", "!vendor/",
                  "!itests/src/tilr_itests/main.py"]
