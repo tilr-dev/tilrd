@@ -805,9 +805,11 @@ Rules:
   is in `HelloAck.clipboard_max_bytes`; a client should check before sending and tell the
   user.
 - Content expires after `--clipboard-ttl`.
-- While the clipboard is empty, the server's `xclip` and `wl-paste` hand over to the real
-  tools further down the `PATH`, if any. They also do for anything they do not serve: the
-  primary selection, `wl-paste --watch`, `wl-copy --clear`.
+- For reads from an empty clipboard and requests Tilr does not serve (the primary
+  selection, `wl-paste --watch`, `wl-copy --clear`), the shims try the next real tool
+  of the same name on `PATH`. If none is installed, an empty read reports
+  `the tilr clipboard is empty and no other <tool> is installed`. Unsupported requests
+  report `not served by the tilr clipboard and no other <tool> is installed`.
 
 Limits of this approach:
 
