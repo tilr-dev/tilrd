@@ -489,26 +489,35 @@ async fn launching_cloudflared_does_not_consume_the_wait_for_registration() {
 
     let (url, mut connections) = cloud().await;
     let server = linked_server(&url, &[]);
+    let (entered, _) = bus_services::fifo_held(&server.dir.join("started"));
     let (_, mut register) = activity_fifo(&server, "register");
     let mut control = connections.recv().await.unwrap();
     control.greet().await;
     control.send(tunnel("abc234.tilr.test")).await;
     control.tunnel_is("starting").await;
 
-    // Hold the launch notification, then registration. Each fits its own
-    // budget, but a single wait for both would expire.
-    let (launch, started) = oneshot::channel();
-    let mut up = std::pin::pin!(control.first_tunnel_up(started));
-    tokio::time::pause();
-    assert!(up.as_mut().now_or_never().is_none());
-    tokio::time::advance(TIMEOUT * 3 / 4).await;
-    launch.send(()).unwrap();
-    assert!(up.as_mut().now_or_never().is_none());
-    tokio::time::advance(TIMEOUT * 3 / 4).await;
-    assert!(up.as_mut().now_or_never().is_none());
-    tokio::time::resume();
+    tokio::time::timeout(TIMEOUT, entered)
+        .await
+        .expect("cloudflared did not enter the launcher")
+        .unwrap();
+
+    // Delay delivery of the launch marker, then hold registration. Check
+    // the deadline under virtual time while the script cannot report up.
+    {
+        let (launch, started) = oneshot::channel();
+        let mut up = std::pin::pin!(control.first_tunnel_up(started));
+        tokio::time::pause();
+        assert!(up.as_mut().now_or_never().is_none());
+        tokio::time::advance(TIMEOUT * 3 / 4).await;
+        launch.send(()).unwrap();
+        assert!(up.as_mut().now_or_never().is_none());
+        tokio::time::advance(TIMEOUT * 3 / 4).await;
+        assert!(up.as_mut().now_or_never().is_none());
+        tokio::time::resume();
+    }
+    // Real I/O gets the ordinary bound, independent of virtual time.
     release_activity_fifo(&mut register);
-    up.await;
+    control.tunnel_is("up").await;
 }
 
 #[tokio::test]
