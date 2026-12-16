@@ -9,16 +9,9 @@ case's own; it runs as a user made for the case, with a login's environment and
 ~/.local/bin on PATH.
 """
 
-import hashlib
-import os
-import tarfile
 from pathlib import Path
 
 from tt import USER_PATH, T, case, changes, snapshot
-
-
-def sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 @case(spec=[
@@ -43,16 +36,9 @@ def the_installer_puts_tilrd_and_tilr_in_local_bin_without_root(t: T):
     t.eq(r.code, 0, f"the installer's exit status:\n{r.text}")
     t.eq([cdn.path(archive) + ".sha256", cdn.path(archive)],
          [p for p in cdn.requests if p.startswith(f"/releases/{version}/")], "the archive and its checksum fetched")
-    with tarfile.open(archive) as tar:
-        released = {m.name: hashlib.sha256(tar.extractfile(m).read()).hexdigest() for m in tar.getmembers()}
+    t.installed_release(bin, archive, user)
     for name in ("tilrd", "tilr"):
-        path = bin / name
-        t.ok(path.is_file(), f"{path} is installed")
-        t.eq(sha256(path), released[name], f"{name} is the one in the release")
-        st = path.stat()
-        t.eq(oct(st.st_mode & 0o777), "0o755", f"{name} is executable")
-        t.eq(st.st_uid, user.uid, f"{name} belongs to the user")
-        t.has(user.run(str(path), "--version").out, version)
+        t.has(user.run(str(bin / name), "--version").out, version)
     t.has(r.err, f"downloading tilr {version}", f"installed tilrd and tilr {version} in {bin}")
     t.has(r.err, "open a shell: tilr", "start tilrd at boot: tilr service install", "tilr token", "tilr cloud login")
     t.lacks(r.text, "sudo", "not on your PATH")
@@ -64,9 +50,6 @@ def the_installer_puts_tilrd_and_tilr_in_local_bin_without_root(t: T):
 
     # The installed tilr starts the installed tilrd, as the user.
     t.eq(user.run(str(bin / "tilr"), "new", "-d").code, 0, "tilr new -d")
-    daemons = t.tilrd_daemons()
-    t.eq(len(daemons), 1, "one tilrd")
-    t.has(daemons[0].cmdline, str(bin / "tilrd"))
-    t.eq(os.stat(f"/proc/{daemons[0].pid}").st_uid, user.uid, "tilrd runs as the user")
+    t.one_tilrd_of(user, bin)
     t.has(user.run(str(bin / "tilr"), "version").out, f"tilr {version}", f"tilrd {version}")
     user.run(str(bin / "tilr"), "kill-server")

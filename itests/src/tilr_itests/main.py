@@ -156,7 +156,7 @@ for d in sorted(dirs):
 BUILD = r'''#!/usr/bin/env python3
 import json, os, shutil, subprocess
 out = "/out"
-for d in ("tests", "bin", "rust-target"):
+for d in ("tests", "bin", "examples", "rust-target"):
     os.makedirs(f"{out}/{d}")
 # build.rs watches .git/logs/HEAD; without it the build script reruns on every cargo call.
 os.makedirs(".git/logs", exist_ok=True)
@@ -207,6 +207,10 @@ for line in p.stdout.splitlines():
 # next to it, which crates/tilr/tests run and which starts that tilrd.
 shutil.copy2("/target/debug/tilrd", f"{out}/bin/tilrd-failpoints")
 shutil.copy2("/target/debug/tilr", f"{out}/bin/tilr-tests")
+
+# This is a standalone executable, so the test-harness artifact loop skips it.
+cargo("build", "--locked", "-p", "tilr-bus", "--example", "test_runtime")
+shutil.copy2("/target/debug/examples/test_runtime", f"{out}/examples/test_runtime")
 
 cargo("build", "--locked", "-p", "tilrd", "-p", "tilr",
       env={"CARGO_TARGET_DIR": "/target-next", "TILR_BUILD_VERSION": os.environ["TT_NEXT_PACKAGE_VERSION"]})
@@ -330,8 +334,8 @@ class TilrItests:
 
     @function
     def build(self) -> dagger.Directory:
-        """bin/ (tilrd, tilr, tilrd-failpoints, tilr-tests, tilrd-next, tilr-next, tilr-driver), tests/ and
-        rust-target/ (build-script stdout) and manifest.json (test suites, versions, platform)."""
+        """bin/ (tilrd, tilr, tilrd-failpoints, tilr-tests, tilrd-next, tilr-next, tilr-driver), tests/,
+        examples/test_runtime, rust-target/ (build-script stdout) and manifest.json (test suites, versions, platform)."""
         return (
             self._rust("tt-target")
             .with_mounted_cache("/target-next", dag.cache_volume("tt-target-next"))
@@ -380,6 +384,7 @@ class TilrItests:
         out = self.build()
         manifest = json.loads(await out.file("manifest.json").contents())
         toolchain = dag.container().from_(RUST_IMAGE)
+        test_runtime = out.file("examples/test_runtime")
         base = (
             self.runtime()
             # The release-key regression compiles build.rs into a native executable.
@@ -392,6 +397,9 @@ class TilrItests:
             .with_directory(SRC, self.source)
             .with_directory("/out/tests", out.directory("tests"))
             .with_directory(TARGET, out.directory("rust-target"))
+            # The bus tests search above their harness; tilrd tests search beside the daemon.
+            .with_file("/out/examples/test_runtime", test_runtime)
+            .with_file(f"{TARGET}/debug/examples/test_runtime", test_runtime)
             .with_file(f"{TARGET}/debug/tilrd", out.file("bin/tilrd-failpoints"))
             .with_file(f"{TARGET}/debug/tilr", out.file("bin/tilr-tests"))
         )

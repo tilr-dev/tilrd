@@ -19,32 +19,13 @@ use std::fs::{File, Metadata};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, anyhow};
 use tilr_proto::local;
 
 use crate::identity;
 
-static STRICT_MODES: AtomicBool = AtomicBool::new(true);
-
-/// Set once at startup from the configuration (`strict_modes`).
-pub fn set_strict_modes(strict: bool) {
-    STRICT_MODES.store(strict, Ordering::Relaxed);
-}
-
-fn strict_modes() -> bool {
-    STRICT_MODES.load(Ordering::Relaxed)
-}
-
-/// An existing directory `dir` of the server: refused unless it is a real
-/// directory of this user, 0700 (not changed). Not there: fine. Says nothing
-/// of a mode that `strict_modes = false` allows: [`check_start_dirs`] did.
-pub fn check_existing_dir(dir: &Path) -> Result<()> {
-    local::check_dir(dir, "directory", None, strict_modes())
-        .map(|_| ())
-        .map_err(|err| anyhow!(err))
-}
+pub use tilrd_common::paths::{check_existing_dir, set_strict_modes, strict_modes};
 
 /// The directories the server keeps things in, when it starts or when a
 /// reload checks its successor: the state directory, the runtime directory

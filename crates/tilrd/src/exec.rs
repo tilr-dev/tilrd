@@ -90,6 +90,12 @@ pub type Sink = Arc<dyn Fn(Output) + Send + Sync>;
 /// A boxed, sendable future of a [`Report`].
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// The configuration file the server's own `update` command reads: `config`
+/// when `argv` (without the executable) starts with `update`, else none.
+pub fn update_config<'a>(argv: &[String], config: Option<&'a Path>) -> Option<&'a Path> {
+    config.filter(|_| argv.first().is_some_and(|arg| arg == "update"))
+}
+
 /// What to run: the program and its arguments as they are, no shell.
 #[derive(Clone, Debug, Default)]
 pub struct Program {
@@ -98,6 +104,9 @@ pub struct Program {
     pub cwd: String,
     /// `NAME=value`, added to the server's environment.
     pub env: Vec<String>,
+    /// The server's own `update` command: the configuration file the server
+    /// was started with, if any.
+    pub server_config: Option<std::path::PathBuf>,
     /// Its stdin is fed by [`Execs::input`]; without, it reads end of file.
     pub stdin: bool,
     /// 0: no limit.
@@ -249,6 +258,7 @@ impl Execs {
         client_id: &str,
         to_client: &ToClient,
         msg: Msg,
+        server_config: Option<&Path>,
     ) -> Option<server_message::Msg> {
         match msg {
             Msg::ExecStart(start) => {
@@ -260,6 +270,7 @@ impl Execs {
                     argv: start.argv,
                     cwd: start.cwd,
                     env: start.env,
+                    server_config: server_config.map(Path::to_path_buf),
                     stdin: start.stdin,
                     timeout_ms: start.timeout_ms,
                 };
@@ -561,7 +572,7 @@ fn spawn(start: &Program) -> Result<Child, String> {
         .kill_on_drop(true);
     // What the service manager told the server is not the program's; its
     // own `env` may still set any of it.
-    for name in crate::pty::SERVICE_MANAGER_ENV {
+    for name in crate::pane_env::SERVICE_MANAGER_ENV {
         cmd.env_remove(name);
     }
     for entry in &start.env {
@@ -571,6 +582,9 @@ fn spawn(start: &Program) -> Result<Child, String> {
             }
             _ => return Err(format!("not NAME=value: {entry:?}")),
         }
+    }
+    if let Some(path) = &start.server_config {
+        cmd.env(crate::config::CONFIG_ENV, path);
     }
     // Should the server die without killing it, the program goes too
     // (its children are left to the group kill).
@@ -1001,7 +1015,7 @@ mod tests {
             argv: vec!["sleep".into(), "30".into()],
             ..ExecStart::default()
         };
-        let answer = execs.on_message(7, "", &to_client, Msg::ExecStart(start));
+        let answer = execs.on_message(7, "", &to_client, Msg::ExecStart(start), None);
         assert!(answer.is_none(), "{answer:?}");
         assert_eq!(*stuck.lock().unwrap(), [7], "the client is reported stuck");
         assert!(execs.runs.is_empty(), "no exec is left running for it");

@@ -27,8 +27,7 @@ use tilr_bus::{BusError, codes, methods};
 use tokio::sync::{mpsc, oneshot};
 
 use super::common::{
-    asked, conn_of, handle, json_message, limit, on_connection_end, queue, refused, room, split,
-    unary,
+    asked, conn_of, handle, limit, on_connection_end, queue, refused, room, split, unary,
 };
 use super::json;
 use super::{Core, Registry, SupervisorHandle};
@@ -36,76 +35,6 @@ use crate::bus::identity::{CallCtx, Identity};
 use crate::bus::streams::{Chunk, NativeMethod, StreamOut};
 use crate::files::{self, Access, Change, ChangeKind, Entry, Kind, Upload, Watch, WriteStart};
 use crate::supervisor::Supervisor;
-
-json_message!(ListRequest {
-    path: string "path",
-    path_bytes: bytes "pathBytes",
-});
-json_message!(StatRequest {
-    path: string "path",
-    path_bytes: bytes "pathBytes",
-});
-json_message!(ReadRequest {
-    path: string "path",
-    offset: u64 "offset",
-    length: u64 "length",
-    path_bytes: bytes "pathBytes",
-});
-json_message!(WriteRequest {
-    transfer_id: u64 "transferId",
-    path: string "path",
-    total_size: u64 "totalSize",
-    create: bool "create",
-    truncate: bool "truncate",
-    data: bytes "data",
-    last: bool "last",
-    path_bytes: bytes "pathBytes",
-});
-json_message!(MkdirRequest {
-    path: string "path",
-    path_bytes: bytes "pathBytes",
-});
-json_message!(RenameRequest {
-    from: string "from",
-    to: string "to",
-    from_bytes: bytes "fromBytes",
-    to_bytes: bytes "toBytes",
-});
-json_message!(DeleteRequest {
-    path: string "path",
-    recursive: bool "recursive",
-    path_bytes: bytes "pathBytes",
-});
-json_message!(WatchRequest {
-    path: string "path",
-    path_bytes: bytes "pathBytes",
-});
-json_message!(WatchReply {
-    watch_id: u64 "watchId",
-});
-json_message!(UnwatchRequest {
-    watch_id: u64 "watchId",
-});
-json_message!(FsAck {});
-json_message!(FsEntry {
-    name: string "name",
-    kind: enumeration(FileKind) "kind",
-    size: u64 "size",
-    mtime_ms: u64 "mtimeMs",
-    mode: u32 "mode",
-    target: enumeration(FileKind) "target",
-    name_bytes: bytes "nameBytes",
-});
-json_message!(FsEntries {
-    path: string "path",
-    entries: messages(FsEntry) "entries",
-    path_bytes: bytes "pathBytes",
-});
-json_message!(FsInfo {
-    path: string "path",
-    entry: message(FsEntry) "entry",
-    path_bytes: bytes "pathBytes",
-});
 
 /// Watches one connection may have at once (each is a watcher of the
 /// system's: an inotify instance on Linux, an FSEvents stream on macOS).

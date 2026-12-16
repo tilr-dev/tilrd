@@ -144,6 +144,25 @@ message Call {
   // A stream's initial credit in payload bytes; 0 = HelloAck.stream_window; at most
   // 16 MiB.
   uint32 window = 10;
+  // Set by the broker on a call routed to the holder of the call's namespace
+  // (bus.toml [namespaces]): who calls, as the holder needs it to serve the call.
+  // Unset on any other call; whatever a sender writes is overwritten.
+  CallerInfo caller = 11;
+}
+
+// The caller of a call to the holder of a namespace (Call.caller).
+message CallerInfo {
+  // The caller's HelloAck.connection_id: its seqs are `connection_id << 32` and up.
+  uint64 connection_id = 1;
+  // The caller's Hello.client_id and client_name.
+  string client_id = 2;
+  string client_name = 3;
+  // How the caller is connected: "unix", "tcp" or "instance".
+  string transport = 4;
+  // Where the caller comes from, for a connection tilrd made in process for a
+  // tilr.v1 client: that client's address ("127.0.0.1:51234", "unix (pid 42)");
+  // empty for any other.
+  string address = 5;
 }
 
 message Reply {
@@ -190,9 +209,14 @@ message Event {
   string content_type = 3;
   // Set by the broker to the emitter's identity.
   string from = 4;
-  // Set only by the core: "pane:<id>"; delivered only to subscribers that may
-  // access the resource.
+  // Set only by the core or the holder of the subject's namespace (bus.toml
+  // [namespaces]), else cleared: "pane:<id>"; delivered only to subscribers that
+  // may access the resource.
   string scope = 5;
+  // The identity that owns the scoped resource (a pane's creator), with `scope`:
+  // the broker authorizes each delivery with it. Kept from the same senders as
+  // `scope`, else cleared.
+  string scope_owner = 6;
 }
 
 // Answered with an empty Reply{id}, or an error Reply.
@@ -217,7 +241,9 @@ message Activate {}
 
 // The connection is refused or broken at the protocol level: expected_hello,
 // unsupported_version, denied, reserved, bad_frame. Except bad_frame on a
-// WebSocket, the connection is closed after it.
+// WebSocket, the connection is closed after it. "reloading", sent to an instance,
+// is not a refusal: the server is about to exec itself and keeps the connection
+// open across it; the instance says Hello again on it (and subscribes again).
 message ConnectionError {
   string code = 1;
   string message = 2;

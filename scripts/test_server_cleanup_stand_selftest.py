@@ -61,6 +61,17 @@ class ExitEventTest(unittest.TestCase):
                 stand.exit_watcher(123)
 
 
+def kill_fixture_groups(pids):
+    if not pids.exists():
+        return
+    for record in pids.read_text().splitlines():
+        fixture_pid = int(record.split(maxsplit=1)[0])
+        try:
+            os.killpg(fixture_pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
 class CleanupStandTest(unittest.TestCase):
     def check_case(self, ready, fail_pgrep=False, clean_server=False):
         with tempfile.TemporaryDirectory(prefix="tilr-stand-selftest-") as scratch:
@@ -86,7 +97,7 @@ class CleanupStandTest(unittest.TestCase):
                 f"child = subprocess.Popen([{str(server)!r}], "
                 f"stdin=subprocess.{'PIPE' if clean_server else 'DEVNULL'}, "
                 "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
-                f"with open({str(pids)!r}, 'a') as out: print(child.pid, file=out, flush=True)\n"
+                f"with open({str(pids)!r}, 'a') as out: print(os.getpid(), file=out, flush=True)\n"
                 + (
                     "print(f'TILR_STAND_READY pid={child.pid}', flush=True)\n"
                     "sys.stdin.buffer.read(1)\n"
@@ -102,34 +113,35 @@ class CleanupStandTest(unittest.TestCase):
                 fake_pgrep.write_text("#!/bin/sh\nexit 2\n")
                 fake_pgrep.chmod(0o755)
                 environment["PATH"] = str(fake_bin) + os.pathsep + environment["PATH"]
-            result = subprocess.run(
-                [sys.executable, str(STAND), "--executable", str(fixture)],
-                text=True, capture_output=True, check=False, env=environment,
-            )
-            self.assertEqual(result.returncode, 0 if clean_server else 1,
-                             result.stdout + result.stderr)
-            self.assertEqual(len(pids.read_text().splitlines()), 2)
-            for directory in directories.read_text().splitlines():
-                self.assertFalse(Path(directory).exists(), f"fixture artifacts remain: {directory}")
-            if clean_server:
-                self.assertIn("signal: server PID", result.stdout)
-                self.assertIn("timeout: server PID", result.stdout)
-                self.assertNotIn("running=True", result.stdout)
-            elif fail_pgrep:
-                self.assertEqual(result.stderr.count("pgrep failed"), 2)
-            elif ready:
-                self.assertIn("signal: test server", result.stderr)
-                self.assertIn("timeout: test server", result.stderr)
-            else:
-                self.assertEqual(result.stderr.count("fixture exited before READY"), 2)
-            matches = subprocess.run(
-                ["pgrep", "-f", str(server)], text=True, capture_output=True, check=False,
-            )
-            self.assertEqual(matches.returncode, 1, matches.stdout + matches.stderr)
+            try:
+                result = subprocess.run(
+                    [sys.executable, str(STAND), "--executable", str(fixture)],
+                    text=True, capture_output=True, check=False, env=environment,
+                )
+                self.assertEqual(result.returncode, 0 if clean_server else 1,
+                                 result.stdout + result.stderr)
+                self.assertEqual(len(pids.read_text().splitlines()), 2)
+                for directory in directories.read_text().splitlines():
+                    self.assertFalse(Path(directory).exists(), f"fixture artifacts remain: {directory}")
+                if clean_server:
+                    self.assertIn("signal: server PID", result.stdout)
+                    self.assertIn("timeout: server PID", result.stdout)
+                    self.assertNotIn("running=True", result.stdout)
+                elif fail_pgrep:
+                    self.assertEqual(result.stderr.count("pgrep failed"), 2)
+                elif ready:
+                    self.assertIn("signal: test server", result.stderr)
+                    self.assertIn("timeout: test server", result.stderr)
+                else:
+                    self.assertEqual(result.stderr.count("fixture exited before READY"), 2)
+                matches = subprocess.run(
+                    ["pgrep", "-f", str(server)], text=True, capture_output=True, check=False,
+                )
+                self.assertEqual(matches.returncode, 1, matches.stdout + matches.stderr)
+            finally:
+                kill_fixture_groups(pids)
 
-    # Model an orphan zombie: kill(pid, 0) can still succeed after exit.
-    @patch.object(stand, "server_running", return_value=True)
-    def test_cleans_when_stand_receives_sigterm(self, _pid_probe):
+    def test_cleans_when_stand_receives_sigterm(self):
         with tempfile.TemporaryDirectory(prefix="tilr-stand-signal-") as scratch:
             root = Path(scratch)
             pids = root / "pids"
@@ -138,7 +150,7 @@ class CleanupStandTest(unittest.TestCase):
                 "#!/usr/bin/env python3\nimport os, subprocess, sys\n"
                 "child = subprocess.Popen([sys.executable, '-c', "
                 "'import signal; signal.pause()'])\n"
-                f"with open({str(pids)!r}, 'w') as out: "
+                f"with open({str(pids)!r}, 'a') as out: "
                 "print(os.getpid(), child.pid, os.environ.get('TILR_STAND_DIR', ''), file=out, flush=True)\n"
                 "print(f'TILR_STAND_READY pid={child.pid}', flush=True)\n"
                 "sys.stdin.buffer.read(1)\n"
@@ -169,7 +181,7 @@ class CleanupStandTest(unittest.TestCase):
                 self.assertTrue(select.select([event_read], [], [], 30)[0],
                                 "stand did not reach its server exit check")
                 self.assertEqual(os.read(event_read, 1), b"R")
-                _, pid, directory = pids.read_text().split()
+                _, pid, directory = pids.read_text().splitlines()[0].split(maxsplit=2)
                 server_pid = int(pid)
                 watcher = stand.exit_watcher(server_pid)
                 process.send_signal(signal.SIGTERM)
@@ -182,13 +194,7 @@ class CleanupStandTest(unittest.TestCase):
                 if process.poll() is None:
                     process.kill()
                 process.communicate()
-                # Also clean the deliberately failing regression run.
-                if pids.exists():
-                    fixture_pid = int(pids.read_text().split()[0])
-                    try:
-                        os.killpg(fixture_pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+                kill_fixture_groups(pids)
             self.assertEqual(process.returncode, 143, stdout + stderr)
             self.assertFalse(Path(directory).exists(), f"fixture artifacts remain: {directory}")
 

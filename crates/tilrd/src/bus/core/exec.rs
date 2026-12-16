@@ -25,37 +25,13 @@ use tilr_bus::exec::{
 use tilr_bus::{BusError, codes, methods};
 use tokio::sync::{mpsc, oneshot};
 
-use super::common::{
-    asked, conn_of, json_message, limit, on_connection_end, queue, room, split, unary,
-};
+use super::common::{asked, conn_of, limit, on_connection_end, queue, room, split, unary};
 use super::json;
 use super::{Core, Registry, SupervisorHandle};
 use crate::bus::identity::CallCtx;
 use crate::bus::streams::{Chunk, NativeMethod, StreamOut};
 use crate::exec::{Exit, Pending, Program, Refusal, Report};
 use crate::supervisor::Supervisor;
-
-json_message!(RunRequest {
-    argv: strings "argv",
-    cwd: string "cwd",
-    env: strings "env",
-    stdin: bool "stdin",
-    timeout_ms: u32 "timeoutMs",
-});
-json_message!(InputRequest {
-    exec_id: u64 "execId",
-    data: bytes "data",
-    eof: bool "eof",
-});
-json_message!(InputReply {
-    exec_id: u64 "execId",
-    taken: u64 "taken",
-});
-json_message!(SignalRequest {
-    exec_id: u64 "execId",
-    signal: i32 "signal",
-});
-json_message!(SignalReply {});
 
 /// Add `exec.*` when `core.features.exec`.
 pub fn register(registry: &mut Registry, core: &Core) {
@@ -79,6 +55,7 @@ pub fn register(registry: &mut Registry, core: &Core) {
                     env: request.env,
                     stdin: request.stdin,
                     timeout_ms: request.timeout_ms,
+                    ..Program::default()
                 };
                 stream_exec(core, ctx, program, out).await;
             }

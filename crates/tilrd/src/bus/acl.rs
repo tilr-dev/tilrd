@@ -145,8 +145,8 @@ pub const CONTROL_ACTIONS: &[&str] = &[
 /// `provide_prefix(p)`, `provide_any(true)`, `emit_subject(s)`, `emit_prefix(p)`,
 /// `emit_any(true)`, `subscribe_pattern(p)`, `subscribe_prefix(p)`,
 /// `subscribe_any(true)`, `control(a, i)`, `control_prefix(a, p)`, `control_any(a)`,
-/// `control_all(true)`; the pane facts (`pane_profile(n)`, ...) are minted for
-/// `bus-pane-rights` and not read here.
+/// `control_all(true)`. Pane decisions read the authority facts minted from
+/// the token’s pane rights.
 pub const POLICIES: &str = r#"
 allow if kind("bus");
 allow if kind("call"), method($m), call($m);
@@ -173,9 +173,6 @@ allow if kind("control_gate"), action($a), control($a, $i);
 allow if kind("control_gate"), action($a), control_prefix($a, $p);
 allow if kind("control_gate"), control("*", $i);
 allow if kind("control_gate"), control_prefix("*", $p);
-allow if kind("event");
-allow if kind("pane");
-deny if true;
 "#;
 
 /// Bound a decision by Datalog work (R7) so descheduling cannot exhaust its budget.
@@ -1218,16 +1215,23 @@ fn request_facts<'a>(request: &AuthzRequest<'a>) -> Result<Request<'a>, Denied> 
                 },
             }
         }
-        AuthzRequest::Event { subject, scope } => {
+        AuthzRequest::Event {
+            subject,
+            scope,
+            owner,
+        } => {
             facts.push(fact("subject", &[s(subject)]));
             facts.push(fact("scope", &[s(scope)]));
+            if !owner.is_empty() {
+                facts.push(fact("pane_creator", &[s(owner)]));
+            }
             Request {
                 kind: "event",
                 what: format!("receive {subject}"),
                 audit: format!("subject={subject}"),
                 target: "",
                 facts,
-                key: vec![subject, scope],
+                key: vec![subject, scope, owner],
             }
         }
         AuthzRequest::PaneCreate {
@@ -1318,6 +1322,7 @@ impl Acl {
         };
         let policies = AuthorizerBuilder::new()
             .code(POLICIES)
+            .and_then(|builder| builder.code(super::core::pane_rights::POLICIES))
             .expect("the policies parse")
             .set_limits(run_limits());
         Self {
@@ -2050,9 +2055,12 @@ impl Acl {
             }
             instances
                 .iter()
+                // A seat younger than UNREGISTERED_GRACE may be of a connection being
+                // greeted: its Hello checks mark it seen before the broker registers it.
                 .filter(|(_, seat)| {
                     !open.contains(&seat.conn)
-                        && (seat.seen || seat.made.elapsed() > UNSEEN_INSTANCE)
+                        && ((seat.seen && seat.made.elapsed() >= UNREGISTERED_GRACE)
+                            || seat.made.elapsed() > UNSEEN_INSTANCE)
                 })
                 .map(|(rid, _)| rid.clone())
                 .collect()
@@ -3074,7 +3082,7 @@ mod tests {
         }));
         // Reserved namespaces are tilrd's alone.
         assert!(!ok(AuthzRequest::Emit {
-            subject: "pane.exited"
+            subject: "server.reloaded"
         }));
         assert!(ok(AuthzRequest::Subscribe { pattern: ">" }));
         let call_only = holder(minted(&f, &rights(|r| r.call = strings(&["*"]))));
@@ -3521,7 +3529,14 @@ mod tests {
         // or no right reaches is a control method: one added to the core without
         // its action would be a plain call that `call = ["bus.*"]` reaches.
         for method in tilr_bus::methods::CORE.iter().map(|m| m.name) {
-            let open = ["bus.ping", "bus.renew", "server.info", "server.command"];
+            // `bus.authorize`: a plain call; the broker answers it to a namespace's holder only.
+            let open = [
+                "bus.ping",
+                "bus.renew",
+                "bus.authorize",
+                "server.info",
+                "server.command",
+            ];
             if !(method.starts_with("bus.") || method.starts_with("server."))
                 || open.contains(&method)
             {
@@ -3567,6 +3582,7 @@ mod tests {
             &rights(|r| {
                 r.call = strings(&["pane.*", "bus.*"]);
                 r.control = strings(&["*"]);
+                r.pane = strings(&["unrestricted", "access:any"]);
             }),
         );
         let only = |method: &str| {
@@ -3633,7 +3649,7 @@ mod tests {
                 target,
             },
         };
-        assert!(ok(&target, at("x")));
+        f.acl.authorize(&owner, Some(&target), &at("x")).unwrap();
         assert!(!ok(&target, at("y")));
         assert!(!ok(&target, at("")));
         // One fact of each per request: a follow-up check adds no second `method`.
@@ -3977,6 +3993,8 @@ mod tests {
             transport: Transport::InstanceFd,
             peer: Peer::Child { pid: None },
             check: None,
+            resumed: false,
+            unread: bytes::Bytes::new(),
         };
         let hello = Hello {
             protocol_version: 1,
@@ -4291,7 +4309,13 @@ mod tests {
         let f = fixture("s");
         // A wide connection, a narrow per-call credential: the method's per-instance
         // checks with the call's credential follow the credential alone.
-        let wide = holder(minted(&f, &rights(|r| r.control = strings(&["*"]))));
+        let wide = holder(minted(
+            &f,
+            &rights(|r| {
+                r.control = strings(&["*"]);
+                r.pane = strings(&["access:any"]);
+            }),
+        ));
         let narrow = minted(&f, &rights(|r| r.control = strings(&["reload:t-1"])));
         let control = |instance| AuthzRequest::Control {
             action: "reload",
@@ -4340,7 +4364,8 @@ mod tests {
                 target: "",
             },
         };
-        assert!(f.acl.authorize(&wide, Some(&narrow.bytes), &pane).is_ok());
+        assert!(f.acl.authorize(&wide, None, &pane).is_ok());
+        assert!(f.acl.authorize(&wide, Some(&narrow.bytes), &pane).is_err());
     }
 
     #[test]
