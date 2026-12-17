@@ -1,6 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: The owner mints tokens
+**ID**: bus-acl-the-owner-mints-tokens
 `tilr bus token --name NAME [--call P…] [--provide P…] [--emit P…] [--subscribe P…] [--control A[:INSTANCE]…] [--pane R…] [--origin ORIGIN] [--ttl DURATION]` SHALL call `bus.token` and print one token (base64url) on stdout; the token's participant SHALL be `token:NAME`; it SHALL fail for a ttl over 24 h.
 
 **Verified by**: `client::tilr_bus_token_mints_a_token_that_works`.

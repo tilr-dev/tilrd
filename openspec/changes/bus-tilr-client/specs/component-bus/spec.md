@@ -1,6 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: tilr bus
+**ID**: component-bus-tilr-bus
 `tilr bus call METHOD [PAYLOAD | - | --file PATH] [--target NAME] [--timeout DURATION] [--content-type TYPE] [--credential TOKEN]` SHALL make the call (`content_type` `application/json` by default) and write the reply's payload to stdout unchanged and exit 0, or write `<code>: <message>` to stderr and exit 1; `tilr bus ls`, `start`, `stop`, `reload` and `reload-config` SHALL call the matching `bus.*` method and print its result.
 
 **Verified by**: `client::tilr_bus_call_prints_the_reply`.
@@ -14,6 +15,7 @@
 - **THEN** stderr starts with `not_found: ` and the exit status is 1
 
 ### Requirement: tilr bus sub
+**ID**: component-bus-tilr-bus-sub
 `tilr bus sub PATTERN` SHALL subscribe to `PATTERN` and print one line per event (subject, a space, the payload as JSON for the core's events, else base64) until interrupted.
 
 **Verified by**: `client::tilr_bus_sub_prints_events`.

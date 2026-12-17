@@ -1,6 +1,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Command set
+**ID**: tilr-cli-command-set
 `tilr` SHALL offer the subcommands `new`, `attach` (alias `a`), `ls` (alias `list`), `kill`, `kill-server`, `ps`, `profiles`, `bus call|sub|ls|start|stop|reload|reload-config|token|revoke|rotate-key`, `version`, `token`, `cloud login|status|logout`, `update`, `deploy`, `service install|uninstall`, `edit` and `open`, and the global options `--socket PATH`, `--connect URL` and `--token TOKEN` (also `TILR_SOCKET`, `TILR_CONNECT`, `TILR_TOKEN`), speaking `tilr.bus.v1` to the server. With no subcommand it SHALL behave as `attach` with no pane. `edit` and `open` SHALL make no server connection (see `clipboard-host-events`).
 
 **Verified by**: `client::the_first_tilr_starts_a_detached_server_and_the_next_one_uses_it`, `client::tilr_edit_in_a_pane_asks_the_server_of_the_pane`, `client::tilr_profiles_lists_the_profiles_of_the_server`, `client::tilr_bus_call_prints_the_reply`.
@@ -22,6 +23,7 @@
 - **THEN** both print nothing and exit 0
 
 ### Requirement: new
+**ID**: tilr-cli-new
 `tilr new [-d] [--cwd DIR] [--profile NAME] [-- CMD…]` SHALL call `pane.create` with the terminal's size (80x24 without one), `command` = the words after `--` (empty: the profile's command or the login shell), `profile` = `NAME` (empty without `--profile`), and `cwd` = `--cwd` made absolute; without `--cwd` it SHALL send the current directory when no `--profile` is given and an empty `cwd` when one is. It SHALL then attach to the new pane; with `-d` it SHALL print the pane's full id on one line, exit 0 and not attach. A refusal SHALL be printed (its message) and exit 1.
 
 **Verified by**: `client::the_first_tilr_starts_a_detached_server_and_the_next_one_uses_it`, `client::kill_server_ends_the_shells_and_removes_the_socket`, `client::tilr_new_with_a_profile_starts_in_the_profiles_directory`.
