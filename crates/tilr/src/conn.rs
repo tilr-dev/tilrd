@@ -190,6 +190,51 @@ mod update_wait_tests {
     };
 
     #[tokio::test]
+    async fn update_waits_for_the_version_even_if_the_first_bus_closes_after_hello() {
+        use tilr_bus::bus::{Reply, envelope::Msg, reply};
+        use tokio::net::TcpListener;
+
+        peer::within(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = crate::Target::Remote {
+                url: format!("ws://{}", listener.local_addr().unwrap()),
+                token: String::new(),
+            };
+            let broker = async {
+                for answer in [false, true] {
+                    let mut socket = peer::Peer::accept_ws(&listener).await;
+                    socket.greet(peer::ack("owner")).await;
+                    let Msg::Call(call) = socket.recv().await else {
+                        panic!("expected server.info")
+                    };
+                    assert_eq!(call.method, "server.info");
+                    if answer {
+                        let info = tilr_bus::server::InfoReply {
+                            server_version: "updated".into(),
+                            ..Default::default()
+                        };
+                        socket
+                            .send(Msg::Reply(Reply {
+                                id: call.id,
+                                result: Some(reply::Result::Payload(info.encode_to_vec().into())),
+                                ..Default::default()
+                            }))
+                            .await;
+                    }
+                }
+            };
+            let client = async {
+                assert_eq!(
+                    crate::after_update(&target, "client").await.unwrap(),
+                    std::process::ExitCode::SUCCESS
+                );
+            };
+            tokio::join!(broker, client);
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn update_waits_for_command_exit_after_a_long_launch_delay() {
         let (transport, mut peer) = peer::Peer::pair();
         let task = tokio::spawn(async move {

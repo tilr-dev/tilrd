@@ -405,19 +405,20 @@ fn server_command(command: &Command) -> Option<Vec<String>> {
 async fn after_update(target: &Target, client_id: &str) -> Result<ExitCode> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
-        match Conn::connect(target, client_id).await {
-            Ok(conn) => {
-                println!(
-                    "tilrd {} is running",
-                    conn.server_info().await?.server_version
-                );
+        let probe = async { Conn::connect(target, client_id).await?.server_info().await };
+        let error = match tokio::time::timeout_at(deadline, probe).await {
+            Ok(Ok(info)) => {
+                println!("tilrd {} is running", info.server_version);
                 return Ok(ExitCode::SUCCESS);
             }
-            Err(err) if tokio::time::Instant::now() >= deadline => {
-                bail!("the server did not come back after the update: {err}")
-            }
-            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            Ok(Err(err)) => err,
+            Err(_) => anyhow::anyhow!("{target} did not answer"),
+        };
+        let next = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
+        if next >= deadline {
+            bail!("the server did not come back after the update: {error}");
         }
+        tokio::time::sleep_until(next).await;
     }
 }
 

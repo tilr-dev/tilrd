@@ -265,7 +265,9 @@ async fn execute(client: &Bus, command: Command) -> Result<()> {
 // the core's unary methods, including string-valued uint64s and enum names.
 fn event_payload(event: &Event) -> Result<String, BusError> {
     let value: Value = match event.subject.as_str() {
-        events::PANE_CREATED | events::PANE_CHANGED => event.decode::<pane::PaneInfo>()?.to_json(),
+        events::PANE_CREATED | events::PANE_CHANGED | events::PANE_TITLE => {
+            event.decode::<pane::PaneInfo>()?.to_json()
+        }
         events::PANE_EXITED => event.decode::<pane::PaneExited>()?.to_json(),
         events::PANE_BELL | events::PANE_COMMAND_FINISHED => {
             let activity = event.decode::<pane::PaneActivity>()?;

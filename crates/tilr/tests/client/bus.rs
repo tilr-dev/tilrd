@@ -248,17 +248,19 @@ async fn tilr_bus_sub_prints_events() {
             pane_id: "p".into(),
             ..Default::default()
         };
-        peer.send(Msg::Event(Event {
-            subject: "pane.created".into(),
-            from: "instance:panes".into(),
-            payload: tilr_bus::Reply::encode(&pane).payload,
-            ..Default::default()
-        }))
-        .await;
-        let line = lines.next_line().await.unwrap().unwrap();
-        let info: serde_json::Value =
-            serde_json::from_str(line.strip_prefix("pane.created ").unwrap()).unwrap();
-        assert_eq!(info["paneId"], "p");
+        for subject in ["pane.created", "pane.changed", "pane.title"] {
+            peer.send(Msg::Event(Event {
+                subject: subject.into(),
+                from: "instance:panes".into(),
+                payload: tilr_bus::Reply::encode(&pane).payload,
+                ..Default::default()
+            }))
+            .await;
+            let line = lines.next_line().await.unwrap().unwrap();
+            let info: serde_json::Value =
+                serde_json::from_str(line.strip_prefix(&format!("{subject} ")).unwrap()).unwrap();
+            assert_eq!(info["paneId"], "p");
+        }
         peer.send(Msg::Event(Event {
             subject: "pane.marker".into(),
             from: "instance:panes".into(),

@@ -152,7 +152,7 @@ tilr ps                           # the panes of the running server
 
 A client on this machine talks to the server over its [Unix socket](#running-tilrd). A
 client elsewhere connects to `ws://127.0.0.1:7890`, sends `Hello` with the
-[access token](#who-may-connect), and gets `HelloAck`; see [Protocol](#protocol). To reach a
+[access token](#who-may-connect), and gets `HelloAck` over [the bus](#the-bus). To reach a
 server on another machine, forward its port (`ssh -L 7890:127.0.0.1:7890 my-server`) or link
 it to [tilr Cloud](#tilr-cloud) for a tunnel.
 
