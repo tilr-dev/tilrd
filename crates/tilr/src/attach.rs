@@ -358,11 +358,20 @@ impl Attach<'_> {
     async fn event_loop(&mut self, conn: Conn) -> Result<Exit> {
         let mut input = EventStream::new();
         let mut delivery = Delivery::default();
-        let mut session = Some(Session::open(&conn.bus, self.pane_id, None).await?);
+        let (mut session, mut next_attempt) =
+            match Session::open(&conn.bus, self.pane_id, None).await {
+                Ok(session) => (Some(session), Instant::now()),
+                Err(err) => {
+                    if let Some(exit) = exit_on_loss(&conn.bus, &err).await? {
+                        return Ok(exit);
+                    }
+                    disconnected(&err.to_string(), None)?;
+                    (None, Instant::now() + RETRY_FIRST)
+                }
+            };
         drop(conn);
         let mut backoff = Backoff::default();
         let mut served = true;
-        let mut next_attempt = Instant::now();
         loop {
             let Some(live) = &mut session else {
                 let (target, client_id, pane_id) = (self.target, self.client_id, self.pane_id);
@@ -467,13 +476,8 @@ impl Attach<'_> {
                     }
                 }
             };
-            if superseded(&bus).await {
-                return Ok(Exit::Superseded);
-            }
-            match lost.code() {
-                codes::NOT_FOUND => return Ok(Exit::PaneGone),
-                codes::UNAVAILABLE | codes::TIMEOUT | codes::BUSY => {}
-                _ => return Err(lost.into()),
+            if let Some(exit) = exit_on_loss(&bus, &lost).await? {
+                return Ok(exit);
             }
             session = None;
             next_attempt = if served {
@@ -587,6 +591,18 @@ async fn reconnect(
         Err(_) if superseded(&fresh.bus).await => Attempt::Superseded,
         Err(err) if err.code() == codes::NOT_FOUND => Attempt::PaneGone,
         Err(err) => Attempt::Failed(err.to_string()),
+    }
+}
+
+/// A connection can end before the first frame, even during the initial resize.
+async fn exit_on_loss(bus: &Bus, err: &BusError) -> Result<Option<Exit>> {
+    if superseded(bus).await {
+        return Ok(Some(Exit::Superseded));
+    }
+    match err.code() {
+        codes::NOT_FOUND => Ok(Some(Exit::PaneGone)),
+        codes::UNAVAILABLE | codes::TIMEOUT | codes::BUSY => Ok(None),
+        _ => Err(err.clone().into()),
     }
 }
 

@@ -1224,6 +1224,9 @@ const FAKE_PANE: &str = "fake-pane-0123456789";
 enum Serve {
     /// Hello, the pane list, a frame on Subscribe; then it closes.
     ThenClose,
+    GoneOnResize,
+    SupersedeOnSubscribe,
+    DisconnectOnSubscribe,
     /// Close after receiving a key, before acknowledging it.
     CloseOnKey,
     /// Report that the first key was applied before its reply was lost.
@@ -1324,6 +1327,15 @@ async fn fake_connection(
     let mut output_id = None;
     while let Some(envelope) = peer.try_recv().await {
         let (id, payload) = match envelope.msg.unwrap() {
+            Msg::Subscribe(_) if matches!(serve, Serve::SupersedeOnSubscribe) => {
+                peer.close_ws(
+                    tilr_bus::close::SUPERSEDED,
+                    tilr_bus::close::SUPERSEDED_REASON,
+                )
+                .await;
+                return;
+            }
+            Msg::Subscribe(_) if matches!(serve, Serve::DisconnectOnSubscribe) => return,
             Msg::Subscribe(sub) => (sub.id, Vec::new()),
             Msg::Credit(credit)
                 if matches!(serve, Serve::ThenClose) && Some(credit.id) == output_id =>
@@ -1359,6 +1371,18 @@ async fn fake_connection(
                     "pane.input_finalize" => {
                         let _ = finalized.send(());
                         Vec::new()
+                    }
+                    "pane.resize" if matches!(serve, Serve::GoneOnResize) => {
+                        peer.send(Msg::Reply(bus::Reply {
+                            id: call.id,
+                            result: Some(bus::reply::Result::Error(bus::Error {
+                                code: tilr_bus::codes::NOT_FOUND.into(),
+                                message: "pane exited".into(),
+                            })),
+                            ..Default::default()
+                        }))
+                        .await;
+                        continue;
                     }
                     "pane.resize" => {
                         let size = ResizeRequest::decode(call.payload).unwrap();
@@ -1432,7 +1456,7 @@ async fn fake_connection(
 }
 
 /// `tilr attach` of the fake server's pane, in a terminal.
-fn attach_to_fake(machine: &Machine, server: &FakeServer) -> Terminal {
+fn start_fake_attach(machine: &Machine, server: &FakeServer) -> Terminal {
     let mut command = machine.command(&[
         "--connect",
         &server.url,
@@ -1442,9 +1466,44 @@ fn attach_to_fake(machine: &Machine, server: &FakeServer) -> Terminal {
         FAKE_PANE,
     ]);
     command.env_remove("TILR_TOKEN");
-    let mut terminal = Terminal::spawn(command);
+    Terminal::spawn(command)
+}
+
+fn attach_to_fake(machine: &Machine, server: &FakeServer) -> Terminal {
+    let mut terminal = start_fake_attach(machine, server);
     terminal.expect("fake screen 1");
     terminal
+}
+
+// @spec tilr-cli/how-an-attach-ends
+#[test]
+fn initial_attach_handles_a_missing_pane_or_superseded_connection() {
+    let machine = Machine::new();
+    for (serve, message) in [
+        (Serve::GoneOnResize, "[pane fake-pan is gone]"),
+        (
+            Serve::SupersedeOnSubscribe,
+            "[superseded by another connection of this client]",
+        ),
+    ] {
+        let server = FakeServer::start(vec![serve]);
+        let mut terminal = start_fake_attach(&machine, &server);
+        terminal.expect(message);
+        assert!(terminal.child.wait().unwrap().success());
+        assert_eq!(server.accepted(), 1);
+    }
+}
+
+// @spec tilr-cli/reconnect-while-attached
+#[test]
+fn initial_attach_reconnects_if_the_subscription_is_interrupted() {
+    let machine = Machine::new();
+    let server = FakeServer::start(vec![Serve::DisconnectOnSubscribe, Serve::Fully]);
+    let mut terminal = start_fake_attach(&machine, &server);
+    terminal.expect("fake screen 2");
+    terminal.write("\x1dd");
+    terminal.expect("[detached from pane");
+    assert!(terminal.child.wait().unwrap().success());
 }
 
 // @spec test-client-lifetime/test-owned-client-lifetime
@@ -2932,14 +2991,27 @@ fn tilr_bus_manages_instances() {
             .unwrap()
             .clone()
     };
-    let before = instance();
-    assert_eq!(before["state"], "up");
-    let reload = bus_json(&machine, &["bus", "reload", "--module", "t"]);
-    let changed = &reload["reloaded"][0];
-    assert_eq!(changed["instance"], "t-1");
-    assert_eq!(changed["oldPid"], before["pid"]);
-    assert_eq!(changed["newPid"], instance()["pid"]);
-    assert_ne!(changed["oldPid"], changed["newPid"]);
+    for args in [
+        &["bus", "reload", "t-1"][..],
+        &["bus", "reload", "--module", "t"],
+        &["bus", "reload", "--all"],
+    ] {
+        let before = instance();
+        assert_eq!(before["state"], "up");
+        let reload = bus_json(&machine, args);
+        let reloaded = reload["reloaded"].as_array().unwrap();
+        assert_eq!(
+            reloaded.iter().any(|entry| entry["instance"] == "panes"),
+            args.contains(&"--all")
+        );
+        let changed = reloaded
+            .iter()
+            .find(|entry| entry["instance"] == "t-1")
+            .unwrap();
+        assert_eq!(changed["oldPid"], before["pid"]);
+        assert_eq!(changed["newPid"], instance()["pid"]);
+        assert_ne!(changed["oldPid"], changed["newPid"]);
+    }
     let config = bus_json(&machine, &["bus", "reload-config"]);
     assert!(
         config["kept"]
