@@ -12,6 +12,9 @@ keywords = ["terminal", "client", "tmux", "pty", "tilr"]
 categories = ["command-line-utilities"]
 
 [dependencies]
+tilr-bus = { path = "../tilr-bus" }
+tilrd-common = { path = "../tilrd-common" }
+prost.workspace = true
 tilr-websocket.workspace = true
 tilr-proto.workspace = true
 anyhow.workspace = true

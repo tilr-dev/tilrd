@@ -306,7 +306,7 @@ The pane process SHALL run in a session of its own, own the pty and the screen m
 
 ### Requirement: tilrd ps lists the panes of a running server
 **ID**: panes-tilrd-ps-lists-the-panes-of-a-running-server
-`tilrd ps` (hidden; users run `tilr ps`, see `tilr-cli`) SHALL ask the server on its Unix socket, or at `--url ws://HOST:PORT` with the token from the state directory, and print the header `PANE PID SIZE VIEWERS CWD  COMMAND` and one line per pane, oldest first: id, pane process pid, `<cols>x<rows>`, viewers, cwd, the command joined by spaces or `(shell)`; it SHALL exit 0.
+`tilrd ps` (hidden) SHALL call `pane.list` over the bus on its Unix socket, or at `--url ws://HOST:PORT` with the token from the state directory, and print the header `PANE PID SIZE VIEWERS CWD  COMMAND` and one line per pane, oldest first: id, pane process pid, `<cols>x<rows>`, viewers, cwd, the command joined by spaces or `(shell)`; it SHALL exit 0.
 
 **Verified by**: `panes::ps_lists_the_panes_of_a_running_server`.
 
@@ -316,7 +316,7 @@ The pane process SHALL run in a session of its own, own the pty and the screen m
 
 ### Requirement: tilrd ps can tell the server's version
 **ID**: panes-tilrd-ps-can-tell-the-server-s-version
-`tilrd ps --server-version` SHALL print the server's `HelloAck.server_version` instead of the table. A server that does not answer within 5 s, or answers with an `Error`, SHALL make `tilrd ps` fail.
+`tilrd ps --server-version` SHALL print the `server_version` from `server.info` instead of the table. A server that does not answer within 5 s, or returns a bus error, SHALL make `tilrd ps` fail.
 
 **Verified by**: `panes::ps_lists_the_panes_of_a_running_server`.
 

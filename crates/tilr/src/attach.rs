@@ -14,17 +14,19 @@
 //! with this client's id, and reconnecting would take the pane back from it
 //! in a loop.
 //!
-//! Text a program in the pane copies to the clipboard (`ClipboardWrite`) is
+//! Text a program in the pane copies to the clipboard (`pane.copied`) is
 //! written to the terminal as OSC 52, so the user's terminal puts it on the
 //! clipboard of their machine, as it decides for a program over ssh.
 //!
 //! SIGTERM, SIGHUP and SIGINT restore the terminal, then end the process.
 
+use std::collections::VecDeque;
 use std::io::Write;
 use std::time::Duration;
 
 use anyhow::Result;
 use base64::Engine;
+use bytes::Bytes;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
     EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton as TermButton,
@@ -39,15 +41,19 @@ use crossterm::terminal::{
     EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use crossterm::{cursor, execute, queue, terminal};
-use futures_util::StreamExt;
-use tilr_proto::{
-    ClipboardWrite, Color, CursorShape, Frame, KeyAction, KeyInput, MouseAction, MouseButton,
-    MouseInput, NamedKey, Paste, Resize, Scroll, Style, Subscribe, Underline, attrs,
-    client_message::Msg, color, mods, server_message,
+use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesOrdered};
+use pane::{
+    Color, CursorShape, Frame, KeyAction, KeyInput, MouseAction, MouseButton, MouseInput, NamedKey,
+    Paste, Scroll, Style, Underline, attrs, color, input_request::Input as Msg, mods,
+};
+use prost::Message;
+use tilr_bus::{
+    Bus, BusError, ChunkStream, StreamOptions, Subscription, clipboard, close, codes, limits,
+    methods, pane,
 };
 use tokio::time::Instant;
 
-use crate::conn::{Closed, Conn, ConnectError};
+use crate::conn::{Conn, ConnectError};
 use crate::daemon;
 use crate::target::Target;
 
@@ -74,10 +80,6 @@ pub enum Exit {
     Superseded,
 }
 
-/// What `tilr` lists in `Hello.features` to be sent the copies made in the
-/// pane it is attached to.
-pub const FEATURE_CLIPBOARD_WRITE: &str = "clipboard-write";
-
 /// Attach to `pane_id` over `conn` until detached or the pane ends.
 pub async fn run(conn: Conn, target: &Target, client_id: &str, pane_id: &str) -> Result<Exit> {
     let guard = TerminalGuard::enter()?;
@@ -87,7 +89,6 @@ pub async fn run(conn: Conn, target: &Target, client_id: &str, pane_id: &str) ->
         pane_id,
         mouse_captured: false,
         prefix: false,
-        copy: Incoming::default(),
     };
     let outcome = attach.event_loop(conn).await;
     drop(guard);
@@ -102,47 +103,44 @@ struct Attach<'a> {
     mouse_captured: bool,
     /// Ctrl+] was pressed: the next key is a command.
     prefix: bool,
-    /// The copy coming from the pane.
-    copy: Incoming,
 }
 
-/// A copy made in the pane, as its chunks come.
-#[derive(Default)]
-struct Incoming {
-    /// The newest transfer seen; ids only grow on a connection.
-    newest: u64,
-    /// The copy under way: its type, size and what came of it.
-    under_way: Option<(String, u64, Vec<u8>)>,
-}
-
-impl Incoming {
-    /// Take a chunk. Returns what to write to the terminal once a copy of
-    /// text is whole; other types are not passed on. A transfer that another
-    /// one starts before its last chunk is dropped, as are late chunks of it.
-    fn take(&mut self, chunk: ClipboardWrite) -> Option<Vec<u8>> {
-        if chunk.transfer_id < self.newest {
-            return None;
-        }
-        if chunk.transfer_id > self.newest {
-            self.newest = chunk.transfer_id;
-            self.under_way = Some((chunk.mime, chunk.total_size, Vec::new()));
-        }
-        let (_, total_size, data) = self.under_way.as_mut()?;
-        if data.len() as u64 + chunk.data.len() as u64 > *total_size {
-            // More than announced: not a copy to trust.
-            self.under_way = None;
-            return None;
-        }
-        data.extend_from_slice(&chunk.data);
-        if !chunk.last {
-            return None;
-        }
-        let (mime, total_size, data) = self.under_way.take()?;
-        let text = mime
-            .get(..5)
-            .is_some_and(|kind| kind.eq_ignore_ascii_case("text/"));
-        (text && data.len() as u64 == total_size).then(|| osc_52(&data))
+/// Fetch only the text of the announced copy, and only after its successful End.
+async fn fetch_copy(bus: Bus, copy: pane::Copied) -> Result<Option<Vec<u8>>, BusError> {
+    if !copy
+        .mime
+        .get(..5)
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("text/"))
+    {
+        return Ok(None);
     }
+    let request = clipboard::GetRequest {
+        transfer_id: copy.transfer_id,
+    };
+    let mut stream = bus
+        .stream(
+            methods::CLIPBOARD_GET.name,
+            request.encode_to_vec(),
+            StreamOptions::default(),
+        )
+        .await?;
+    let mut data = Vec::new();
+    let mut first = true;
+    while let Some(chunk) = stream.next().await {
+        let chunk: clipboard::ClipboardData = chunk?.decode()?;
+        if chunk.transfer_id != copy.transfer_id
+            || (first
+                && (chunk.pane_id != copy.pane_id
+                    || chunk.mime != copy.mime
+                    || chunk.total_size != copy.total_size))
+            || data.len() as u64 + chunk.data.len() as u64 > copy.total_size
+        {
+            return Ok(None);
+        }
+        first = false;
+        data.extend_from_slice(&chunk.data);
+    }
+    Ok((!first && data.len() as u64 == copy.total_size).then(|| osc_52(&data)))
 }
 
 /// The OSC 52 sequence that puts `data` on the terminal's clipboard.
@@ -160,43 +158,198 @@ fn osc_52(data: &[u8]) -> Vec<u8> {
 /// What one key does.
 enum Keyed {
     Send(Msg),
+    Resize(u16, u16),
     Detach,
     Nothing,
 }
 
-/// Finalize only after all ACKs, within the same short budget as draining them.
-/// Otherwise the disconnected identity expires on the server.
-async fn finish_input(
-    conn: Option<&mut Conn>,
-    delivery: &mut tilr_proto::input::Outbox,
-) -> Result<Exit> {
-    if let Some(live) = conn {
-        let _ = tokio::time::timeout(DETACH_TIMEOUT, async {
-            while delivery.pending().next().is_some() {
-                if let server_message::Msg::InputAck(ack) = live.recv().await? {
-                    delivery.acknowledge(&ack);
+/// One pane and one client_id for the life of this outbox. Store the wire
+/// payload, so replay uses exactly the same sequence and data.
+#[derive(Clone)]
+struct Packet {
+    method: &'static str,
+    payload: Bytes,
+    seq: u64,
+}
+
+impl Packet {
+    async fn send(self, bus: Bus) -> Result<u64, BusError> {
+        let ack: pane::InputAck = bus
+            .call(self.method, self.payload, Default::default())
+            .await?
+            .decode()?;
+        if ack.seq < self.seq {
+            return Err(BusError::bad_reply("pane input was not acknowledged"));
+        }
+        Ok(ack.seq)
+    }
+}
+
+#[derive(Default)]
+struct Delivery {
+    pending: VecDeque<Packet>,
+    bytes: usize,
+    last: u64,
+}
+
+impl Delivery {
+    fn push(&mut self, pane_id: &str, action: Keyed) -> Result<Packet, &'static str> {
+        let seq = self.last.checked_add(1).ok_or("input sequence exhausted")?;
+        let (method, payload) = match action {
+            Keyed::Send(input) => (
+                methods::PANE_INPUT.name,
+                pane::InputRequest {
+                    pane_id: pane_id.into(),
+                    input: Some(input),
+                    input_seq: seq,
+                    ..Default::default()
                 }
+                .encode_to_vec(),
+            ),
+            Keyed::Resize(cols, rows) => (
+                methods::PANE_RESIZE.name,
+                resize(pane_id, cols, rows, seq).encode_to_vec(),
+            ),
+            _ => unreachable!("only input goes into the outbox"),
+        };
+        if self.pending.len() == 4096 || payload.len() > (4 << 20) - self.bytes {
+            return Err("input buffer full: input was not accepted");
+        }
+        let packet = Packet {
+            method,
+            payload: payload.into(),
+            seq,
+        };
+        self.bytes += packet.payload.len();
+        self.last = seq;
+        self.pending.push_back(packet.clone());
+        Ok(packet)
+    }
+
+    fn acknowledge(&mut self, seq: u64) {
+        while let Some(packet) = self.pending.pop_front_if(|p| p.seq <= seq) {
+            self.bytes -= packet.payload.len();
+        }
+    }
+}
+
+type Replies = FuturesOrdered<BoxFuture<'static, Result<u64, BusError>>>;
+
+struct Session {
+    bus: Bus,
+    output: ChunkStream,
+    copies: Option<Subscription>,
+    replies: Replies,
+}
+
+impl Session {
+    /// Reconcile the snapshot taken at disconnect. Input typed during the
+    /// handshake stays in the outbox until the new session is ready.
+    async fn open(
+        bus: &Bus,
+        pane_id: &str,
+        replay: Option<VecDeque<Packet>>,
+    ) -> Result<Self, BusError> {
+        // A cut can also happen before the output stream opens, while
+        // waiting for the subscription, applied counters or replay replies.
+        tokio::select! {
+            result = Self::prepare(bus, pane_id, replay) => result,
+            info = bus.watch_websocket(PING_EVERY, SILENT_FOR) => {
+                Err(info.error.unwrap_or_else(|| BusError::unavailable(info.reason)))
             }
-            live.send(Msg::FinalizeInput(tilr_proto::FinalizeInput {}))
+        }
+    }
+
+    async fn prepare(
+        bus: &Bus,
+        pane_id: &str,
+        replay: Option<VecDeque<Packet>>,
+    ) -> Result<Self, BusError> {
+        let copies = match bus.subscribe(methods::events::PANE_COPIED).await {
+            Ok(sub) => Some(sub),
+            Err(err) if err.code() == codes::DENIED => None,
+            Err(err) => return Err(err),
+        };
+        let mut replies = Replies::new();
+        if let Some(replay) = replay {
+            let counters: pane::AppliedReply = bus
+                .call_typed(
+                    methods::PANE_APPLIED.name,
+                    &pane::AppliedRequest::default(),
+                    Default::default(),
+                )
+                .await?;
+            let applied = counters
+                .applied
+                .into_iter()
+                .find(|ack| ack.pane_id == pane_id)
+                .map_or(0, |ack| ack.seq);
+            for packet in replay.into_iter().filter(|p| p.seq > applied) {
+                replies.push_back(packet.send(bus.clone()).boxed());
+            }
+            while let Some(ack) = replies.next().await {
+                ack?;
+            }
+        }
+        // Refresh after replay, so an older queued resize cannot win.
+        let (cols, rows) = crate::size();
+        let _: pane::InputAck = bus
+            .call_typed(
+                methods::PANE_RESIZE.name,
+                &resize(pane_id, cols, rows, 0),
+                Default::default(),
+            )
+            .await?;
+        let request = pane::OutputRequest {
+            pane_id: pane_id.into(),
+            ..Default::default()
+        };
+        let output = bus
+            .stream(
+                methods::PANE_OUTPUT.name,
+                request.encode_to_vec(),
+                StreamOptions::default().window(limits::PANE_OUTPUT_WINDOW),
+            )
+            .await?;
+        Ok(Self {
+            bus: bus.clone(),
+            copies,
+            output,
+            replies,
+        })
+    }
+
+    fn send(&mut self, packet: Packet) {
+        self.replies
+            .push_back(packet.send(self.bus.clone()).boxed());
+    }
+
+    async fn detach(&mut self) -> Exit {
+        // Only finalize once every admitted input has been acknowledged.
+        let _ = tokio::time::timeout(DETACH_TIMEOUT, async {
+            while let Some(ack) = self.replies.next().await {
+                ack?;
+            }
+            self.bus
+                .call_typed::<_, pane::InputFinalizeReply>(
+                    methods::PANE_INPUT_FINALIZE.name,
+                    &pane::InputFinalizeRequest {},
+                    Default::default(),
+                )
                 .await
         })
         .await;
+        Exit::Detached
     }
-    Ok(Exit::Detached)
 }
 
 impl Attach<'_> {
     fn input_event(&mut self, event: Event) -> Keyed {
         let message = match event {
             Event::Key(key) => return self.key(&key),
-            Event::Mouse(mouse) => mouse_message(self.pane_id, &mouse, self.mouse_captured),
-            Event::Paste(text) => Some(Msg::Paste(Paste {
-                pane_id: self.pane_id.to_owned(),
-                text,
-            })),
-            Event::Resize(cols, rows) if cols > 0 && rows > 0 => {
-                Some(resize(self.pane_id, cols, rows))
-            }
+            Event::Mouse(mouse) => mouse_message(&mouse, self.mouse_captured),
+            Event::Paste(text) => Some(Msg::Paste(Paste { text })),
+            Event::Resize(cols, rows) if cols > 0 && rows > 0 => return Keyed::Resize(cols, rows),
             _ => None,
         };
         message.map_or(Keyed::Nothing, Keyed::Send)
@@ -204,40 +357,31 @@ impl Attach<'_> {
 
     async fn event_loop(&mut self, conn: Conn) -> Result<Exit> {
         let mut input = EventStream::new();
-        let mut delivery = tilr_proto::input::Outbox::default();
-        for ack in &conn.applied_input {
-            delivery.acknowledge(ack);
-        }
-        let mut conn = Some(conn);
-        if let Some(conn) = &mut conn {
-            subscribe(conn, self.pane_id).await?;
-        }
-        let mut ping = tokio::time::interval(PING_EVERY);
+        let mut delivery = Delivery::default();
+        let mut session = Some(Session::open(&conn.bus, self.pane_id, None).await?);
+        drop(conn);
         let mut backoff = Backoff::default();
-        // Whether the server has served the subscription on this connection
-        // (its first frame of the pane); until then a loss is a failed attempt.
         let mut served = true;
         let mut next_attempt = Instant::now();
         loop {
-            let Some(live) = &mut conn else {
-                // Retain input while connecting; the detach prefix remains available.
+            let Some(live) = &mut session else {
                 let (target, client_id, pane_id) = (self.target, self.client_id, self.pane_id);
+                let snapshot = delivery.pending.clone();
+                let last = delivery.last;
                 let wait = next_attempt;
                 let mut pending = std::pin::pin!(async move {
                     tokio::time::sleep_until(wait).await;
-                    reconnect(target, client_id, pane_id).await
+                    reconnect(target, client_id, pane_id, snapshot).await
                 });
                 let outcome = loop {
                     tokio::select! {
                         outcome = &mut pending => break outcome,
                         event = input.next() => {
-                            let Some(event) = event else { return finish_input(None, &mut delivery).await };
+                            let Some(event) = event else { return Ok(Exit::Detached) };
                             match self.input_event(event?) {
-                                Keyed::Detach => return finish_input(None, &mut delivery).await,
-                                Keyed::Send(msg) => {
-                                    if let Err(err) = delivery.push(msg.into()) { status(err)?; }
-                                }
+                                Keyed::Detach => return Ok(Exit::Detached),
                                 Keyed::Nothing => {}
+                                action => if let Err(err) = delivery.push(pane_id, action) { status(err)?; }
                             }
                         }
                     }
@@ -245,28 +389,11 @@ impl Attach<'_> {
                 backoff.attempts += 1;
                 match outcome {
                     Attempt::Connected(mut fresh) => {
-                        for ack in &fresh.applied_input {
-                            delivery.acknowledge(ack);
+                        delivery.acknowledge(last);
+                        for packet in &delivery.pending {
+                            fresh.send(packet.clone());
                         }
-                        let mut failed = None;
-                        for message in delivery.pending() {
-                            if let Err(err) = fresh.send_message(message.clone()).await {
-                                failed = Some(format!("replay interrupted: {err}"));
-                                break;
-                            }
-                        }
-                        if failed.is_none()
-                            && let Err(err) = subscribe(&mut fresh, self.pane_id).await
-                        {
-                            failed = Some(err.to_string());
-                        }
-                        if let Some(why) = failed {
-                            next_attempt = backoff.failed(&why)?;
-                            continue;
-                        }
-                        conn = Some(fresh);
-                        // A new connection numbers its transfers afresh.
-                        self.copy = Incoming::default();
+                        session = Some(fresh);
                         served = false;
                     }
                     Attempt::PaneGone => return Ok(Exit::PaneGone),
@@ -277,71 +404,84 @@ impl Attach<'_> {
                 }
                 continue;
             };
-            let lost = tokio::select! {
-                msg = live.recv() => match msg {
-                    Ok(server_message::Msg::InputAck(ack)) => {
-                        delivery.acknowledge(&ack);
-                        None
+            let bus = live.bus.clone();
+            let mut heartbeat = std::pin::pin!(bus.watch_websocket(PING_EVERY, SILENT_FOR));
+            let mut copy = None;
+            let lost = loop {
+                tokio::select! {
+                    info = &mut heartbeat => {
+                        if info.code == Some(close::SUPERSEDED) { return Ok(Exit::Superseded); }
+                        break info.error.unwrap_or_else(|| BusError::unavailable(info.reason));
                     }
-                    Ok(server_message::Msg::Frame(frame)) if frame.pane_id == self.pane_id => {
-                        if !std::mem::replace(&mut served, true) {
-                            backoff = Backoff::default();
+                    Some(ack) = live.replies.next(), if !live.replies.is_empty() => match ack {
+                        Ok(seq) => delivery.acknowledge(seq),
+                        Err(err) => break err,
+                    },
+                    chunk = live.output.next() => match chunk {
+                        Some(Ok(chunk)) => {
+                            let output: pane::PaneOutput = chunk.decode()?;
+                            if let Some(pane::pane_output::Output::Frame(frame)) = output.output
+                                && frame.pane_id == self.pane_id {
+                                if !std::mem::replace(&mut served, true) {
+                                    backoff = Backoff::default();
+                                }
+                                self.capture_mouse(frame.mouse_tracking)?;
+                                draw(&frame)?;
+                            }
                         }
-                        self.capture_mouse(frame.mouse_tracking)?;
-                        draw(&frame)?;
-                        None
+                        Some(Err(err)) => break err,
+                        None => {
+                            if let Some(end) = live.output.end_payload() {
+                                let exited = pane::PaneExited::decode(end.clone())?;
+                                if exited.pane_id == self.pane_id {
+                                    return Ok(Exit::PaneExited(exited.exit_code));
+                                }
+                            }
+                            break BusError::unavailable("pane output ended");
+                        }
+                    },
+                    Some(event) = async { live.copies.as_mut()?.next().await }, if live.copies.is_some() => {
+                        let offer: pane::Copied = event.decode()?;
+                        if offer.pane_id == self.pane_id {
+                            copy = Some(fetch_copy(bus.clone(), offer).boxed());
+                        }
                     }
-                    Ok(server_message::Msg::ClipboardWrite(chunk)) if chunk.pane_id == self.pane_id => {
-                        if let Some(osc) = self.copy.take(chunk) {
+                    result = async { copy.as_mut().unwrap().await }, if copy.is_some() => {
+                        copy = None;
+                        if let Ok(Some(osc)) = result {
                             let mut out = std::io::stdout().lock();
                             out.write_all(&osc)?;
                             out.flush()?;
                         }
-                        None
                     }
-                    Ok(server_message::Msg::PaneExited(exited)) if exited.pane_id == self.pane_id => {
-                        return Ok(Exit::PaneExited(exited.exit_code));
-                    }
-                    Ok(server_message::Msg::PaneList(list))
-                        if !list.panes.iter().any(|pane| pane.pane_id == self.pane_id) =>
-                    {
-                        return Ok(Exit::PaneGone);
-                    }
-                    Ok(_) => None,
-                    Err(err) if superseded(&err) => return Ok(Exit::Superseded),
-                    Err(err) => Some(err.to_string()),
-                },
-                event = input.next() => {
-                    let Some(event) = event else { return finish_input(Some(live), &mut delivery).await };
-                    match self.input_event(event?) {
-                        Keyed::Detach => return finish_input(Some(live), &mut delivery).await,
-                        Keyed::Send(msg) => match delivery.push(msg.into()) {
-                            Ok(message) => live.send_message(message).await.err().map(|err| err.to_string()),
-                            Err(err) => { status(err)?; None }
-                        },
-                        Keyed::Nothing => None,
-                    }
-                }
-
-                _ = ping.tick() => {
-                    if live.heard.elapsed() > SILENT_FOR {
-                        Some(format!("nothing heard for {}s", SILENT_FOR.as_secs()))
-                    } else {
-                        live.ping().await.err().map(|err| err.to_string())
+                    event = input.next() => {
+                        let Some(event) = event else { return Ok(live.detach().await) };
+                        match self.input_event(event?) {
+                            Keyed::Detach => return Ok(live.detach().await),
+                            Keyed::Nothing => {}
+                            action => match delivery.push(self.pane_id, action) {
+                                Ok(packet) => live.send(packet),
+                                Err(err) => status(err)?,
+                            }
+                        }
                     }
                 }
             };
-            if let Some(why) = lost {
-                conn = None;
-                next_attempt = if served {
-                    status(&format!(
-                        "tilr: disconnected ({why}), reconnecting… (Ctrl+] d detaches)"
-                    ))?;
-                    Instant::now() + RETRY_FIRST
-                } else {
-                    backoff.failed(&why)?
-                };
+            if superseded(&bus).await {
+                return Ok(Exit::Superseded);
             }
+            match lost.code() {
+                codes::NOT_FOUND => return Ok(Exit::PaneGone),
+                codes::UNAVAILABLE | codes::TIMEOUT | codes::BUSY => {}
+                _ => return Err(lost.into()),
+            }
+            session = None;
+            next_attempt = if served {
+                disconnected(&lost.to_string(), None)?;
+                Instant::now() + RETRY_FIRST
+            } else {
+                backoff.failed(&lost.to_string())?
+            };
         }
     }
 
@@ -364,7 +504,7 @@ impl Attach<'_> {
         }
         if std::mem::take(&mut self.prefix) {
             if is_prefix(key) {
-                return key_message(self.pane_id, key).map_or(Keyed::Nothing, Keyed::Send);
+                return key_message(key).map_or(Keyed::Nothing, Keyed::Send);
             }
             if key.code == KeyCode::Char('d')
                 && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
@@ -375,7 +515,7 @@ impl Attach<'_> {
             self.prefix = true;
             return Keyed::Nothing;
         }
-        key_message(self.pane_id, key).map_or(Keyed::Nothing, Keyed::Send)
+        key_message(key).map_or(Keyed::Nothing, Keyed::Send)
     }
 }
 
@@ -399,10 +539,7 @@ impl Backoff {
     /// The current attempt failed: show why on the status line and return
     /// when to try again, doubling the wait up to [`RETRY_LAST`].
     fn failed(&mut self, why: &str) -> Result<Instant> {
-        status(&format!(
-            "tilr: disconnected ({why}), reconnecting… (attempt {}; Ctrl+] d detaches)",
-            self.attempts
-        ))?;
+        disconnected(why, Some(self.attempts))?;
         let next = Instant::now() + self.retry;
         self.retry = (self.retry * 2).min(RETRY_LAST);
         Ok(next)
@@ -411,7 +548,7 @@ impl Backoff {
 
 /// How one reconnect attempt went.
 enum Attempt {
-    Connected(Conn),
+    Connected(Session),
     PaneGone,
     ServerGone,
     Superseded,
@@ -424,8 +561,13 @@ enum Attempt {
 /// Connect again and check the pane is still there. A
 /// connection lost or a request unanswered on the way is a failed attempt,
 /// as a refused connect is.
-async fn reconnect(target: &Target, client_id: &str, pane_id: &str) -> Attempt {
-    let mut fresh = match Conn::connect(target, client_id).await {
+async fn reconnect(
+    target: &Target,
+    client_id: &str,
+    pane_id: &str,
+    replay: VecDeque<Packet>,
+) -> Attempt {
+    let fresh = match Conn::connect(target, client_id).await {
         Ok(fresh) => fresh,
         Err(ConnectError::NoServer(_)) if matches!(target, Target::Local(path) if daemon::stopped(path)) =>
         {
@@ -437,28 +579,19 @@ async fn reconnect(target: &Target, client_id: &str, pane_id: &str) -> Attempt {
     match fresh.list_panes().await {
         Ok(panes) if !panes.iter().any(|pane| pane.pane_id == pane_id) => return Attempt::PaneGone,
         Ok(_) => {}
-        Err(err) if superseded(&err) => return Attempt::Superseded,
+        Err(_) if superseded(&fresh.bus).await => return Attempt::Superseded,
         Err(err) => return Attempt::Failed(format!("{err:#}")),
     }
-    Attempt::Connected(fresh)
+    match Session::open(&fresh.bus, pane_id, Some(replay)).await {
+        Ok(session) => Attempt::Connected(session),
+        Err(_) if superseded(&fresh.bus).await => Attempt::Superseded,
+        Err(err) if err.code() == codes::NOT_FOUND => Attempt::PaneGone,
+        Err(err) => Attempt::Failed(err.to_string()),
+    }
 }
 
-/// The connection was closed as superseded (4000).
-fn superseded(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<Closed>().is_some_and(Closed::superseded)
-}
-
-/// Size the pane to this terminal and watch it; the server answers with
-/// a full frame.
-async fn subscribe(conn: &mut Conn, pane_id: &str) -> Result<()> {
-    // Refresh after replay so an older queued Resize cannot override this size.
-    // Each connection repeats this refresh, even if its previous one was lost.
-    let (cols, rows) = crate::size();
-    conn.send(resize(pane_id, cols, rows)).await?;
-    conn.send(Msg::Subscribe(Subscribe {
-        pane_id: pane_id.to_owned(),
-    }))
-    .await
+async fn superseded(bus: &Bus) -> bool {
+    bus.is_closed() && bus.closed().await.code == Some(close::SUPERSEDED)
 }
 
 /// Ctrl+]. Terminals without the kitty keyboard protocol send it as the
@@ -467,13 +600,24 @@ fn is_prefix(key: &KeyEvent) -> bool {
     key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char(']' | '5'))
 }
 
-fn resize(pane_id: &str, cols: u16, rows: u16) -> Msg {
-    Msg::Resize(Resize {
+fn resize(pane_id: &str, cols: u16, rows: u16, input_seq: u64) -> pane::ResizeRequest {
+    pane::ResizeRequest {
         pane_id: pane_id.to_owned(),
         cols: u32::from(cols),
         rows: u32::from(rows),
+        input_seq,
         ..Default::default()
-    })
+    }
+}
+
+/// Keep the attempt number and detach hint visible even for long socket errors.
+fn disconnected(why: &str, attempt: Option<u32>) -> Result<()> {
+    let prefix = "tilr: disconnected (";
+    let count = attempt.map_or_else(String::new, |n| format!("attempt {n}; "));
+    let suffix = format!("), reconnecting… ({count}Ctrl+] d detaches)");
+    let width = usize::from(crate::size().0).saturating_sub(prefix.len() + suffix.chars().count());
+    let reason: String = why.chars().take(width).collect();
+    status(&format!("{prefix}{reason}{suffix}"))
 }
 
 /// A line on the bottom row, over the pane's screen, until the next frame
@@ -727,7 +871,7 @@ fn proto_mods(modifiers: KeyModifiers) -> u32 {
 /// layout. A character key arrives as the character the layout made, with
 /// Ctrl folded in by the terminal (Ctrl+С on a Russian layout comes as ^C,
 /// read as Ctrl+c), so its physical key is not known and `code` stays empty.
-fn key_message(pane_id: &str, key: &KeyEvent) -> Option<Msg> {
+fn key_message(key: &KeyEvent) -> Option<Msg> {
     let mut mods = proto_mods(key.modifiers);
     let mut codepoint = 0;
     let mut text = String::new();
@@ -787,7 +931,6 @@ fn key_message(pane_id: &str, key: &KeyEvent) -> Option<Msg> {
         text.clear();
     }
     Some(Msg::Key(KeyInput {
-        pane_id: pane_id.to_owned(),
         action: match key.kind {
             KeyEventKind::Press => KeyAction::Press,
             KeyEventKind::Repeat => KeyAction::Repeat,
@@ -805,7 +948,7 @@ const F_CODES: [&str; 12] = [
     "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
 ];
 
-fn mouse_message(pane_id: &str, mouse: &MouseEvent, tracking: bool) -> Option<Msg> {
+fn mouse_message(mouse: &MouseEvent, tracking: bool) -> Option<Msg> {
     let button = |button: TermButton| match button {
         TermButton::Left => MouseButton::Left,
         TermButton::Right => MouseButton::Right,
@@ -822,7 +965,6 @@ fn mouse_message(pane_id: &str, mouse: &MouseEvent, tracking: bool) -> Option<Ms
     };
     if tracking {
         return Some(Msg::Mouse(MouseInput {
-            pane_id: pane_id.to_owned(),
             action: action as i32,
             button: button as i32,
             mods: proto_mods(mouse.modifiers),
@@ -837,7 +979,6 @@ fn mouse_message(pane_id: &str, mouse: &MouseEvent, tracking: bool) -> Option<Ms
         _ => return None,
     };
     Some(Msg::Scroll(Scroll {
-        pane_id: pane_id.to_owned(),
         delta,
         to_bottom: false,
     }))
@@ -851,19 +992,19 @@ mod tests {
     fn a_linked_run_is_drawn_inside_osc_8() {
         let frame = Frame {
             links: vec!["https://example.com/".into()],
-            changed: vec![tilr_proto::Row {
+            changed: vec![pane::Row {
                 y: 0,
                 runs: vec![
-                    tilr_proto::Run {
+                    pane::Run {
                         text: "linked".into(),
                         link: 1,
                         ..Default::default()
                     },
-                    tilr_proto::Run {
+                    pane::Run {
                         text: "plain".into(),
                         ..Default::default()
                     },
-                    tilr_proto::Run {
+                    pane::Run {
                         text: "invalid".into(),
                         link: 2,
                         ..Default::default()
@@ -894,48 +1035,55 @@ mod tests {
             pane_id: "p",
             mouse_captured: false,
             prefix: false,
-            copy: Incoming::default(),
-        }
-    }
-
-    fn chunk(
-        transfer_id: u64,
-        mime: &str,
-        total_size: u64,
-        data: &[u8],
-        last: bool,
-    ) -> ClipboardWrite {
-        ClipboardWrite {
-            transfer_id,
-            pane_id: "p".into(),
-            mime: mime.into(),
-            total_size,
-            data: bytes::Bytes::copy_from_slice(data),
-            last,
         }
     }
 
     #[test]
     fn copied_text_goes_to_the_terminal_as_osc_52() {
-        let mut copy = Incoming::default();
-        let text = "text/plain;charset=utf-8";
-        assert_eq!(copy.take(chunk(1, text, 2, b"h", false)), None);
-        assert_eq!(
-            copy.take(chunk(1, text, 2, b"i", true)).as_deref(),
-            Some(&b"\x1b]52;c;aGk=\x1b\\"[..])
-        );
-        // A copy cut short by a newer one is dropped, and so is a chunk of
-        // it that comes late.
-        assert_eq!(copy.take(chunk(2, text, 8, b"lost", false)), None);
-        assert_eq!(copy.take(chunk(3, text, 5, b"the", false)), None);
-        assert_eq!(copy.take(chunk(2, text, 8, b"late", false)), None);
-        assert_eq!(
-            copy.take(chunk(3, text, 5, b"re", true)).as_deref(),
-            Some(&b"\x1b]52;c;dGhlcmU=\x1b\\"[..])
-        );
-        // Not text, or more than announced: nothing.
-        assert_eq!(copy.take(chunk(4, "image/png", 3, b"png", true)), None);
-        assert_eq!(copy.take(chunk(5, text, 1, b"too much", true)), None);
+        assert_eq!(osc_52(b"hi"), b"\x1b]52;c;aGk=\x1b\\");
+    }
+
+    #[tokio::test]
+    async fn a_silent_broker_cannot_stall_reattachment() {
+        use crate::conn::peer;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = Target::Remote {
+            url: format!("ws://{}", listener.local_addr().unwrap()),
+            token: String::new(),
+        };
+        let (conn, _silent_peer) = tokio::join!(Conn::connect(&target, "client"), async {
+            let mut broker = peer::Peer::accept_ws(&listener).await;
+            broker.greet(peer::ack("owner")).await;
+            broker
+        });
+        let conn = conn.unwrap();
+        // Keep the socket open but answer neither the subscription nor pings.
+        tokio::time::pause();
+        let result = tokio::time::timeout(
+            SILENT_FOR * 2,
+            Session::open(&conn.bus, "p", Some(VecDeque::new())),
+        )
+        .await
+        .expect("session setup did not detect silence");
+        assert!(matches!(result, Err(err) if err.code() == codes::UNAVAILABLE));
+    }
+
+    #[test]
+    fn outbox_overflow_does_not_consume_a_sequence() {
+        let mut delivery = Delivery::default();
+        let large = Keyed::Send(Msg::Paste(Paste {
+            text: "x".repeat(4 << 20),
+        }));
+        assert!(delivery.push("p", large).is_err());
+        for seq in 1..=4096 {
+            assert_eq!(delivery.push("p", Keyed::Resize(80, 24)).unwrap().seq, seq);
+        }
+        assert!(delivery.push("p", Keyed::Resize(81, 24)).is_err());
+        delivery.acknowledge(4095);
+        assert_eq!(delivery.pending.front().unwrap().seq, 4096);
+        assert_eq!(delivery.push("p", Keyed::Resize(81, 24)).unwrap().seq, 4097);
+        delivery.acknowledge(4097);
+        assert_eq!(delivery.bytes, 0);
     }
 
     #[test]
@@ -978,17 +1126,15 @@ mod tests {
 
     #[test]
     fn named_keys_carry_their_physical_key() {
-        let Some(Msg::Key(key)) = key_message("p", &press(KeyCode::Up, KeyModifiers::NONE)) else {
+        let Some(Msg::Key(key)) = key_message(&press(KeyCode::Up, KeyModifiers::NONE)) else {
             panic!();
         };
         assert_eq!(key.code, "ArrowUp");
-        let Some(Msg::Key(key)) = key_message("p", &press(KeyCode::F(5), KeyModifiers::NONE))
-        else {
+        let Some(Msg::Key(key)) = key_message(&press(KeyCode::F(5), KeyModifiers::NONE)) else {
             panic!();
         };
         assert_eq!((key.named, key.code.as_str()), (NamedKey::F5 as i32, "F5"));
-        let Some(Msg::Key(key)) =
-            key_message("p", &press(KeyCode::Char('c'), KeyModifiers::CONTROL))
+        let Some(Msg::Key(key)) = key_message(&press(KeyCode::Char('c'), KeyModifiers::CONTROL))
         else {
             panic!();
         };

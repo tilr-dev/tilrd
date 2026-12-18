@@ -154,6 +154,20 @@ real Linux containers with the same FIFO barrier.
 | An old input acknowledgement cannot leave a later unnumbered resize stale | `an_old_input_ack_cannot_leave_a_later_unnumbered_resize_stale` (`failpoints`) |
 | A pending Hello is superseded before the pane answers | `a_pending_hello_is_superseded_before_the_pane_answers` (`failpoints`) |
 
+## Terminal bus commands and profiles — `crates/tilr/tests/client.rs` and `client/bus.rs`
+
+| Use case | Test |
+|---|---|
+| With no server, profiles and every bus command report the missing server and start nothing | `profiles_and_bus_commands_require_a_running_server` |
+| Without `bus.toml`, list only `panes` (up) and include connected participants | `tilr_bus_ls_lists_panes_and_participants_by_default` |
+| Call a method with binary stdin, a file or a literal, select a provider and report a missing method | `tilr_bus_call_prints_the_reply` |
+| Watch events and print the subject with JSON or base64 | `tilr_bus_sub_prints_events` |
+| Start, list, reload and stop an instance and reload configuration | `tilr_bus_manages_instances` |
+| Mint a restricted token, enforce its rights, revoke it, rotate the key and reject excessive lifetimes | `tilr_bus_token_mints_a_token_that_works` |
+| List empty, invalid and valid launch profiles | `tilr_profiles_lists_the_profiles_of_the_server` |
+| Use a profile's working directory and command, override them and report an unknown name | `tilr_new_with_a_profile_starts_in_the_profiles_directory` |
+| Reconnect after losing an input reply and skip the key already applied | `attach_skips_a_key_already_applied_before_the_reply_was_lost` |
+
 ## The client `tilr` — `crates/tilr/tests/client.rs`
 
 | Use case | Test |

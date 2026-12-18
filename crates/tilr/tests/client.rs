@@ -8,6 +8,11 @@
 #[path = "../../tilrd/tests/common/manifest.rs"]
 mod manifest;
 
+#[path = "../../tilr-bus/tests/common/mod.rs"]
+mod bus_peer;
+
+include!("client/bus.rs");
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -1043,17 +1048,9 @@ fn attached_in_a_terminal_it_types_reconnects_after_a_reload_and_detaches() {
     eventually("the server reloads", || {
         machine.log().contains("resumed after reload")
     });
-    // What is typed while it is away is dropped: type until it shows.
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        terminal.write("echo \"two-$((40+3))\"\r");
-        std::thread::sleep(Duration::from_millis(300));
-        terminal.read();
-        if terminal.seen.contains("two-43") {
-            break;
-        }
-        assert!(Instant::now() < deadline, "no echo after the reload");
-    }
+    // A single command must survive even if the client is still reconnecting.
+    terminal.write("echo \"two-$((40+3))\"\r");
+    terminal.expect("two-43");
     assert_eq!(machine.server_pid(), server);
     terminal.write("\x1dd");
     terminal.expect("[detached from pane");
@@ -1065,78 +1062,52 @@ fn attached_in_a_terminal_it_types_reconnects_after_a_reload_and_detaches() {
 
 /// A WebSocket of the test's own to the machine's server, said `Hello` as
 /// `client_id` (empty: none).
-fn connect_as(
-    machine: &Machine,
-    client_id: &str,
-) -> tokio_tungstenite::tungstenite::WebSocket<std::os::unix::net::UnixStream> {
-    use tilr_proto::{ClientMessage, Hello, ServerMessage, client_message, server_message};
-    use tokio_tungstenite::tungstenite::{Message, client};
-    let stream = std::os::unix::net::UnixStream::connect(machine.socket()).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(15)))
-        .unwrap();
-    let (mut ws, _) = client(tilr_proto::local::URL, stream).unwrap();
-    let hello = client_message::Msg::Hello(Hello {
-        protocol_version: tilr_proto::PROTOCOL_VERSION,
-        client_name: "test".into(),
-        client_id: client_id.into(),
-        ..Default::default()
-    });
-    ws.send(Message::Binary(tilr_proto::encode(&ClientMessage::from(
-        hello,
-    ))))
-    .unwrap();
-    loop {
-        let Message::Binary(packet) = ws.read().unwrap() else {
-            continue;
-        };
-        let reply: ServerMessage = tilr_proto::decode(&packet).unwrap();
-        match reply.msg {
-            Some(server_message::Msg::HelloAck(_)) => return ws,
-            other => assert!(
-                !matches!(other, Some(server_message::Msg::Error(_))),
-                "{other:?}"
-            ),
-        }
-    }
+async fn connect_as(machine: &Machine, client_id: &str) -> tilr_bus::Bus {
+    tilr_bus::Bus::connect(
+        tilr_bus::Transport::UnixWebSocket {
+            path: machine.socket(),
+            credential: None,
+            origin: None,
+        },
+        tilr_bus::ConnectOptions::new("test").client_id(client_id),
+    )
+    .await
+    .unwrap()
 }
 
-/// The client id of the `tilr` viewing the machine's one pane, from the
-/// server's pane list.
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// The client id of the tilr viewing the machine's one pane.
 fn viewer_id(machine: &Machine) -> String {
-    use tilr_proto::{ClientMessage, ListPanes, ServerMessage, client_message, server_message};
-    use tokio_tungstenite::tungstenite::Message;
-    let mut ws = connect_as(machine, "");
-    let deadline = Instant::now() + Duration::from_secs(15);
-    for request_id in 1.. {
-        let list = client_message::Msg::ListPanes(ListPanes { request_id });
-        ws.send(Message::Binary(tilr_proto::encode(&ClientMessage::from(
-            list,
-        ))))
-        .unwrap();
-        let panes = loop {
-            let Message::Binary(packet) = ws.read().unwrap() else {
-                continue;
-            };
-            let reply: ServerMessage = tilr_proto::decode(&packet).unwrap();
-            if let Some(server_message::Msg::PaneList(list)) = reply.msg
-                && list.request_id == request_id
+    runtime().block_on(bus_peer::within(async {
+        let bus = connect_as(machine, "").await;
+        let mut changes = bus.subscribe("pane.changed").await.unwrap();
+        loop {
+            let list: tilr_bus::pane::ListReply = bus
+                .call_typed(
+                    "pane.list",
+                    &tilr_bus::pane::ListRequest {},
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            if let Some(viewer) = list
+                .panes
+                .iter()
+                .flat_map(|pane| &pane.viewed_by)
+                .find(|viewer| viewer.client_name == "tilr")
             {
-                break list.panes;
+                assert!(!viewer.client_id.is_empty());
+                return viewer.client_id.clone();
             }
-        };
-        if let Some(viewer) = panes
-            .iter()
-            .flat_map(|pane| &pane.viewed_by)
-            .find(|viewer| viewer.client_name == "tilr")
-        {
-            assert!(!viewer.client_id.is_empty(), "tilr names its client id");
-            return viewer.client_id.clone();
+            changes.next().await.expect("waiting for the viewer");
         }
-        assert!(Instant::now() < deadline, "no tilr views the pane");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    unreachable!()
+    }))
 }
 
 #[test]
@@ -1172,7 +1143,8 @@ fn an_attach_superseded_by_its_own_client_id_ends() {
     // Another connection says Hello as this tilr, on the same socket: the
     // server lets tilr's go as superseded, and tilr does not take the pane
     // back.
-    let _newer = connect_as(&machine, &id);
+    let runtime = runtime();
+    let _newer = runtime.block_on(connect_as(&machine, &id));
     terminal.expect("[superseded by another connection of this client]");
     let deadline = Instant::now() + Duration::from_secs(15);
     let status = loop {
@@ -1191,11 +1163,10 @@ fn an_attach_superseded_by_its_own_client_id_ends() {
         &terminal.seen[terminal.seen.len().saturating_sub(2000)..]
     );
     assert_eq!(
-        // The forwarding's bus connection is superseded too (`tilrd::bus`); tilr's
-        // own connection once.
         machine
             .log()
-            .matches("client superseded by a newer connection")
+            .lines()
+            .filter(|line| line.contains("tilrd::bus") && line.contains("superseded"))
             .count(),
         1,
         "superseded once:\n{}",
@@ -1257,6 +1228,8 @@ enum Serve {
     ThenClose,
     /// Close after receiving a key, before acknowledging it.
     CloseOnKey,
+    /// Report that the first key was applied before its reply was lost.
+    Applied,
     /// Hello, then it closes on `ListPanes` without answering.
     CloseOnListPanes,
     /// Hello and the pane list, then it closes on Subscribe without a frame.
@@ -1292,19 +1265,31 @@ impl FakeServer {
         let (finalize_tx, finalized) = std::sync::mpsc::channel();
         let (at_tx, accepted_at) = std::sync::mpsc::channel();
         let counter = accepted.clone();
+        listener.set_nonblocking(true).unwrap();
         std::thread::spawn(move || {
-            for (n, stream) in listener.incoming().enumerate() {
-                let Ok(stream) = stream else { return };
-                let _ = at_tx.send(Instant::now());
-                let serve = script[n.min(script.len() - 1)];
-                counter.fetch_add(1, Ordering::SeqCst);
-                let keys = key_tx.clone();
-                let sizes = size_tx.clone();
-                let finalized = finalize_tx.clone();
-                std::thread::spawn(move || {
-                    fake_connection(stream, serve, n + 1, &keys, &sizes, &finalized)
-                });
-            }
+            runtime().block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                for n in 0..usize::MAX {
+                    let serve = script[n.min(script.len() - 1)];
+                    if matches!(serve, Serve::Silent) {
+                        let (mut socket, _) = listener.accept().await.unwrap();
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        tokio::spawn(async move {
+                            let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
+                        });
+                        continue;
+                    }
+                    let peer = bus_peer::Peer::accept_ws(&listener).await;
+                    let _ = at_tx.send(Instant::now());
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let keys = key_tx.clone();
+                    let sizes = size_tx.clone();
+                    let finalized = finalize_tx.clone();
+                    tokio::spawn(async move {
+                        fake_connection(peer, serve, n + 1, &keys, &sizes, &finalized).await
+                    });
+                }
+            })
         });
         Self {
             url,
@@ -1321,137 +1306,130 @@ impl FakeServer {
     }
 }
 
-fn fake_connection(
-    stream: std::net::TcpStream,
+async fn fake_connection(
+    mut peer: bus_peer::Peer,
     serve: Serve,
     number: usize,
-    keys: &std::sync::mpsc::Sender<String>,
-    sizes: &std::sync::mpsc::Sender<(usize, u32, u32)>,
-    finalized: &std::sync::mpsc::Sender<()>,
+    keys: &Sender<String>,
+    sizes: &Sender<(usize, u32, u32)>,
+    finalized: &Sender<()>,
 ) {
-    use tilr_proto::{
-        ClientMessage, Frame, HelloAck, PaneInfo, PaneList, Row, Run, ServerMessage,
-        client_message, server_message,
+    use prost::Message;
+    use tilr_bus::{
+        bus::{self, envelope::Msg},
+        pane::*,
+        server,
     };
-    use tokio_tungstenite::tungstenite::{Message, accept};
-    if let Serve::Silent = serve {
-        std::thread::sleep(Duration::from_secs(60));
-        drop(stream);
-        return;
-    }
-    let Ok(mut ws) = accept(stream) else { return };
-    let send = |ws: &mut tokio_tungstenite::tungstenite::WebSocket<_>, msg| {
-        ws.send(Message::Binary(tilr_proto::encode(&ServerMessage::from(
-            msg,
-        ))))
-    };
-    // Model a pane resized by another client before each connection.
+    let hello = peer.greet(bus_peer::ack("owner")).await;
+    assert_eq!(hello.client_name, "tilr");
     let (mut cols, mut rows) = (132, 43);
-    while let Ok(message) = ws.read() {
-        let Message::Binary(packet) = message else {
-            continue;
-        };
-        let Ok(ClientMessage {
-            msg: Some(msg),
-            input_seq,
-            ..
-        }) = tilr_proto::decode(&packet)
-        else {
-            continue;
-        };
-        let sent = match msg {
-            client_message::Msg::Hello(_) => send(
-                &mut ws,
-                server_message::Msg::HelloAck(HelloAck {
-                    protocol_version: tilr_proto::PROTOCOL_VERSION,
-                    server_version: "fake".into(),
-                    ..Default::default()
-                }),
-            ),
-            client_message::Msg::ListPanes(_) if matches!(serve, Serve::CloseOnListPanes) => {
+    let mut output_id = None;
+    while let Some(envelope) = peer.try_recv().await {
+        let (id, payload) = match envelope.msg.unwrap() {
+            Msg::Subscribe(sub) => (sub.id, Vec::new()),
+            Msg::Credit(credit)
+                if matches!(serve, Serve::ThenClose) && Some(credit.id) == output_id =>
+            {
                 return;
             }
-            client_message::Msg::ListPanes(list) => send(
-                &mut ws,
-                server_message::Msg::PaneList(PaneList {
-                    panes: vec![PaneInfo {
-                        pane_id: FAKE_PANE.into(),
-                        cols: 80,
-                        rows: 24,
+            Msg::Call(call) => (
+                call.id,
+                match call.method.as_str() {
+                    "server.info" => server::InfoReply {
+                        server_version: "fake".into(),
                         ..Default::default()
-                    }],
-                    request_id: list.request_id,
-                }),
-            ),
-            client_message::Msg::FinalizeInput(_) => {
-                let _ = finalized.send(());
-                Ok(())
-            }
-            client_message::Msg::Resize(size) => {
-                (cols, rows) = (size.cols, size.rows);
-                if input_seq != 0 {
-                    send(
-                        &mut ws,
-                        server_message::Msg::InputAck(tilr_proto::InputAck {
-                            pane_id: size.pane_id,
-                            seq: input_seq,
-                        }),
-                    )
-                } else {
-                    Ok(())
-                }
-            }
-            client_message::Msg::Subscribe(_) if matches!(serve, Serve::CloseOnSubscribe) => {
-                return;
-            }
-            client_message::Msg::Subscribe(_) => {
-                let _ = sizes.send((number, cols, rows));
-                let frame = send(
-                    &mut ws,
-                    server_message::Msg::Frame(Frame {
-                        pane_id: FAKE_PANE.into(),
-                        full: true,
-                        cols: 80,
-                        rows: 24,
-                        changed: vec![Row {
-                            y: 0,
-                            runs: vec![Run {
-                                text: format!("fake screen {number}"),
-                                ..Default::default()
-                            }],
+                    }
+                    .encode_to_vec(),
+                    "pane.list" if matches!(serve, Serve::CloseOnListPanes) => return,
+                    "pane.list" => ListReply {
+                        panes: vec![PaneInfo {
+                            pane_id: FAKE_PANE.into(),
+                            cols: 80,
+                            rows: 24,
+                            ..Default::default()
                         }],
-                        ..Default::default()
-                    }),
-                );
-                if let Serve::ThenClose = serve {
-                    std::thread::sleep(Duration::from_millis(200));
-                    let _ = ws.close(None);
-                    let _ = ws.flush();
-                    return;
-                }
-                frame
-            }
-            client_message::Msg::Key(key) => {
-                let _ = keys.send(key.text);
-                if matches!(serve, Serve::CloseOnKey) {
-                    return;
-                }
-                if matches!(serve, Serve::WithoutKeyAck) {
-                    continue;
-                }
-                send(
-                    &mut ws,
-                    server_message::Msg::InputAck(tilr_proto::InputAck {
-                        pane_id: key.pane_id,
-                        seq: input_seq,
-                    }),
-                )
-            }
-            _ => Ok(()),
+                    }
+                    .encode_to_vec(),
+                    "pane.applied" if matches!(serve, Serve::Applied) => AppliedReply {
+                        applied: vec![InputAck {
+                            pane_id: FAKE_PANE.into(),
+                            seq: 1,
+                        }],
+                    }
+                    .encode_to_vec(),
+                    "pane.applied" => AppliedReply::default().encode_to_vec(),
+                    "pane.input_finalize" => {
+                        let _ = finalized.send(());
+                        Vec::new()
+                    }
+                    "pane.resize" => {
+                        let size = ResizeRequest::decode(call.payload).unwrap();
+                        (cols, rows) = (size.cols, size.rows);
+                        InputAck {
+                            pane_id: size.pane_id,
+                            seq: size.input_seq,
+                        }
+                        .encode_to_vec()
+                    }
+                    "pane.output" if matches!(serve, Serve::CloseOnSubscribe) => return,
+                    "pane.output" => {
+                        assert_eq!(call.window, 4 << 20);
+                        output_id = Some(call.id);
+                        let _ = sizes.send((number, cols, rows));
+                        let frame = Frame {
+                            pane_id: FAKE_PANE.into(),
+                            full: true,
+                            cols: 80,
+                            rows: 24,
+                            changed: vec![Row {
+                                y: 0,
+                                runs: vec![Run {
+                                    text: format!("fake screen {number}"),
+                                    ..Default::default()
+                                }],
+                            }],
+                            ..Default::default()
+                        };
+                        let output = PaneOutput {
+                            output: Some(pane_output::Output::Frame(Box::new(frame))),
+                        };
+                        peer.send(Msg::Chunk(bus::Chunk {
+                            id: call.id,
+                            payload: output.encode_to_vec().into(),
+                            ..Default::default()
+                        }))
+                        .await;
+                        continue;
+                    }
+                    "pane.input" => {
+                        let input = InputRequest::decode(call.payload).unwrap();
+                        let Some(input_request::Input::Key(key)) = input.input else {
+                            panic!("expected a key")
+                        };
+                        let _ = keys.send(key.text);
+                        if matches!(serve, Serve::CloseOnKey) {
+                            return;
+                        }
+                        if matches!(serve, Serve::WithoutKeyAck) {
+                            continue;
+                        }
+                        InputAck {
+                            pane_id: input.pane_id,
+                            seq: input.input_seq,
+                        }
+                        .encode_to_vec()
+                    }
+                    other => panic!("unexpected method {other}"),
+                },
+            ),
+            _ => continue,
         };
-        if sent.is_err() {
-            return;
-        }
+        peer.send(Msg::Reply(bus::Reply {
+            id,
+            result: Some(bus::reply::Result::Payload(payload.into())),
+            ..Default::default()
+        }))
+        .await;
     }
 }
 
@@ -1730,8 +1708,6 @@ fn detach_works_while_a_reconnect_attempt_hangs() {
     let server = FakeServer::start(vec![Serve::ThenClose, Serve::Silent]);
     let mut terminal = attach_to_fake(&machine, &server);
     eventually("tilr connects again", || server.accepted() == 2);
-    // Well inside the attempt, which would wait 5 s for an answer.
-    std::thread::sleep(Duration::from_millis(300));
     let start = Instant::now();
     terminal.write("\x1dd");
     terminal.expect("[detached from pane");
@@ -2614,24 +2590,28 @@ esac
 // @spec protocol/input-is-acknowledged-after-application
 #[test]
 fn attach_replays_a_key_when_the_connection_ends_without_an_ack() {
+    check_key_replay(Serve::Fully);
+}
+
+// @spec tilr-cli/reconnect-while-attached
+#[test]
+fn attach_skips_a_key_already_applied_before_the_reply_was_lost() {
+    check_key_replay(Serve::Applied);
+}
+
+fn check_key_replay(after_disconnect: Serve) {
     let machine = Machine::new();
-    let server = FakeServer::start(vec![Serve::CloseOnKey, Serve::Fully]);
+    let server = FakeServer::start(vec![Serve::CloseOnKey, after_disconnect]);
     let mut terminal = attach_to_fake(&machine, &server);
+    let next_key = || server.keys.recv_timeout(Duration::from_secs(10)).unwrap();
     terminal.write("x");
-    assert_eq!(
-        server.keys.recv_timeout(Duration::from_secs(10)).unwrap(),
-        "x"
-    );
-    assert_eq!(
-        server.keys.recv_timeout(Duration::from_secs(10)).unwrap(),
-        "x"
-    );
+    assert_eq!(next_key(), "x");
     terminal.expect("fake screen 2");
     terminal.write("y");
-    assert_eq!(
-        server.keys.recv_timeout(Duration::from_secs(10)).unwrap(),
-        "y"
-    );
+    if matches!(after_disconnect, Serve::Fully) {
+        assert_eq!(next_key(), "x");
+    }
+    assert_eq!(next_key(), "y");
     terminal.write("\x1dd");
     terminal.expect("[detached from pane");
     assert!(terminal.child.wait().unwrap().success());
@@ -2663,7 +2643,7 @@ fn reconnect_restores_terminal_size_before_subscribing() {
     assert_eq!(
         second,
         (2, 80, 24),
-        "reconnect must reclaim the terminal size before Subscribe"
+        "reconnect must reclaim the terminal size before pane.output"
     );
     assert_eq!(first, (1, 80, 24));
     terminal.write("\x1dd");
@@ -2710,4 +2690,109 @@ fn deploy_does_not_start_a_daemon_before_a_failing_service_install() {
     );
     assert!(!machine.dir.join(".local/bin").exists());
     assert!(output.stdout.is_empty());
+}
+
+#[path = "../../../tests/support/profile_files.rs"]
+mod profile_files;
+
+struct Profiles(PathBuf);
+
+impl Profiles {
+    fn new(machine: &Machine) -> Self {
+        // Every ancestor up to the home directory must be private from
+        // other writers. Neither /tmp nor a shared target cache guarantees it.
+        let dir = std::env::home_dir()
+            .unwrap()
+            .join(format!(".tilr-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let profiles = Self(dir);
+        let config = machine.dir.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(
+            config.join("server.toml"),
+            format!("profiles_dir = {:?}", profiles.0),
+        )
+        .unwrap();
+        profiles
+    }
+
+    fn demo(&self) {
+        profile_files::write_in(
+            &self.0,
+            "demo",
+            r#"description = "a demo"
+cwd = "~"
+command = ["sleep", "1000"]
+"#,
+            0o600,
+        );
+    }
+}
+
+impl Drop for Profiles {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn tilr_new_with_a_profile_starts_in_the_profiles_directory() {
+    let machine = Machine::new();
+    let profiles = Profiles::new(&machine);
+    profiles.demo();
+    let id = machine.ok(&["new", "-d", "--profile", "demo"]);
+    let table = machine.ok(&["ps"]);
+    let row = table.lines().nth(1).unwrap();
+    assert!(row.starts_with(id.trim_end()), "{table}");
+    assert!(
+        row.ends_with(&format!(
+            "{}  sleep 1000",
+            std::env::home_dir().unwrap().display()
+        )),
+        "{table}"
+    );
+    let other = machine.ok(&[
+        "new",
+        "-d",
+        "--profile",
+        "demo",
+        "--cwd",
+        ".",
+        "--",
+        "sleep",
+        "900",
+    ]);
+    let table = machine.ok(&["ps"]);
+    let row = table
+        .lines()
+        .find(|line| line.starts_with(other.trim_end()))
+        .unwrap();
+    assert!(
+        row.ends_with(&format!(
+            "{}  sleep 900",
+            std::env::current_dir().unwrap().display()
+        )),
+        "{table}"
+    );
+    let failure = machine.tilr(&["new", "-d", "--profile", "nope"]);
+    assert_eq!(failure.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&failure.stderr),
+        "tilr: create pane: no such profile: nope\n"
+    );
+}
+
+#[test]
+fn tilr_profiles_lists_the_profiles_of_the_server() {
+    let machine = Machine::new();
+    let dir = Profiles::new(&machine);
+    machine.ok(&["new", "-d"]);
+    assert_eq!(machine.ok(&["profiles"]), "");
+    dir.demo();
+    profile_files::write_in(&dir.0, "bad", "invalid [", 0o600);
+    let profiles = machine.ok(&["profiles"]);
+    let lines: Vec<_> = profiles.lines().collect();
+    assert_eq!(lines.len(), 2, "{profiles}");
+    assert!(lines[0].starts_with("bad  error: "), "{profiles}");
+    assert_eq!(lines[1], "demo  -  a demo");
 }

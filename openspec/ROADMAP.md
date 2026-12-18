@@ -125,7 +125,6 @@ dependencies land: `bus-core-services`, `pane-profiles`, `bus-pane-rights`, `bus
 | bus-pane-rights | pane rights (T7): profile and override rights, `own`/`any` access, scoped events | M | bus-broker-core (contract: `AuthzRequest::PaneCreate`/`PaneAccess`) | bus-core-panes, bus-rights | no | ready |
 | sandbox-macos | sandboxed panes on macOS (Seatbelt), CI job `sandbox-macos` | L | bus-broker-core (tasks 1.1, 1.2 need nothing of the server) | sandbox-linux | no | ready |
 | bus-test-clients | `tilr-driver`, the test harness, every test and itests on the bus | XL | bus-core-panes (the contract alone runs no test) | bus-core-panes, bus-core-services | no | ready |
-| bus-tilr-client | `tilr` and `tilrd ps` on the bus; `tilr bus …`, `tilr new --profile`, `tilr profiles` | L | bus-core-panes (attach needs `pane.*`) | bus-core-services, bus-rights, pane-profiles | no | ready |
 | panes-out-of-core | panes served by the pane provider `tilrd panes`, the built-in instance `panes`, not by the core; `[namespaces]`, `bus.authorize`, `Event.scope_owner`; instances across a reload; `tilr.v1` pane messages forwarded to the provider (design T1) | XL | bus-core-panes, bus-instances | bus-core-panes, bus-instances, bus-rights | no | ready |
 | bus-reload | tokens, revocations and renewal times across a reload; `internal.proto` (instances, creator, profile and sandbox across a reload are `panes-out-of-core`'s; from a pre-bus build: a restart, M3) | L | bus-instances (handover of the runner's instances) and `pane-profiles` task 1.1 | bus-rights, bus-core-panes, bus-pane-rights, pane-profiles, sandbox-linux | no | ready |
 | remove-tilr-v1 | `tilr.v1` and `crates/tilr-proto` removed, refusal packet, README "Protocol", main specs in bus terms, release-notes text | L | bus-test-clients and bus-tilr-client (task 1.4, the spec text, may start after bus-broker-core) | every other Phase 7 change | no | ready |
@@ -147,6 +146,7 @@ dependencies land: `bus-core-services`, `pane-profiles`, `bus-pane-rights`, `bus
 
 | change | commit |
 |---|---|
+| bus-tilr-client | [Terminal client and server inspection on the bus](specs/tilr-cli/spec.md) |
 | bus-web | [Tilr Web pages on the bus](specs/bus-web/spec.md) |
 | sandbox-linux | [PR #149](https://github.com/tilr-dev/tilrd/pull/149) |
 | bus-sdk | [PR #148](https://github.com/tilr-dev/tilrd/pull/148) |

@@ -1,12 +1,5 @@
 # Proposal: Move tilr and tilrd ps to the bus, with tilr bus and profiles
 
-Зависит от: bus-core-services, bus-rights, pane-profiles
-
-Стартует после: bus-core-panes (attach needs `pane.*`); мержится после: bus-core-services, bus-rights, pane-profiles
-
-Владеет: `crates/tilr/**`, `crates/tilr/tests/**`, `crates/tilrd/src/ps.rs` and the `ps`
-subcommand path in `crates/tilrd/src/main.rs`, README "tilr".
-
 ## Why
 
 Owner's decisions of 2026-11-17 (`openspec/design/unified-bus.md` T10, O2,
@@ -29,8 +22,9 @@ token); scripts reach the bus through `tilr bus call`.
 - `pane-profiles`: `tilr profiles` lists the server's profiles.
 
 ### Modified Capabilities
-- `tilr-cli`: "Command set" (`profiles`, `bus …`, the bus as its protocol), "new"
-  (`--profile`).
+- `tilr-cli`: commands, startup, bus handshake, profiles, server calls and attach replay.
+- `panes`, `daemon-lifecycle`: hidden `tilrd ps` uses `pane.list` and `server.info`.
+- `client-liveness`: bus clients reconcile input with `pane.applied`.
 
 ## Non-goals
 
