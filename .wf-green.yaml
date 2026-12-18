@@ -1,0 +1,13 @@
+# Linux gates before dev advances main (scripts/wf-green.sh):
+# gitleaks dir --redact --no-banner --exit-code 1 .
+# cargo fmt --all --check
+# cargo clippy --workspace --all-targets --locked -- -D warnings
+# cargo clippy --workspace --all-targets --features tilrd/failpoints --locked -- -D warnings
+# cargo nextest run --workspace --features tilrd/failpoints --locked
+# cargo build -p tilrd --locked
+# scripts/sdk-check.sh
+# cargo +1.99 check --workspace --all-targets --features tilrd/failpoints --locked
+# cargo deny --locked check
+check:
+  argv: [dagger, -m, itests, call, --source, ., --itests, ./itests, --installer, ./scripts/install.sh, wf-green, --tree, .]
+  timeout: 45m

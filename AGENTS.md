@@ -19,10 +19,19 @@ the line.
   cargo clippy --workspace --all-targets --locked -- -D warnings
   cargo clippy --workspace --all-targets --features tilrd/failpoints --locked -- -D warnings
   cargo nextest run --workspace --features tilrd/failpoints --locked
-  cargo deny check
+  cargo deny --locked check
   gitleaks git --redact --no-banner --exit-code 1 --log-opts=HEAD .
   cargo build -p tilrd --locked && scripts/sdk-check.sh   # the bus SDKs in sdk/
   ```
+
+  Before promoting `dev` to `main`, wf-green runs the Linux gates listed in
+  [`.wf-green.yaml`](.wf-green.yaml) through the repository's Dagger module on
+  Debian 12. It runs the full suite and the MSRV check below. Before each commit,
+  scan the history of `HEAD` with `gitleaks git` as above. The promotion check
+  receives a Git archive without `.git`, so it runs `gitleaks dir` on the exported
+  tree before building. Commit fingerprints do not suppress tree findings.
+  Run `scripts/test-wf-green.sh` on Linux with Cargo, rustfmt, clippy and gitleaks
+  to verify that both clippy passes reject Linux-only warnings.
 
   `scripts/sdk-check.sh` (CI's job `sdk`, two tiers as `test`) checks that the generated
   schema code under `sdk/` is what `crates/tilr-bus/proto/` generates
