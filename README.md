@@ -152,7 +152,7 @@ tilr ps                           # the panes of the running server
 
 A client on this machine talks to the server over its [Unix socket](#running-tilrd). A
 client elsewhere connects to `ws://127.0.0.1:7890`, sends `Hello` with the
-[access token](#who-may-connect), and gets `HelloAck`; see [Protocol](#protocol). To reach a
+[access token](#who-may-connect), and gets `HelloAck` over [the bus](#the-bus). To reach a
 server on another machine, forward its port (`ssh -L 7890:127.0.0.1:7890 my-server`) or link
 it to [tilr Cloud](#tilr-cloud) for a tunnel.
 
@@ -160,18 +160,59 @@ it to [tilr Cloud](#tilr-cloud) for a tunnel.
 
 ```sh
 tilr                        # attach to the pane used last, or make one
-tilr new [-d] [--cwd DIR] [-- CMD…]   # a new pane (-d: print its id, do not attach)
+tilr new [-d] [--cwd DIR] [--profile NAME] [-- CMD…]   # a new pane (-d: print its id, do not attach)
 tilr attach [PANE]          # a pane by its id or the start of it (tilr a)
 tilr ls [-q]                # the panes; * marks the one used last (-q: full ids)
 tilr kill [PANE]            # close a pane: the one this runs in, else the one used last
 tilr kill-server            # stop the server: shells end, socket and lock go
 tilr ps                     # the panes with the pids of their processes
+tilr profiles               # launch profiles on this server
+tilr bus --help             # bus calls, subscriptions, instances and credentials
 tilr version                # the client's and the server's builds
 tilr token | update | cloud login|status|logout   # run in the server, see below
 tilr deploy [--service] [--archive FILE] [--cdn URL] user@host  # install over SSH
 tilr service install|uninstall                    # start tilrd at boot, see below
 tilr edit FILE | open URL   # inside a pane: ask the clients watching it to open it
 ```
+
+**Launch profiles.** `tilr profiles` lists each profile by name, sandbox status
+(`sandbox` or `-`) and description. An invalid profile shows `error:` and the reason.
+With no profiles it prints nothing and exits 0. Try `tilr new --profile demo` to use
+the profile's command and working directory. Use `--cwd DIR` or `-- CMD…` to override
+either. Without a profile
+the default directory is the client's current directory.
+
+**Bus commands.** Both `tilr` and `tilrd ps` use `tilr.bus.v1` over WebSocket.
+They need a server that speaks the bus. See [The bus](#the-bus) for methods and rights.
+
+```sh
+tilr bus call pane.list
+tilr bus call test.echo - --target instance:t-1 --timeout 5s
+tilr bus sub 'pane.*'
+tilr bus ls
+tilr bus start t-1
+tilr bus stop t-1
+tilr bus reload t-1          # also --module t or --all
+tilr bus reload-config
+token=$(tilr bus token --name s --call test.echo --ttl 1h)
+tilr bus call test.echo hi --credential "$token"
+tilr bus revoke "$token"    # also --id REVOCATION_ID
+tilr bus rotate-key         # invalidates all tokens issued under the old key
+```
+
+`call METHOD` takes a literal payload, `-` for stdin or `--file PATH`. It defaults to
+`--content-type application/json`, writes reply bytes unchanged and exits 0. A bus
+error prints `<code>: <message>` on stderr and exits 1. `sub PATTERN` prints a subject
+and a space followed by JSON for core events or base64 for other payloads.
+Instance commands print JSON. `tilr bus ls` prints the full `bus.instances` reply,
+including connected participants. Without `bus.toml`, the only instance is
+`panes`, in state `up`.
+
+The owner can mint a base64url token with `--name`
+and rights from `--call`, `--provide`, `--emit`, `--subscribe`, `--control` and
+`--pane`. Use `--origin` to bind a browser origin. Durations use `ms`, `s`, `m` or
+`h`, with a maximum token lifetime of 24 hours. `--credential` applies to one call.
+The server access token for `--connect` is still selected with `--token`.
 
 `tilr deploy user@host` uses your SSH config and agent to install both programs in
 `~/.local/bin` on the remote and start tilrd. It prints `ssh -t user@host '~/.local/bin/tilr'`
@@ -193,13 +234,15 @@ If you see `no local tilrd to fetch the release with`, place `tilrd` next to `ti
 add its directory to `PATH`, or set `TILRD` to its executable path.
 
 **The tmux model.** `tilr` talks to the server of this user on this machine over a Unix
-socket. With no server running it starts one: `tilrd` next to the `tilr` executable, else on
-`PATH`, else `$TILRD`; detached (a grandchild in a session of its own, no controlling
-terminal, stdin from `/dev/null`, its log in `tilrd.log` next to the socket). Two `tilr`
+socket. If the server is absent, `tilr`, `tilr new` and `tilr attach` without a pane
+start it. They look for `tilrd` next to `tilr`, then on `PATH`, then at `$TILRD`. It runs
+detached in its own session with no controlling terminal, stdin from `/dev/null` and
+its log in `tilrd.log` next to the socket. Two `tilr`
 started at once on an empty machine start one server: the first to take the socket's lock
 starts it and hands it the lock (`--lock-fd`), the other waits for its socket. The server
 outlives the terminal: a hung-up SSH session takes `tilr` with it, not the server or its
-shells. `tilr ls`, `kill` and `attach PANE` start nothing.
+shells. `tilr ls`, `kill`, `attach PANE`, `profiles` and every `tilr bus` command
+require a running server and never start one.
 
 **Attached.** The terminal is in raw mode on the alternate screen and shows the pane, sized
 to the terminal (a resize follows). **Ctrl+] is the prefix**: Ctrl+] d detaches, Ctrl+]
@@ -216,7 +259,8 @@ latest `PaneInfo.used_at_ms` (a subscribe, or input).
 connection that drops (a reload of the server, the network) is made again with it 0.1 s
 after the loss, then after waits from 0.1 s doubling to 2 s; the bottom row says
 `disconnected …, reconnecting…` meanwhile. Input stays queued until the pane acknowledges
-application to its PTY and is replayed after reconnect without applying duplicates. The
+application to its PTY. On reconnect the client checks `pane.applied`, replays pending
+input in order and reopens `pane.output` with a 4 MiB window and a full frame. The
 queue holds at most 4 MiB or 4096 messages; a full queue rejects new input with a visible
 `input buffer full` error. An attempt that connects but loses the connection (or gets no
 answer) before the server sends the first frame of the pane on it (the answer to the
@@ -232,7 +276,7 @@ other in a loop. SIGTERM, SIGHUP or SIGINT (`kill -INT`; Ctrl+C is a key for the
 restore the terminal (cooked mode, cursor, main screen) and end `tilr` by that signal,
 printing nothing; the pane goes on.
 
-**Copies.** `tilr` lists `clipboard-write` in `Hello.features`: text a program in the
+**Copies.** `tilr` watches `pane.copied` and reads copies with `clipboard.get`. Text a program in the
 attached pane copies (see [Copying from a pane](#copying-from-a-pane)) is written to the
 terminal as `ESC ] 52 ; c ; <base64> ESC \`, for the terminal to put on the clipboard
 of the user's machine as its settings allow; other types (an image) are not passed on.
@@ -253,7 +297,7 @@ token = "…"
 **Commands run in the server.** `tilr token`, `tilr update [--cdn URL]` and `tilr cloud
 login|status|logout` work on what the server owns (its token, its executable, its link to
 Cloud): `tilr` asks the running server, starting it if needed, to run its own executable
-with those arguments (`ExecStart` with `server_command`, taken on the Unix socket only, with
+with those arguments (`server.command`, taken on the Unix socket only, with
 exec on or off) and shows the output as it comes; Ctrl+C cancels. There is no offline mode:
 a server is started for them. Over `--connect` they are refused: run `tilr` on that machine.
 

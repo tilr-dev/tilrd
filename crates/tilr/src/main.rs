@@ -1,8 +1,9 @@
-//! `tilr`: the terminal client of tilrd, tmux-style. With no server
-//! running, it starts the local one (detached) and connects over its Unix
-//! socket; see `tilr --help`.
+//! Terminal client of tilrd. Bare tilr starts the local server if needed.
+//! See `tilr --help` for the commands that can start a daemon.
 
 mod attach;
+mod bus;
+mod commands;
 mod conn;
 mod daemon;
 mod deploy;
@@ -15,7 +16,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use tilr_proto::PaneInfo;
+use tilr_bus::pane::PaneInfo;
 
 use conn::{Conn, ConnectError};
 use target::Target;
@@ -27,7 +28,8 @@ use target::Target;
     about = "Terminal client of tilrd: attach to its panes from a terminal, tmux-style",
     long_about = "Terminal client of tilrd: attach to its panes from a terminal, tmux-style.\n\n\
         With no command: attach to the pane used last, or make one. The local tilrd is \
-        reached over its Unix socket and started if it is not running.\n\n\
+        reached over its Unix socket. Bare tilr, attach without a pane, new, token, \
+        cloud and update start it if needed.\n\n\
         Attached: Ctrl+] d detaches, Ctrl+] Ctrl+] sends Ctrl+]."
 )]
 struct Cli {
@@ -56,7 +58,10 @@ enum Command {
         /// Only make it and print its id.
         #[arg(short, long)]
         detach: bool,
-        /// Directory to start in. Default: the current one.
+        /// Launch profile on the server.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Directory to start in. Defaults to the profile's directory or the current one.
         #[arg(long)]
         cwd: Option<PathBuf>,
         /// What to run instead of the login shell.
@@ -81,6 +86,11 @@ enum Command {
     KillServer,
     /// The panes with the pids of their processes, as the server lists them.
     Ps,
+    /// List launch profiles on the server.
+    Profiles,
+    /// Call methods, watch events and manage instances and credentials.
+    #[command(subcommand)]
+    Bus(bus::Command),
     /// This client's version and the server's.
     Version,
     /// Print the access token clients on the server's TCP port present.
@@ -232,9 +242,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         println!("tilr {} ({})", env!("TILR_VERSION"), env!("TILR_PLATFORM"));
         match Conn::connect(&target, &client_id).await {
             Ok(conn) => {
-                println!("tilrd {} at {target}", conn.server_version);
-                if !conn.update_channel.is_empty() {
-                    println!("tilrd update channel: {}", conn.update_channel);
+                let info = conn.server_info().await?;
+                println!("tilrd {} at {target}", info.server_version);
+                if !info.update_channel.is_empty() {
+                    println!("tilrd update channel: {}", info.update_channel);
                 }
             }
             Err(ConnectError::NoServer(_)) => println!("tilrd is not running at {target}"),
@@ -246,9 +257,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         if let Target::Remote { .. } = target {
             bail!("server commands run in the local tilrd; on another machine, run tilr there");
         }
-        let mut conn = connect(&target, &client_id, true).await?;
+        let conn = connect(&target, &client_id, true).await?;
         let update = matches!(command, Command::Update { .. });
-        let exit = conn.server_command(&args).await?;
+        let exit = commands::server_command(&conn.bus, &args).await?;
         if update && exit.reason == "reload" {
             // The update replaced the executable and the server reloaded
             // into it, ending the command with it.
@@ -271,22 +282,23 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         command,
         Command::New { .. } | Command::Attach { pane: None }
     );
-    let mut conn = connect(&target, &client_id, start).await?;
+    let conn = connect(&target, &client_id, start).await?;
     match command {
         Command::New {
             detach,
+            profile,
             cwd,
             command,
         } => {
             let (cols, rows) = size();
             let cwd = match cwd {
                 Some(cwd) => std::path::absolute(cwd)?,
+                None if profile.is_some() => PathBuf::new(),
                 None => std::env::current_dir().unwrap_or_default(),
             };
             let pane = conn
-                .create_pane(cols, rows, command, cwd.to_string_lossy().into_owned())
-                .await
-                .context("make a pane")?;
+                .create_pane(cols, rows, command, cwd, profile.unwrap_or_default())
+                .await?;
             if detach {
                 println!("{}", pane.pane_id);
                 return Ok(ExitCode::SUCCESS);
@@ -303,9 +315,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     None => {
                         let (cols, rows) = size();
                         let cwd = std::env::current_dir().unwrap_or_default();
-                        conn.create_pane(cols, rows, Vec::new(), cwd.to_string_lossy().into_owned())
-                            .await
-                            .context("make a pane")?
+                        conn.create_pane(cols, rows, Vec::new(), cwd, String::new())
+                            .await?
                             .pane_id
                     }
                 },
@@ -335,6 +346,11 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             };
             let pane_id = pane.pane_id.clone();
             conn.close_pane(&pane_id).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Bus(command) => bus::run(&conn.bus, command).await,
+        Command::Profiles => {
+            conn.print_profiles().await?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Ps => {
@@ -389,16 +405,20 @@ fn server_command(command: &Command) -> Option<Vec<String>> {
 async fn after_update(target: &Target, client_id: &str) -> Result<ExitCode> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
-        match Conn::connect(target, client_id).await {
-            Ok(conn) => {
-                println!("tilrd {} is running", conn.server_version);
+        let probe = async { Conn::connect(target, client_id).await?.server_info().await };
+        let error = match tokio::time::timeout_at(deadline, probe).await {
+            Ok(Ok(info)) => {
+                println!("tilrd {} is running", info.server_version);
                 return Ok(ExitCode::SUCCESS);
             }
-            Err(err) if tokio::time::Instant::now() >= deadline => {
-                bail!("the server did not come back after the update: {err}")
-            }
-            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            Ok(Err(err)) => err,
+            Err(_) => anyhow::anyhow!("{target} did not answer"),
+        };
+        let next = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
+        if next >= deadline {
+            bail!("the server did not come back after the update: {error}");
         }
+        tokio::time::sleep_until(next).await;
     }
 }
 
@@ -448,7 +468,7 @@ async fn kill_server(target: &Target, client_id: &str) -> Result<ExitCode> {
     let Target::Local(socket) = target else {
         bail!("kill-server stops the local tilrd; a server at --connect is stopped where it runs");
     };
-    let mut conn = match Conn::connect(target, client_id).await {
+    let conn = match Conn::connect(target, client_id).await {
         Ok(conn) => conn,
         Err(ConnectError::NoServer(_)) => bail!("no tilrd runs at {}", socket.display()),
         Err(err) => return Err(err.into()),

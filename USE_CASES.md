@@ -154,6 +154,20 @@ real Linux containers with the same FIFO barrier.
 | An old input acknowledgement cannot leave a later unnumbered resize stale | `an_old_input_ack_cannot_leave_a_later_unnumbered_resize_stale` (`failpoints`) |
 | A pending Hello is superseded before the pane answers | `a_pending_hello_is_superseded_before_the_pane_answers` (`failpoints`) |
 
+## Terminal bus commands and profiles — `crates/tilr/tests/client.rs`
+
+| Use case | Test |
+|---|---|
+| With no server, profiles and every bus command report the missing server and start nothing | `profiles_and_bus_commands_require_a_running_server` |
+| Without `bus.toml`, list only `panes` (up) and include connected participants | `tilr_bus_ls_lists_panes_and_participants_by_default` |
+| Call a method with binary stdin, a file or a literal, select a provider and report a missing method | `tilr_bus_call_prints_the_reply` |
+| Watch pane creation, changes and titles as JSON and custom payloads as base64 | `tilr_bus_sub_prints_events` |
+| Start, list, reload and stop an instance and reload configuration | `tilr_bus_manages_instances` |
+| Mint a restricted token, enforce its rights, revoke it, rotate the key and reject excessive lifetimes | `tilr_bus_token_mints_a_token_that_works` |
+| List empty, invalid and valid launch profiles | `tilr_profiles_lists_the_profiles_of_the_server` |
+| Use a profile's working directory and command, override them and report an unknown name | `tilr_new_with_a_profile_starts_in_the_profiles_directory` |
+| Reconnect after losing an input reply and skip the key already applied | `attach_skips_a_key_already_applied_before_the_reply_was_lost` |
+
 ## The client `tilr` — `crates/tilr/tests/client.rs`
 
 | Use case | Test |
@@ -181,7 +195,7 @@ real Linux containers with the same FIFO barrier.
 | Deploy stops a newly started service when token retrieval fails, preserves other files in shared directories, and clears abandoned staging directories | `deploy_rolls_back_service_start_when_token_fails`, `deploy_rollback_preserves_other_files_in_created_directories`, `deploy_removes_staging_left_by_an_interrupted_install` |
 | Fetch-release checks a foreign-platform archive and rejects a bad checksum without executing its programs | `fetch_release_writes_a_checked_archive`, `fetch_release_refuses_a_bad_checksum` |
 | Copying a private installation keeps destination writers out of unrelated forked children (FIFO-controlled Linux regression) | `copying_a_program_does_not_leak_its_writer_into_an_unrelated_fork` |
-| `tilr update --cdn` runs in the local server against a loopback release feed, updates an isolated installation, and waits for a connection after reload | `tilr_update_runs_the_update_in_the_local_server_and_waits_for_the_reload` |
+| `tilr update --cdn` runs in the local server against a loopback release feed, updates an isolated installation, and waits for the server version after reload, even after a lost reply | `conn::update_wait_tests::update_waits_for_the_version_even_if_the_first_bus_closes_after_hello`, `tilr_update_runs_the_update_in_the_local_server_and_waits_for_the_reload` |
 | The client requests no update execution timeout and keeps waiting through a day of virtual time until the command exits successfully | `conn::update_wait_tests::update_waits_for_command_exit_after_a_long_launch_delay` |
 | `tilr edit` in a pane sends the request to `$TILR_SOCK` with an absolute path | `tilr_edit_in_a_pane_asks_the_server_of_the_pane` |
 | In a terminal (a pty): input gets through, after a server reload the client comes back on its own, Ctrl+] d detaches, the pane stays | `attached_in_a_terminal_it_types_reconnects_after_a_reload_and_detaches` |

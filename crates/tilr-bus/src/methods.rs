@@ -134,6 +134,8 @@ pub const CLIENT: &[Method] = &[HOST_OPEN, SSH_AGENT_REQUEST, SSH_AGENT_CLOSE];
 /// Event subjects the core emits; each with scope `pane:<id>` but `fs.changed.*`.
 pub mod events {
     pub const PANE_CREATED: &str = "pane.created";
+    /// The pane’s updated `PaneInfo` after a title change.
+    pub const PANE_TITLE: &str = "pane.title";
     pub const PANE_CHANGED: &str = "pane.changed";
     pub const PANE_BELL: &str = "pane.bell";
     pub const PANE_COMMAND_FINISHED: &str = "pane.command_finished";

@@ -66,8 +66,6 @@ use super::host::{Host, HostHandle, PaneId, ask_full_frame, gone};
 use crate::link::{self, FrameHead};
 use crate::profile::{self, Error, Snapshot};
 
-/// `pane.title {pane_id, title}`; the payload is the pane's `PaneInfo`.
-pub const PANE_TITLE: &str = "pane.title";
 /// The method that gives the pane families of `/metrics` (D8).
 pub const METRICS_TEXT: &str = "metrics.text";
 
@@ -883,7 +881,7 @@ pub fn panes_changed(h: &mut Host) {
                 let title = old.title != key.title;
                 told.push((methods::events::PANE_CHANGED, id, info.clone()));
                 if title {
-                    told.push((PANE_TITLE, id, info));
+                    told.push((methods::events::PANE_TITLE, id, info));
                 }
             }
             Some(_) => {}
