@@ -154,7 +154,7 @@ real Linux containers with the same FIFO barrier.
 | An old input acknowledgement cannot leave a later unnumbered resize stale | `an_old_input_ack_cannot_leave_a_later_unnumbered_resize_stale` (`failpoints`) |
 | A pending Hello is superseded before the pane answers | `a_pending_hello_is_superseded_before_the_pane_answers` (`failpoints`) |
 
-## Terminal bus commands and profiles — `crates/tilr/tests/client.rs` and `client/bus.rs`
+## Terminal bus commands and profiles — `crates/tilr/tests/client.rs`
 
 | Use case | Test |
 |---|---|
