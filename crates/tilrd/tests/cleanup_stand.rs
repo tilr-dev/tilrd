@@ -37,6 +37,13 @@ async fn server_ready_then_wait_for_interruption() {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixDatagram;
 
+    // The stand waits for the next line, not for the whole start, which the
+    // load of the machine stretches.
+    let progress = |step: &str| {
+        println!("TILR_STAND_PROGRESS {step}");
+        std::io::stdout().flush().unwrap();
+    };
+    progress("started");
     let dir = PathBuf::from(
         std::env::var_os("TILR_STAND_DIR").expect("run through the external cleanup stand"),
     );
@@ -48,6 +55,7 @@ async fn server_ready_then_wait_for_interruption() {
     let exe = if copied {
         let exe = dir.join("tilrd");
         std::fs::copy(env!("CARGO_BIN_EXE_tilrd"), &exe).unwrap();
+        progress("copied");
         exe
     } else {
         PathBuf::from(env!("CARGO_BIN_EXE_tilrd"))
@@ -68,6 +76,7 @@ async fn server_ready_then_wait_for_interruption() {
     let mut message = [0; 64];
     let n = notify.recv(&mut message).expect("server READY=1 event");
     assert_eq!(&message[..n], b"READY=1");
+    progress("server ready");
     if !startup {
         let mut client = Client::connect(&server).await;
         let pane = client.open_pane().await;

@@ -270,7 +270,10 @@ fn main() -> anyhow::Result<ExitCode> {
                 Err(_) => fail::point("state-formats-before-startup")?,
             }
         }
-        fail::state_formats_started()?;
+        if std::env::var_os(reload::CHECK_ENV).is_some() {
+            fail::point("check-successor-before-startup")?;
+        }
+        fail::probe_started()?;
     }
     let exe = exe();
     let mut args = std::env::args_os();

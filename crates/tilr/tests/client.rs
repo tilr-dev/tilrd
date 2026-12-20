@@ -46,6 +46,9 @@ fn copy_program(source: &Path, destination: &Path) {
     );
 }
 
+#[path = "../../../tests/support/fifo.rs"]
+mod fifo;
+
 #[cfg(target_os = "linux")]
 #[test]
 fn copying_a_program_does_not_leak_its_writer_into_an_unrelated_fork() {
@@ -173,6 +176,55 @@ impl Machine {
         let server = bin.join("tilrd");
         copy_program(&Path::new(TILR).with_file_name("tilrd"), &server);
         server
+    }
+
+    /// Wait until the client's local server answers. The bound counts from
+    /// `alive`, the first sign of life of what was launched: until then the
+    /// system is still launching the executable (the first run of a new file
+    /// can take seconds on macOS), which no bound on the answer covers. Each
+    /// poll of that stage reads the clock, so a test drives its held launcher
+    /// from it. A child that ends meanwhile is reported at once.
+    fn wait_for_launch(
+        &self,
+        child: &mut std::process::Child,
+        alive: impl Fn() -> bool,
+        ready: impl Fn() -> bool,
+        now: &mut impl FnMut() -> Instant,
+    ) {
+        let ended = |child: &mut std::process::Child| {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("tilr ended ({status}) before connecting: {}", self.log());
+            }
+        };
+        while !alive() {
+            ended(child);
+            now();
+            std::thread::sleep(POLL);
+        }
+        eventually_with_clock("the client reaches its local server", now, || {
+            if ready() {
+                return true;
+            }
+            ended(child);
+            false
+        });
+    }
+
+    fn attach(&self) -> Terminal {
+        self.attach_with_clock(&mut Instant::now)
+    }
+
+    /// Attach, where the server's first log line is its first sign of life
+    /// (`tilr` creates the log file empty before it starts `tilrd`).
+    fn attach_with_clock(&self, now: &mut impl FnMut() -> Instant) -> Terminal {
+        let mut terminal = Terminal::spawn(self.command(&[]));
+        self.wait_for_launch(
+            &mut terminal.child,
+            || !self.log().is_empty(),
+            || std::os::unix::net::UnixStream::connect(self.socket()).is_ok(),
+            now,
+        );
+        terminal
     }
 
     fn socket(&self) -> PathBuf {
@@ -359,11 +411,57 @@ fn alive(pid: i32) -> bool {
         .unwrap_or(true)
 }
 
-fn eventually(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(15);
+/// How long a wait lasts, and the interval of its polls.
+const WAIT: Duration = Duration::from_secs(15);
+const POLL: Duration = Duration::from_millis(20);
+
+fn eventually(what: &str, done: impl FnMut() -> bool) {
+    eventually_with_clock(what, &mut Instant::now, done);
+}
+
+/// [`eventually`] against a clock of the test's: the deadline is taken at
+/// the first read, and every poll reads it again.
+fn eventually_with_clock(
+    what: &str,
+    now: &mut impl FnMut() -> Instant,
+    mut done: impl FnMut() -> bool,
+) {
+    let deadline = now() + WAIT;
     while !done() {
-        assert!(Instant::now() < deadline, "{what}");
-        std::thread::sleep(Duration::from_millis(20));
+        assert!(now() < deadline, "{what}");
+        std::thread::sleep(POLL);
+    }
+}
+
+/// [`eventually`] for a message: its value, or a panic with `what`.
+fn recv_with_clock<T>(messages: &Receiver<T>, what: &str, now: &mut impl FnMut() -> Instant) -> T {
+    let deadline = now() + WAIT;
+    loop {
+        match messages.recv_timeout(POLL) {
+            Ok(message) => return message,
+            Err(mpsc::RecvTimeoutError::Timeout) => assert!(now() < deadline, "{what}"),
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("{what}: sender gone"),
+        }
+    }
+}
+
+/// The clock of a test that holds a launcher: the first read is the real
+/// time, the second releases the launcher and from then on the clock is
+/// `2 * WAIT` ahead, as if the launch had taken that long. A wait whose
+/// deadline was taken before the release expires; a wait started after the
+/// launch got its full bound.
+fn clock_releasing_the_launcher_on_the_second_read(
+    mut gate: std::fs::File,
+) -> impl FnMut() -> Instant {
+    let mut reads = 0;
+    let mut skew = Duration::ZERO;
+    move || {
+        reads += 1;
+        if reads == 2 {
+            gate.write_all(b"go\n").unwrap();
+            skew = WAIT * 2;
+        }
+        Instant::now() + skew
     }
 }
 
@@ -760,6 +858,15 @@ fn reload_observation_waits_for_install_confirmation() {
 
 #[test]
 fn tilr_update_runs_the_update_in_the_local_server_and_waits_for_the_reload() {
+    update_in_the_local_server(false);
+}
+
+#[test]
+fn a_held_launch_of_tilr_update_does_not_use_up_the_wait_for_the_release_request() {
+    update_in_the_local_server(true);
+}
+
+fn update_in_the_local_server(hold_launch: bool) {
     let mut machine = Machine::new();
     let server_exe = machine.install_copy();
     machine.ok(&["new", "-d"]);
@@ -808,15 +915,33 @@ fn tilr_update_runs_the_update_in_the_local_server_and_waits_for_the_reload() {
             .contains("server commands run in the local tilrd; on another machine, run tilr there")
     );
 
+    let mut held_clock = hold_launch.then(|| {
+        let program = machine.dir.join("bin/tilr-update");
+        let gate = fifo::held_launcher(&program, &machine.tilr);
+        machine.tilr = program;
+        clock_releasing_the_launcher_on_the_second_read(gate)
+    });
+    let mut now = || {
+        held_clock
+            .as_mut()
+            .map_or_else(Instant::now, |clock| clock())
+    };
     let mut update = machine
         .command(&["update", "--cdn", &cdn])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    requested
-        .recv_timeout(Duration::from_secs(15))
-        .expect("the local server requests the release archive");
+    let client = format!("unix (pid {})", update.id());
+    // The connection's log line is the update's first sign of life and the
+    // answer of the server in one: the launch has no bound but its end.
+    let connected = || machine.log().contains(&client);
+    machine.wait_for_launch(&mut update, connected, connected, &mut now);
+    recv_with_clock(
+        &requested,
+        "the local server requests the release archive",
+        &mut now,
+    );
     let mut hidden = HiddenSocket::hide(machine.socket());
     send_archive.send(()).unwrap();
     let mut stdout = BufReader::new(update.stdout.take().unwrap());
@@ -1016,18 +1141,22 @@ impl Terminal {
     }
 
     fn expect(&mut self, what: &str) {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        self.expect_with_clock(what, &mut Instant::now);
+    }
+
+    fn expect_with_clock(&mut self, what: &str, now: &mut impl FnMut() -> Instant) {
+        let deadline = now() + WAIT;
         loop {
             self.read();
             if self.seen.contains(what) {
                 return;
             }
             assert!(
-                Instant::now() < deadline,
+                now() < deadline,
                 "no {what:?} on the terminal: {:?}",
                 &self.seen[self.seen.len().saturating_sub(2000)..]
             );
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(POLL);
         }
     }
 }
@@ -1035,7 +1164,7 @@ impl Terminal {
 #[test]
 fn attached_in_a_terminal_it_types_reconnects_after_a_reload_and_detaches() {
     let machine = Machine::new();
-    let mut terminal = Terminal::spawn(machine.command(&[]));
+    let mut terminal = machine.attach();
     terminal.write("echo \"one-$((40+2))\"\r");
     terminal.expect("one-42");
     // The server reloads (as an update makes it): the client comes back by
@@ -1109,9 +1238,30 @@ fn viewer_id(machine: &Machine) -> String {
 }
 
 #[test]
+fn a_held_server_launch_does_not_use_up_the_wait_for_the_first_answer() {
+    let mut machine = Machine::new();
+    let bin = machine.dir.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    machine.tilr = bin.join("tilr");
+    match std::fs::hard_link(TILR, &machine.tilr) {
+        Ok(()) => {}
+        // The target directory is on another volume.
+        Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+            copy_program(Path::new(TILR), &machine.tilr);
+        }
+        Err(error) => panic!("link {TILR} to {}: {error}", machine.tilr.display()),
+    }
+    let gate = fifo::held_launcher(&bin.join("tilrd"), &Path::new(TILR).with_file_name("tilrd"));
+    let mut now = clock_releasing_the_launcher_on_the_second_read(gate);
+    let mut terminal = machine.attach_with_clock(&mut now);
+    terminal.write("echo \"one-$((40+2))\"\r");
+    terminal.expect_with_clock("one-42", &mut now);
+}
+
+#[test]
 fn reconnects_say_the_same_client_id() {
     let machine = Machine::new();
-    let mut terminal = Terminal::spawn(machine.command(&[]));
+    let mut terminal = machine.attach();
     terminal.write("echo \"client-id-$((40+2))\"\r");
     terminal.expect("client-id-42");
     let before = viewer_id(&machine);
@@ -1134,7 +1284,7 @@ fn reconnects_say_the_same_client_id() {
 #[test]
 fn an_attach_superseded_by_its_own_client_id_ends() {
     let machine = Machine::new();
-    let mut terminal = Terminal::spawn(machine.command(&[]));
+    let mut terminal = machine.attach();
     terminal.write("echo \"one-$((40+2))\"\r");
     terminal.expect("one-42");
     let id = viewer_id(&machine);
@@ -1181,7 +1331,7 @@ fn an_attach_superseded_by_its_own_client_id_ends() {
 fn a_terminated_attach_restores_the_terminal() {
     use std::os::unix::process::ExitStatusExt;
     let machine = Machine::new();
-    let mut terminal = Terminal::spawn(machine.command(&[]));
+    let mut terminal = machine.attach();
     terminal.write("echo \"one-$((40+2))\"\r");
     terminal.expect("one-42");
     assert!(!terminal.cooked(), "raw while attached");

@@ -20,6 +20,8 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 EXIT_DEADLINE = 30
+# Bound each phase separately. Ordinary log output cannot prolong a phase.
+PROGRESS = re.compile(rb"TILR_STAND_PROGRESS (started|copied|server ready)\n")
 READY_DEADLINE = 30
 CHILD = re.compile(rb"TILR_STAND_CHILD pid=(\d+)\n")
 READY = re.compile(rb"TILR_STAND_READY pid=(\d+)\n")
@@ -48,20 +50,22 @@ def build_fixture():
 
 
 def ready_pid(process):
-    """Read the fixture's confirmed-ready event; deadline only bounds a failure."""
-    deadline = time.monotonic() + READY_DEADLINE
+    """Wait for READY, granting each distinct startup step its own deadline."""
     output = bytearray()
+    steps = set()
+    deadline = time.monotonic() + READY_DEADLINE
     while True:
         remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise RuntimeError(f"fixture did not report READY within {READY_DEADLINE} seconds")
-        readable, _, _ = select.select([process.stdout], [], [], remaining)
-        if not readable:
-            raise RuntimeError(f"fixture did not report READY within {READY_DEADLINE} seconds")
+        if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
+            raise RuntimeError(f"no fixture progress for {READY_DEADLINE} seconds before READY")
         chunk = os.read(process.stdout.fileno(), 4096)
         if not chunk:
             raise RuntimeError(f"fixture exited before READY: {output.decode(errors='replace')}")
         output.extend(chunk)
+        progress = set(PROGRESS.findall(output))
+        if progress - steps:
+            steps = progress
+            deadline = time.monotonic() + READY_DEADLINE
         match = READY.search(output)
         if match:
             pid = int(match.group(1))

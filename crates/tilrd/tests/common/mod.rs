@@ -216,7 +216,82 @@ pub struct Server {
     /// tests put their own files there.
     pub dir: PathBuf,
     pub log: Arc<Mutex<Vec<String>>>,
-    pub log_changed: Arc<tokio::sync::Notify>,
+    pub log_changed: Arc<LogEvents>,
+}
+
+/// Wake log waiters on every line and on EOF, including when a server
+/// exits without reporting the outcome of a compatibility probe.
+#[derive(Default)]
+pub struct LogEvents {
+    changed: tokio::sync::Notify,
+    pub eof: std::sync::atomic::AtomicBool,
+}
+
+impl LogEvents {
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.changed.notified()
+    }
+
+    pub fn drain(
+        self: &Arc<Self>,
+        lines: impl Iterator<Item = std::io::Result<String>> + Send + 'static,
+        log: Arc<Mutex<Vec<String>>>,
+    ) {
+        let events = Arc::clone(self);
+        std::thread::spawn(move || {
+            for line in lines.map_while(Result::ok) {
+                log.lock().unwrap_or_else(|err| err.into_inner()).push(line);
+                events.changed.notify_waiters();
+            }
+            events.eof.store(true, Ordering::Release);
+            events.changed.notify_waiters();
+        });
+    }
+
+    /// The request must reach the probe within the harness bound. From
+    /// launch until the startup handshake, wait for the OS, a refusal or EOF.
+    #[cfg(feature = "failpoints")]
+    pub async fn wait_probe(&self, log: &Mutex<Vec<String>>, probe: &str, after: usize) {
+        let launch = format!("launching {probe}");
+        let started = format!("{probe} started");
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        loop {
+            let changed = self.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let eof = self.eof.load(Ordering::Acquire);
+            let (launching, refused) = {
+                let lines = log.lock().unwrap_or_else(|err| err.into_inner());
+                let mut launching = false;
+                let mut refused = false;
+                for line in &lines[after..] {
+                    launching |= line.contains(&launch);
+                    if line.contains(&started) {
+                        return;
+                    }
+                    if line.contains("not reloading:") {
+                        refused = true;
+                        break;
+                    }
+                }
+                (launching, refused)
+            };
+            assert!(
+                !eof && !refused,
+                "successor did not start\n{}",
+                log_text(log)
+            );
+            if launching {
+                changed.await;
+            } else {
+                tokio::time::timeout_at(deadline, changed)
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("server did not launch the successor\n{}", log_text(log))
+                    });
+            }
+        }
+    }
 }
 
 /// Copy diagnostics before panicking: no log guard may survive into unwinding.
@@ -419,7 +494,6 @@ impl Server {
         let mut server = Self::spawn_owned(command, dir);
         let mut lines = BufReader::new(server.child.stderr.take().unwrap()).lines();
         let log = Arc::clone(&server.log);
-        let log_changed = Arc::clone(&server.log_changed);
         let mut addr = None;
         for line in lines.by_ref() {
             let line = line.unwrap();
@@ -435,16 +509,7 @@ impl Server {
         }
         let addr = addr.unwrap_or_else(|| panic!("server did not start: {}", log_text(&log)));
         // Keep draining the log so the server never blocks on it.
-        let sink = Arc::clone(&log);
-        let changed = Arc::clone(&log_changed);
-        std::thread::spawn(move || {
-            for line in lines.map_while(Result::ok) {
-                sink.lock()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .push(line);
-                changed.notify_waiters();
-            }
-        });
+        server.log_changed.drain(lines, log);
         server.addr = addr;
         server
     }
@@ -512,34 +577,27 @@ impl Server {
             .any(|line| line.contains(needle))
     }
 
-    /// Count accepted startup events so a second replacement cannot reuse
-    /// the first probe's event.
-    pub fn formats_started(&self) -> usize {
-        self.log
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .iter()
-            .filter(|line| line.contains("state-formats successor started"))
-            .count()
+    /// Mark the log before a reload so a second replacement cannot reuse
+    /// the first probe's events.
+    pub fn log_position(&self) -> usize {
+        self.log.lock().unwrap_or_else(|err| err.into_inner()).len()
     }
 
-    /// Startup gets the ordinary harness bound. Verdict/client waits begin
-    /// only after this event, separately from launch admission.
+    pub async fn wait_resume_started(&self, after: usize) {
+        #[cfg(feature = "failpoints")]
+        self.log_changed
+            .wait_probe(&self.log, "check-successor", after)
+            .await;
+        #[cfg(not(feature = "failpoints"))]
+        let _ = after;
+    }
+
+    /// Verdict/client waits begin only after launch admission.
     pub async fn wait_formats_started(&self, after: usize) {
         #[cfg(feature = "failpoints")]
-        tokio::time::timeout(TIMEOUT, async {
-            loop {
-                let changed = self.log_changed.notified();
-                tokio::pin!(changed);
-                changed.as_mut().enable();
-                if self.formats_started() > after {
-                    return;
-                }
-                changed.await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("successor did not start\n{}", log_text(&self.log)));
+        self.log_changed
+            .wait_probe(&self.log, "state-formats successor", after)
+            .await;
         #[cfg(not(feature = "failpoints"))]
         let _ = after;
     }
@@ -1174,21 +1232,12 @@ pub async fn pane_before_shell_prompt(
 /// A FIFO kept open at both ends so sending a short release never waits for
 /// a reader. The command under test still blocks until we write a line.
 pub fn activity_fifo(server: &Server, name: &str) -> (PathBuf, std::fs::File) {
-    let fifo = server.dir.join(name);
-    assert!(
-        Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap()
-            .success()
-    );
-    let release = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&fifo)
-        .unwrap();
-    (fifo, release)
+    fifo_in(&server.dir, name)
 }
+
+#[path = "../../../../tests/support/fifo.rs"]
+pub mod fifo;
+pub use fifo::fifo_in;
 
 pub fn release_activity_fifo(release: &mut std::fs::File) {
     use std::io::Write;

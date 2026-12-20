@@ -304,7 +304,7 @@ async fn replacement_waits_for_an_explicit_request_and_keeps_the_shells() {
 
     let staged = dir.join("tilrd.new");
     link_replacement(&exe, &staged);
-    let startup = server.formats_started();
+    let startup = server.log_position();
     std::fs::rename(&staged, &exe).unwrap();
     assert_eq!(client.run(pane_id, "true").await, 0);
     assert!(!server.logged("reloading"));
@@ -317,6 +317,7 @@ async fn replacement_waits_for_an_explicit_request_and_keeps_the_shells() {
     let output = request.output().unwrap();
     assert!(output.status.success(), "{output:?}");
     server.wait_formats_started(startup).await;
+    server.wait_resume_started(startup).await;
     let client = reconnect(&server, client).await;
     server.wait_logged("SIGUSR1 came: reload requested").await;
     assert_pane_survived(&mut server, client, pane_id).await;
@@ -509,7 +510,7 @@ async fn an_executable_that_reads_another_state_format_is_not_reloaded_into() {
         let mut mode = std::fs::metadata(&staged).unwrap().permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
         std::fs::set_permissions(&staged, mode).unwrap();
-        let startup = server.formats_started();
+        let startup = server.log_position();
         std::fs::rename(&staged, &exe).unwrap();
         server.signal("-USR1");
         server.wait_formats_started(startup).await;
@@ -522,10 +523,11 @@ async fn an_executable_that_reads_another_state_format_is_not_reloaded_into() {
     // Differ from the running original, not just the rejected script on disk.
     let staged = dir.join("tilrd.new");
     link_replacement(&running_exe, &staged);
-    let startup = server.formats_started();
+    let startup = server.log_position();
     std::fs::rename(&staged, &exe).unwrap();
     server.signal("-USR1");
     server.wait_formats_started(startup).await;
+    server.wait_resume_started(startup).await;
     let client = reconnect(&server, client).await;
     assert_pane_survived(&mut server, client, pane_id).await;
 }
@@ -904,6 +906,33 @@ fn replace(exe: &Path) {
     std::fs::rename(&staged, exe).unwrap();
 }
 
+/// Where the test clock of [`clocked_server`] starts, in microseconds.
+#[cfg(feature = "failpoints")]
+const CLOCK_START_US: u64 = 1_700_000_000_000_000;
+
+/// A server on a warmed copy of the executable that waits for a successor to
+/// start before it bounds the compatibility check, and runs on a test clock
+/// at [`CLOCK_START_US`]. Returns it with its executable and the clock file.
+#[cfg(feature = "failpoints")]
+fn clocked_server(failpoints: &str) -> (Server, PathBuf, PathBuf) {
+    let dir = Server::scratch_dir();
+    let exe = dir.join("tilrd");
+    link_executable(&exe);
+    let clock = dir.join("clock");
+    set_test_time(&clock, CLOCK_START_US);
+    let server = Server::start_full(
+        dir,
+        &exe,
+        &[],
+        failpoints,
+        &[
+            ("TILR_TEST_STATE_FORMATS_STARTUP", "1"),
+            ("TILR_TEST_TIME_FILE", clock.to_str().unwrap()),
+        ],
+    );
+    (server, exe, clock)
+}
+
 /// A rejected successor leaves the same connection, shell and server in place.
 #[cfg(feature = "failpoints")]
 async fn assert_reload_refused(failpoint: &str, reason: &str) {
@@ -1199,13 +1228,42 @@ async fn a_server_killed_in_the_middle_of_a_reload_leaves_no_shell_behind() {
 #[cfg(feature = "failpoints")]
 #[tokio::test]
 async fn a_second_atomic_replacement_before_exec_keeps_the_shells() {
-    let (mut server, exe) = failing_server("reload-before-exec=pause");
+    let (mut server, exe, clock) = clocked_server("reload-before-exec=pause");
     let pauses = PauseController::bind(&server.dir);
+    let points = server.dir.join("failpoints");
     let mut client = Client::connect(&server).await;
     let pane_id = pane_with_marks(&server, &mut client).await;
 
+    // The formats probe cannot start, as on a machine where the first launch
+    // of a new executable takes seconds. Its time bound must not run yet.
+    std::fs::write(
+        &points,
+        "state-formats-before-startup=pause;check-successor-before-startup=pause",
+    )
+    .unwrap();
     replace(&exe);
+    let startup = server.log_position();
     server.signal("-USR1");
+    let probe = pauses.wait("state-formats-before-startup").await;
+    set_test_time(&clock, CLOCK_START_US + 10_000_000);
+    assert!(
+        !clock.with_extension("check-formats").exists(),
+        "the probe's time bound runs before the probe has started"
+    );
+    probe.release().await;
+    server.wait_formats_started(startup).await;
+
+    // The resume check launches a second process. It needs its own startup
+    // event even though the same executable just reported the formats.
+    let resume = pauses.wait("check-successor-before-startup").await;
+    set_test_time(&clock, CLOCK_START_US + 20_000_000);
+    assert!(
+        !clock.with_extension("check-successor").exists(),
+        "the resume check's time bound runs before the successor has started"
+    );
+    std::fs::write(&points, "").unwrap();
+    resume.release().await;
+
     let paused = pauses.wait("reload-before-exec").await;
     replace(&exe);
     paused.release().await;
@@ -1293,6 +1351,7 @@ async fn a_successor_that_rejects_the_command_line_is_not_reloaded_into() {
         &staged,
         format!(
             "#!/bin/sh\n\
+             if [ -n \"$TILR_RELOAD_CHECK\" ]; then\n{STATE_FORMATS_STARTUP}fi\n\
              for arg; do\n\
              [ \"$arg\" = --socket ] && {{ echo \"error: unexpected argument '--socket' found\" >&2; exit 2; }}\n\
              done\n\
@@ -1303,11 +1362,12 @@ async fn a_successor_that_rejects_the_command_line_is_not_reloaded_into() {
     .unwrap();
     let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
     std::fs::set_permissions(&staged, mode).unwrap();
-    let startup = server.formats_started();
+    let startup = server.log_position();
     std::fs::rename(&staged, &exe).unwrap();
 
     server.signal("-USR1");
     server.wait_formats_started(startup).await;
+    server.wait_resume_started(startup).await;
     server.wait_logged(REFUSED).await;
     // The log names the argument.
     server.wait_logged("unexpected argument '--socket'").await;
@@ -1739,22 +1799,7 @@ async fn a_broken_pipe_after_a_failed_exec_does_not_kill_the_server() {
 #[cfg(feature = "failpoints")]
 #[tokio::test]
 async fn a_storm_of_reload_signals_costs_no_shell() {
-    let dir = Server::scratch_dir();
-    let exe = dir.join("tilrd");
-    link_executable(&exe);
-    let clock = dir.join("clock");
-    const START_US: u64 = 1_700_000_000_000_000;
-    set_test_time(&clock, START_US);
-    let mut server = Server::start_full(
-        dir,
-        &exe,
-        &[],
-        "",
-        &[
-            ("TILR_TEST_STATE_FORMATS_STARTUP", "1"),
-            ("TILR_TEST_TIME_FILE", clock.to_str().unwrap()),
-        ],
-    );
+    let (mut server, _, clock) = clocked_server("");
     let pauses = PauseController::bind(&server.dir);
     let points = server.dir.join("failpoints");
     let mut client = Client::connect(&server).await;
@@ -1771,7 +1816,7 @@ async fn a_storm_of_reload_signals_costs_no_shell() {
     .unwrap();
     server.signal("-USR1");
     let probe = pauses.wait("state-formats-before-startup").await;
-    set_test_time(&clock, START_US + 10_000_000);
+    set_test_time(&clock, CLOCK_START_US + 10_000_000);
     if clock.with_extension("check-formats").exists() {
         // The unhandshaken path publishes its deadline before starting the
         // probe. Force that deadline while the probe still cannot proceed.
@@ -2445,4 +2490,35 @@ mod failpoints {
         })
         .await;
     }
+}
+
+/// The test stand must not give up on the startup event while the opted-in
+/// probe itself is still waiting for the operating system to launch it.
+#[cfg(feature = "failpoints")]
+#[tokio::test]
+async fn a_held_formats_launch_does_not_expire_the_stands_wait() {
+    let (server, _, _) = clocked_server("");
+    let pauses = PauseController::bind(&server.dir);
+    std::fs::write(
+        server.dir.join("failpoints"),
+        "state-formats-before-startup=pause",
+    )
+    .unwrap();
+    let startup = server.log_position();
+    server.signal("-USR1");
+    let probe = pauses.wait("state-formats-before-startup").await;
+    server
+        .wait_logged("launching state-formats successor")
+        .await;
+    tokio::time::pause();
+    let mut started = std::pin::pin!(server.wait_formats_started(startup));
+    assert!(
+        tokio::time::timeout(TIMEOUT * 2, &mut started)
+            .await
+            .is_err(),
+        "the probe is still held"
+    );
+    tokio::time::resume();
+    probe.release().await;
+    tokio::time::timeout(TIMEOUT, started).await.unwrap();
 }

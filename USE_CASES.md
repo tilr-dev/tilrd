@@ -119,6 +119,7 @@ real Linux containers with the same FIFO barrier.
 | Server commands (`tilr token`) go over the Unix socket only, even with `--no-exec`; over TCP they are refused | `server_commands_run_for_local_clients_only` |
 | A server on its socket alone (`--no-listen`) does not reload into an executable that cannot take the socket (`state-formats` without `unix-socket 1`) | `a_server_on_its_socket_alone_does_not_reload_into_one_that_cannot_take_it` |
 | Nor does a server with a TCP port and its socket: the socket would be left with nobody serving it | `a_server_with_a_port_does_not_reload_into_one_that_cannot_take_its_socket` |
+| A launch held before the server runs (a FIFO-gated launcher) does not use up the time the test gives the server to get ready: that time starts at its first log line, an exit is still reported at once | `the_time_to_launch_a_server_is_not_the_time_it_has_to_start` |
 | † A reload refused by the check of the successor: the same connection, new connections through the socket, the lock still held | `a_refused_reload_keeps_the_socket_and_its_lock` |
 | Private test installations share warmed inodes; repeated replacements alternate them and consume the staged path | `warm_executable_links_reuse_inodes_and_replace_repeatedly` |
 | The next test process reclaims warmed executable pairs of exited processes and preserves live processes’ pairs | `reload::warm_executables_do_not_accumulate_between_processes` |
@@ -196,9 +197,11 @@ real Linux containers with the same FIFO barrier.
 | Fetch-release checks a foreign-platform archive and rejects a bad checksum without executing its programs | `fetch_release_writes_a_checked_archive`, `fetch_release_refuses_a_bad_checksum` |
 | Copying a private installation keeps destination writers out of unrelated forked children (FIFO-controlled Linux regression) | `copying_a_program_does_not_leak_its_writer_into_an_unrelated_fork` |
 | `tilr update --cdn` runs in the local server against a loopback release feed, updates an isolated installation, and waits for the server version after reload, even after a lost reply | `conn::update_wait_tests::update_waits_for_the_version_even_if_the_first_bus_closes_after_hello`, `tilr_update_runs_the_update_in_the_local_server_and_waits_for_the_reload` |
+| The release request wait begins when the server logs the update client, even with its launch held by a FIFO | `a_held_launch_of_tilr_update_does_not_use_up_the_wait_for_the_release_request` |
 | The client requests no update execution timeout and keeps waiting through a day of virtual time until the command exits successfully | `conn::update_wait_tests::update_waits_for_command_exit_after_a_long_launch_delay` |
 | `tilr edit` in a pane sends the request to `$TILR_SOCK` with an absolute path | `tilr_edit_in_a_pane_asks_the_server_of_the_pane` |
 | In a terminal (a pty): input gets through, after a server reload the client comes back on its own, Ctrl+] d detaches, the pane stays | `attached_in_a_terminal_it_types_reconnects_after_a_reload_and_detaches` |
+| The first terminal response wait begins once the socket accepts, even with the server launch held by a FIFO | `a_held_server_launch_does_not_use_up_the_wait_for_the_first_answer` |
 | On initial attach and reconnect, a terminal sends its current size before Subscribe, restoring a pane resized by another client | `reconnect_restores_terminal_size_before_subscribing` |
 | An attached `tilr` uses the same client id in `PaneInfo.viewed_by` before and after a server reload | `reconnects_say_the_same_client_id` |
 | `tilr kill` closes a pane by id or via `$TILR_PANE`, waits for each to disappear, and reports `no panes` when none remain | `kill_closes_the_named_pane_and_the_current_one` |
@@ -264,6 +267,7 @@ Cloud repository.
 | A tunnel description that would extend the `cloudflared` config (another service) is rejected | `a_tunnel_that_would_lead_elsewhere_is_refused` |
 | On a server reload the old `cloudflared` is stopped and the successor starts its own | `a_reload_replaces_cloudflared_with_one_of_the_new_server` |
 | A server linked while running connects on its own; one unlinked disconnects | `a_server_linked_while_it_runs_connects_on_its_own` |
+| A delayed cloudflared launch leaves the entire registration wait available (FIFO and virtual time) | `launching_cloudflared_does_not_consume_the_wait_for_registration` |
 | `cloudflared` runs in a process group of its own, not the server's | `cloudflared_is_not_in_the_servers_process_group` |
 | A server killed with SIGKILL leaves a `cloudflared` (one that ignores SIGTERM, so even Linux's parent-death signal leaves it): the next server on the runtime directory stops it before it starts its own, and says so | `a_cloudflared_left_by_a_killed_server_is_stopped` |
 | A `cloudflared` that ignores SIGTERM is killed 3 s into a reload, which then completes; only the successor's runs | `a_cloudflared_ignoring_sigterm_does_not_hold_back_a_reload` |
@@ -438,6 +442,7 @@ state format; platforms other than `linux-aarch64`.
 | † A pane process crashed while taking over: that pane is lost (its shell ended), the others are intact | `a_pane_that_crashes_taking_over_is_lost_and_the_others_carry_on` |
 | † The new version crashed after taking over: the server and all shells are lost (the limit of reloading, there is no way back); no orphaned shells are left | `a_version_that_crashes_taking_over_ends_the_server_and_its_shells` |
 | † The server killed in the middle of a reload: the shells end, no orphans are left | `a_server_killed_in_the_middle_of_a_reload_leaves_no_shell_behind` |
+| The stand continues waiting while the OS holds an opted-in format probe before startup | `a_held_formats_launch_does_not_expire_the_stands_wait` (failpoints) |
 | † The executable replaced again while a reload was under way: no shell is lost | `a_second_atomic_replacement_before_exec_keeps_the_shells` |
 | † The new version panics resuming in its check run: no exec, the same pid, connection and shell, no state or check file left | `a_successor_that_panics_resuming_is_not_reloaded_into` |
 | The new version rejects the server's command line (`--socket`): no exec, the log names the argument, the socket stays | `a_successor_that_rejects_the_command_line_is_not_reloaded_into` |
