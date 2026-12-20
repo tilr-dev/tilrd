@@ -317,6 +317,40 @@ class TilrItests:
         )
 
     @function
+    async def wf_green(self, tree: dagger.Directory) -> str:
+        """Check the complete wf-green export, including SDKs and files outside SOURCE_IGNORE."""
+        # Match the checked Linux x86_64 archives in the CI deny and secrets jobs.
+        deny = dag.http(
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/"
+            "cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz",
+            checksum="sha256:9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f",
+        )
+        gitleaks = dag.http(
+            "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz",
+            checksum="sha256:551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb",
+        )
+        return await (
+            tree.directory("scripts")
+            .docker_build(dockerfile="linux.Dockerfile", platform=dagger.Platform("linux/amd64"))
+            .with_exec(["rustup", "toolchain", "install", "stable", "--profile", "minimal",
+                        "--component", "rustfmt,clippy"])
+            .with_exec(["rustup", "toolchain", "install", "1.99", "--profile", "minimal"])
+            .with_exec(["rustup", "default", "stable"])
+            .with_exec(["/usr/local/lib/tilr/install-tools.sh", "/usr/local/bin", "deno", "uv", "protoc"])
+            .with_file("/tmp/deny.tgz", deny)
+            .with_exec(["tar", "-xzf", "/tmp/deny.tgz", "-C", "/usr/local/bin", "--strip-components=1",
+                        "cargo-deny-0.20.2-x86_64-unknown-linux-musl/cargo-deny"])
+            .with_file("/tmp/gitleaks.tgz", gitleaks)
+            .with_exec(["tar", "-xzf", "/tmp/gitleaks.tgz", "-C", "/usr/local/bin", "gitleaks"])
+            .with_env_variable("CARGO_PROFILE_DEV_DEBUG", "line-tables-only")
+            .with_directory("/src", tree, owner="1000:1000")
+            # Run tests and fetch current advisories even on a repeated export.
+            .with_env_variable("WF_GREEN_RUN", str(uuid.uuid4()))
+            .with_exec(["scripts/wf-green.sh"], use_entrypoint=True)
+            .stdout()
+        )
+
+    @function
     def runtime(self) -> dagger.Container:
         """Runtime image of the scenarios and the Rust tests, with the result runner."""
         if self.distro not in DISTROS:
