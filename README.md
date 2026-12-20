@@ -152,7 +152,7 @@ tilr ps                           # the panes of the running server
 
 A client on this machine talks to the server over its [Unix socket](#running-tilrd). A
 client elsewhere connects to `ws://127.0.0.1:7890`, sends `Hello` with the
-[access token](#who-may-connect), and gets `HelloAck`; see [Protocol](#protocol). To reach a
+[access token](#who-may-connect), and gets `HelloAck` over [the bus](#the-bus). To reach a
 server on another machine, forward its port (`ssh -L 7890:127.0.0.1:7890 my-server`) or link
 it to [tilr Cloud](#tilr-cloud) for a tunnel.
 
@@ -160,18 +160,59 @@ it to [tilr Cloud](#tilr-cloud) for a tunnel.
 
 ```sh
 tilr                        # attach to the pane used last, or make one
-tilr new [-d] [--cwd DIR] [-- CMD…]   # a new pane (-d: print its id, do not attach)
+tilr new [-d] [--cwd DIR] [--profile NAME] [-- CMD…]   # a new pane (-d: print its id, do not attach)
 tilr attach [PANE]          # a pane by its id or the start of it (tilr a)
 tilr ls [-q]                # the panes; * marks the one used last (-q: full ids)
 tilr kill [PANE]            # close a pane: the one this runs in, else the one used last
 tilr kill-server            # stop the server: shells end, socket and lock go
 tilr ps                     # the panes with the pids of their processes
+tilr profiles               # launch profiles on this server
+tilr bus --help             # bus calls, subscriptions, instances and credentials
 tilr version                # the client's and the server's builds
 tilr token | update | cloud login|status|logout   # run in the server, see below
 tilr deploy [--service] [--archive FILE] [--cdn URL] user@host  # install over SSH
 tilr service install|uninstall                    # start tilrd at boot, see below
 tilr edit FILE | open URL   # inside a pane: ask the clients watching it to open it
 ```
+
+**Launch profiles.** `tilr profiles` lists each profile by name, sandbox status
+(`sandbox` or `-`) and description. An invalid profile shows `error:` and the reason.
+With no profiles it prints nothing and exits 0. Try `tilr new --profile demo` to use
+the profile's command and working directory. Use `--cwd DIR` or `-- CMD…` to override
+either. Without a profile
+the default directory is the client's current directory.
+
+**Bus commands.** Both `tilr` and `tilrd ps` use `tilr.bus.v1` over WebSocket.
+They need a server that speaks the bus. See [The bus](#the-bus) for methods and rights.
+
+```sh
+tilr bus call pane.list
+tilr bus call test.echo - --target instance:t-1 --timeout 5s
+tilr bus sub 'pane.*'
+tilr bus ls
+tilr bus start t-1
+tilr bus stop t-1
+tilr bus reload t-1          # also --module t or --all
+tilr bus reload-config
+token=$(tilr bus token --name s --call test.echo --ttl 1h)
+tilr bus call test.echo hi --credential "$token"
+tilr bus revoke "$token"    # also --id REVOCATION_ID
+tilr bus rotate-key         # invalidates all tokens issued under the old key
+```
+
+`call METHOD` takes a literal payload, `-` for stdin or `--file PATH`. It defaults to
+`--content-type application/json`, writes reply bytes unchanged and exits 0. A bus
+error prints `<code>: <message>` on stderr and exits 1. `sub PATTERN` prints a subject
+and a space followed by JSON for core events or base64 for other payloads.
+Instance commands print JSON. `tilr bus ls` prints the full `bus.instances` reply,
+including connected participants. Without `bus.toml`, the only instance is
+`panes`, in state `up`.
+
+The owner can mint a base64url token with `--name`
+and rights from `--call`, `--provide`, `--emit`, `--subscribe`, `--control` and
+`--pane`. Use `--origin` to bind a browser origin. Durations use `ms`, `s`, `m` or
+`h`, with a maximum token lifetime of 24 hours. `--credential` applies to one call.
+The server access token for `--connect` is still selected with `--token`.
 
 `tilr deploy user@host` uses your SSH config and agent to install both programs in
 `~/.local/bin` on the remote and start tilrd. It prints `ssh -t user@host '~/.local/bin/tilr'`
@@ -188,14 +229,20 @@ is active, the new attempt exits before changing the installation. If the subseq
 reload request fails, deploy keeps both new programs, exits non-zero with an explicit
 request error and prints no connection instructions or token.
 
+Deploy uses a local `tilrd` to fetch and verify the release, even with `--archive`.
+If you see `no local tilrd to fetch the release with`, place `tilrd` next to `tilr`,
+add its directory to `PATH`, or set `TILRD` to its executable path.
+
 **The tmux model.** `tilr` talks to the server of this user on this machine over a Unix
-socket. With no server running it starts one: `tilrd` next to the `tilr` executable, else on
-`PATH`, else `$TILRD`; detached (a grandchild in a session of its own, no controlling
-terminal, stdin from `/dev/null`, its log in `tilrd.log` next to the socket). Two `tilr`
+socket. If the server is absent, `tilr`, `tilr new` and `tilr attach` without a pane
+start it. They look for `tilrd` next to `tilr`, then on `PATH`, then at `$TILRD`. It runs
+detached in its own session with no controlling terminal, stdin from `/dev/null` and
+its log in `tilrd.log` next to the socket. Two `tilr`
 started at once on an empty machine start one server: the first to take the socket's lock
 starts it and hands it the lock (`--lock-fd`), the other waits for its socket. The server
 outlives the terminal: a hung-up SSH session takes `tilr` with it, not the server or its
-shells. `tilr ls`, `kill` and `attach PANE` start nothing.
+shells. `tilr ls`, `kill`, `attach PANE`, `profiles` and every `tilr bus` command
+require a running server and never start one.
 
 **Attached.** The terminal is in raw mode on the alternate screen and shows the pane, sized
 to the terminal (a resize follows). **Ctrl+] is the prefix**: Ctrl+] d detaches, Ctrl+]
@@ -212,7 +259,8 @@ latest `PaneInfo.used_at_ms` (a subscribe, or input).
 connection that drops (a reload of the server, the network) is made again with it 0.1 s
 after the loss, then after waits from 0.1 s doubling to 2 s; the bottom row says
 `disconnected …, reconnecting…` meanwhile. Input stays queued until the pane acknowledges
-application to its PTY and is replayed after reconnect without applying duplicates. The
+application to its PTY. On reconnect the client checks `pane.applied`, replays pending
+input in order and reopens `pane.output` with a 4 MiB window and a full frame. The
 queue holds at most 4 MiB or 4096 messages; a full queue rejects new input with a visible
 `input buffer full` error. An attempt that connects but loses the connection (or gets no
 answer) before the server sends the first frame of the pane on it (the answer to the
@@ -228,7 +276,7 @@ other in a loop. SIGTERM, SIGHUP or SIGINT (`kill -INT`; Ctrl+C is a key for the
 restore the terminal (cooked mode, cursor, main screen) and end `tilr` by that signal,
 printing nothing; the pane goes on.
 
-**Copies.** `tilr` lists `clipboard-write` in `Hello.features`: text a program in the
+**Copies.** `tilr` watches `pane.copied` and reads copies with `clipboard.get`. Text a program in the
 attached pane copies (see [Copying from a pane](#copying-from-a-pane)) is written to the
 terminal as `ESC ] 52 ; c ; <base64> ESC \`, for the terminal to put on the clipboard
 of the user's machine as its settings allow; other types (an image) are not passed on.
@@ -249,7 +297,7 @@ token = "…"
 **Commands run in the server.** `tilr token`, `tilr update [--cdn URL]` and `tilr cloud
 login|status|logout` work on what the server owns (its token, its executable, its link to
 Cloud): `tilr` asks the running server, starting it if needed, to run its own executable
-with those arguments (`ExecStart` with `server_command`, taken on the Unix socket only, with
+with those arguments (`server.command`, taken on the Unix socket only, with
 exec on or off) and shows the output as it comes; Ctrl+C cancels. There is no offline mode:
 a server is started for them. Over `--connect` they are refused: run `tilr` on that machine.
 
@@ -298,8 +346,10 @@ otherwise.
 **Sockets.** The Unix socket is always on unless `--no-socket` (not with `--no-listen`). The
 socket is `--socket PATH`, else `$TILR_SOCKET`, else `tilrd.sock` in the runtime directory:
 `$TILR_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/tilr`, else `tilr-<uid>` in the temporary
-directory (`$TMPDIR` on macOS, `/tmp` on Linux). The directory is made 0700 (and must be the
-user's), the socket 0600, and the server checks each connection's peer uid (`SO_PEERCRED`,
+directory (`$TMPDIR` on macOS, `/tmp` on Linux). The directory is made 0700 when it is
+missing; one that is there must be a real directory (not a link) of the user's with nothing
+for group and others, or the server does not start (see "Private files and directories"
+below); the socket is 0600, and the server checks each connection's peer uid (`SO_PEERCRED`,
 `getpeereid`) is its own: on the socket no access token is asked. `tilr` checks the other
 way round before it says anything: the runtime directory must be a directory (not a link)
 of the user's with nothing for group and others, or `tilr` neither connects there nor
@@ -338,7 +388,7 @@ cannot listen there.
 | `--no-auth` | | Do not ask clients for the [access token](#who-may-connect) |
 | `--cloudflared PATH` | `cloudflared` | The `cloudflared` to run for a [tunnel](#tilr-cloud) (also `TILR_CLOUDFLARED`) |
 | `--no-clipboard` | | Turn the [shared clipboard](#pasting-images-the-shared-clipboard) off |
-| `--clipboard-max SIZE` | `20MB` | Largest clipboard upload (`512K`, `20MB`, `1G`) |
+| `--clipboard-max SIZE` | `64MB` | Largest clipboard copy or upload (`512K`, `64MB`, `1G`), overrides `[clipboard] max_bytes` |
 | `--clipboard-ttl SECS` | `300` | How long uploaded content stays; `0` = until replaced |
 | `--client-timeout SECS` | `30` | Drop a client that stays silent, or does not answer the server's pings, this long; `0` = never |
 | `--socks` | the configuration file's `socks`, else off | Serve the [SOCKS proxy](#socks-proxy) on the same port |
@@ -365,8 +415,10 @@ removed, exit 0), SIGHUP ignored, SIGUSR1 one reload.
 On the Unix socket: the user, as above, without a token. On the TCP port a client must send
 the server's access token in `Hello.token`. The server makes the token the first time it
 runs and keeps it in `$XDG_STATE_HOME/tilr/token` (`~/.local/state/tilr`, a directory made
-0700; one that is there already is set to 0700 at start, and one of another user's is
-refused), readable by the user only. To see it, on that machine:
+0700 when it is missing; one that is there already must be the user's own and 0700, else
+the server does not start: it is no longer set to 0700, see "Private files and
+directories"), readable by the user only (0600; a token file open to others stops the
+server and `tilrd token`). To see it, on that machine:
 
 ```sh
 tilr token
@@ -379,6 +431,42 @@ a browser must, with or without the token, come from an allowed origin: `--allow
 else the configuration file's list, else the built-in one. The origin is checked on the
 Unix socket too: a handshake there that carries an `Origin` header not on the list is
 refused (403) as on the port; one without the header passes.
+
+### Private files and directories
+
+The server checks what it keeps private as sshd checks `authorized_keys` (StrictModes), and
+never fixes it for you: it refuses, says what is wrong and the command that fixes it.
+
+- **Secret files:** `token`, `bus-root.key`, `bus-revoked` and `cloud.json` in the state
+  directory. The server checks the open directory descriptor, opens each file relative
+  to it without following a symbolic link, then checks and reads the same descriptor. It requires a regular file, owned by the user the server runs as, with no group or other bits
+  (0600). An unsafe mode produces the path and the fix, for example
+  ``/home/me/.local/state/tilr/token is open to other users (mode 0644); it must be 0600: run
+  `chmod 600 /home/me/.local/state/tilr/token` ``. A bad `token` stops the server at start and
+  `tilrd token`; a bad `cloud.json` is logged (once) and `tilrd cloud status` reports it, the
+  Cloud link is not used; a bad `bus-root.key` or `bus-revoked` makes the server refuse every
+  bus token. There is no setting that relaxes this.
+- **Directories:** the state directory, the runtime directory and the directory of the
+  Unix socket (whatever its path). At start, and when a reload checks its successor (a
+  refused reload leaves the old server running), one that exists must be a real directory
+  (not a link) of the user's with no group or other bits (0700); a missing one is made
+  0700. Example error for a loose directory
+  ``the state directory ~/.local/state/tilr is open to other users (mode 0755);
+  it must be 0700: run `chmod 700 ~/.local/state/tilr` ``. Was: an existing state directory
+  and the default runtime directory were set to 0700, a directory of a non-default socket
+  kept its mode. Now: refused, left as it is.
+- **`strict_modes = false`** in `server.toml` (default `true`) turns only the "directory
+  open to other users" refusal of those three directories into a warning in the log at
+  start and reload, and for `tilrd token` and `tilrd cloud`. A directory of another user,
+  a link, and the secret files stay refused.
+- **A socket in a shared directory.** When the directory of the socket path is
+  world-writable and sticky (like `/tmp`), the server serves the socket at
+  `<dir>/tilr-<uid>/<name>` (the `tilr-<uid>` directory made 0700), so `--socket
+  /tmp/my.sock` is `/tmp/tilr-1000/my.sock`. `tilr` maps `--socket` and `$TILR_SOCKET` the
+  same way, so both reach the same socket.
+
+`tilr` itself keeps its own check of the default runtime directory (see "Sockets") and does
+not read `server.toml`. The token `tilr` reads for a local server is not checked by it.
 
 ### The configuration file
 
@@ -409,6 +497,15 @@ exec = true
 # Where launch profiles live (see "Launch profiles"): absolute or starting
 # with ~. Default: `profiles/` next to this file.
 profiles_dir = "~/.config/tilr/profiles"
+# Refuse a state, runtime or socket directory open to other users (see "Private
+# files and directories"). false: only a warning in the log; a foreign owner, a
+# link and the modes of the secret files (0600) are refused anyway. Default true.
+strict_modes = true
+
+# Shared clipboard limit for copies and uploads, in bytes or as a size
+# in powers of 1024. Default 64MB (67108864 bytes). --clipboard-max wins.
+[clipboard]
+max_bytes = "64MB"
 
 # The files protocol.
 [files]
@@ -552,7 +649,9 @@ What Cloud can and cannot do:
   is not there yet.
 
 The link (`cloud.json`, next to the token) holds a token of the machine's own for Cloud; it
-is not the access token. `--url` or `TILR_CLOUD` names another Cloud than
+is not the access token. Like the token it must be 0600 and the user's: one open to
+others is logged and refused. For an unsafe link file, the exit code of `tilrd cloud status`
+was 0, now 1 (see "Private files and directories"). `--url` or `TILR_CLOUD` names another Cloud than
 `https://wss.tilr.dev`.
 
 ## SOCKS proxy
@@ -730,6 +829,12 @@ The id is the same everywhere a pane shows up:
   pane was started (`--cols` and `--rows` unless 80×24, `--cwd`, the command), then
   ` [shell <pid> in <cwd>]`. While another process group is in the foreground, the suffix
   is ` [shell <pid> in <cwd>: <command>]` (up to 80 bytes of the command line).
+  The command comes from the group leader. If it has exited, the title follows a
+  surviving member of that group. For example, in `cat big.log | less`, it shows
+  `less` after `cat` exits. An unreadable command line falls back to the process
+  name. If no live member is left, a zombie leader's name remains visible on Linux
+  (macOS does not report a zombie's name, so it shows `?`), and an empty group
+  shows `?`.
   The directory follows OSC 7; foreground changes appear within a second, including after
   reload. A title longer than the available argument/environment area is cut. If that
   area cannot hold the start arguments and the start of the suffix, the original arguments
@@ -801,9 +906,11 @@ Rules:
   is in `HelloAck.clipboard_max_bytes`; a client should check before sending and tell the
   user.
 - Content expires after `--clipboard-ttl`.
-- While the clipboard is empty, the server's `xclip` and `wl-paste` hand over to the real
-  tools further down the `PATH`, if any. They also do for anything they do not serve: the
-  primary selection, `wl-paste --watch`, `wl-copy --clear`.
+- For reads from an empty clipboard and requests Tilr does not serve (the primary
+  selection, `wl-paste --watch`, `wl-copy --clear`), the shims try the next real tool
+  of the same name on `PATH`. If none is installed, an empty read reports
+  `the tilr clipboard is empty and no other <tool> is installed`. Unsupported requests
+  report `not served by the tilr clipboard and no other <tool> is installed`.
 
 Limits of this approach:
 
@@ -838,13 +945,22 @@ computer, as it does over ssh in a terminal that takes OSC 52, and as in tmux.
 
 Rules:
 
+- After publishing a copy, the shim sends the server a `clipboard-write` request with
+  the file's inode (`copy_id`), MIME type (`mime`) and hex SHA-256 digest of the bytes
+  (`sha256`). The server forwards the stored copy only if all three match. This keeps
+  a delayed request from sending another pane's copy when the inode is reused.
+  An older shim that omits the digest gets an explicit error. The copy stays in the
+  shared clipboard and no client receives it. Use the shims from the updated server.
 - A copy nobody takes (no client that takes copies watches the pane) stays only in the
   server's clipboard: it is not handed to a real `xclip` / `wl-copy`, and a client that
   attaches later is not sent it. The shim exits 0 either way.
-- A copy over `--clipboard-max` is refused: the shim exits 1 with `too large: …, the
-  clipboard takes at most …` and the clipboard keeps what it held; an OSC 52 copy over it
-  is dropped, with `clipboard: a copy over the limit was dropped` in the log. The panes
-  have the limit in `TILR_CLIPBOARD_MAX` (bytes).
+- The copy limit was `20MB` and now defaults to `64MB`. Set `max_bytes` under
+  `[clipboard]` in the [configuration file](#the-configuration-file) or override it
+  with `--clipboard-max`. Above the limit the shim exits 1 with
+  `too large: …, the clipboard takes at most …` and the clipboard keeps what it held.
+  The server drops oversized OSC 52 copies and logs
+  `clipboard: a copy over the limit was dropped`. Panes get the limit in bytes in
+  `TILR_CLIPBOARD_MAX`.
 - A newer copy ends one still being sent to a client: a program copying in a loop holds one
   copy per client in the server, the last.
 - OSC 52 reads (`?`) are never answered: a program in a pane cannot read the user's
@@ -884,18 +1000,27 @@ remain; newly printed hyperlinks work normally.
 
 A process is exec'd with the arguments it was started with, so it looks the same in `ps`
 before and after. What it hands to its successor goes into a file in the runtime directory
-that the successor finds by name: `server-<pid>.state` for the supervisor (an exec keeps the
-pid; it lists the instances), `panes-<pid>.state` for the pane provider (the pane table with
-each pane's creator, profile and sandbox flag), `panes/<pane id>.state` for a pane. The
+that the successor finds by name. The supervisor writes its instances and broker state
+to `server-<pid>.state`. The pane provider writes the pane table with each pane's creator,
+profile and sandbox flag to `panes-<pid>.state`. Each pane writes `panes/<pane id>.state`. The
 successor removes the file as it reads it. The files are readable by the user only: a pane's holds its screen and the input not yet
 delivered. A state file is written whole or not at all (a temporary file next to it, synced
 and renamed): on a full disk the reload does not happen, that process carries on as it was,
 and nothing half-written is left.
 
+The private pane link and reload messages live in `crates/tilrd/proto/internal.proto`.
+Inside `supervisor-state 3`, `bus-state 1` carries revocation IDs and their deadlines,
+including the separate deadlines for tokens superseded by renewal. The successor combines
+them with `bus-revoked`, keeping the later deadline for each entry. A renewed token still
+works after reload and its predecessor stays revoked. An unreadable revocation file still
+blocks all tokens.
+
 What to know:
 
 - Client connections are dropped by a reload. Clients reconnect and find the panes as they
-  were. A file write (`FsWrite`) cut by it fails and leaves the file as it was: each write
+  were. A WebSocket participant reconnecting with a valid token for the same identity
+  can list its own panes with `pane.list` again.
+- A file write (`FsWrite`) cut by a reload fails and leaves the file as it was. Each write
   notes its temporary file in `writes/` of the runtime directory, and a server that starts
   (or has just reloaded) removes the temporary files of writes whose process is gone or was
   itself.
@@ -910,6 +1035,11 @@ What to know:
   does not say `unix-socket 1` there either: the socket would be left with nobody serving
   it. A refused reload keeps the socket and its lock served, so `tilr` finds the same
   server.
+- A build from before the bus writes `supervisor-state 2`. It refuses the bus build
+  (`reads supervisor-state format 3, this server writes 2`) and keeps its clients and
+  shells running. To switch, finish your work and restart the server. This closes open
+  shells. The bus build checks for `supervisor-state 3`, `pane-state 3`, `panes-state 1`
+  and `bus-state 1` before handing over.
 - Then, before it stops anything, the server has the new file show that it can resume: it
   runs it with the server's own command line and environment and `TILR_RELOAD_CHECK` naming
   a copy of the state it would hand over (`server-<pid>.check.state`). That run parses the
@@ -1283,8 +1413,8 @@ the subscribers that may access the pane as its creator made it; `clipboard.get`
 `transfer_id` streams the content until a newer copy replaces it, then answers `not_found`.
 An OSC 52 copy is the pane provider's to hand over: it offers it to the clipboard with
 `clipboard.offer`, naming the pane's creator, and the server keeps it and tells it as above
-only with the clipboard on and within `--clipboard-max` (over it: `bad_request` and the log
-line of a copy over the limit). A copy from `xclip`/`wl-copy` comes to the server directly,
+only with the clipboard on and within the configured limit. An oversized offer returns
+`bad_request` and logs the dropped copy. A copy from `xclip`/`wl-copy` goes to the server,
 which takes the pane's creator from `pane.list` (asked then, within 2 s, for a pane it has
 not listed yet; a pane the pane provider does not list is refused).
 
@@ -1533,6 +1663,48 @@ and may do only what its token lists (least privilege; design R1-R9 in
   rotation. Token bytes never appear in the log.
 
 ### Tilr Web
+
+The host connects as the owner over the Unix socket or with the TCP access token. For
+each plugin it calls `bus.token` with the name `web:<plugin id>`, the page's `origin`, a
+`ttl_ms` of at most 24 hours and the rights from the plugin's manifest. For example, a
+`TokenRequest` for a plugin that runs a demo pane and handles notifications could be
+written in protobuf text format as follows.
+
+```text
+name: "web:demo"
+origin: "tilr://app"
+ttl_ms: 3600000
+call: "pane.create"
+call: "pane.list"
+call: "pane.output"
+pane: "profile:demo"
+pane: "access:own"
+subscribe: "pane.bell"
+provide: "ui.notify"
+```
+
+The host gives the page its `TokenReply.credential` and expiry and keeps the owner
+connection private. The page opens a WebSocket with subprotocol `tilr.bus.v1` and sends
+the credential in `Hello`. The browser sets `Origin`. A disallowed origin gets HTTP 403
+before `Hello`. The list comes from `--allow-origin`, else `allow_origins` in
+`server.toml`, else the defaults `tilr://app`, `tilr://tilr`, `http://127.0.0.1:7891`
+and `http://localhost:7891`. A missing header passes the handshake. With the example
+token, any other allowed origin or a missing header gets `denied` at `Hello` with
+reason `origin`. Appending `check if origin("tilr://app");` to an unbound token
+enforces the same restriction. Renew the original token and reapply any appended checks.
+
+With the `demo` profile configured, the page can create a pane, stream its output and
+subscribe to its bell events. Each window can offer `ui.notify` in `Hello.provides`
+with `select` set to `LAST_ACTIVE` and send `Activate` on focus. An untargeted call goes
+to the last window to activate, or the last to connect if none has activated. Events
+reach every subscribed window. Closing a window fails its in-flight calls with
+`unavailable`. New calls go to the remaining provider or get `unavailable` if none remains.
+
+In the second half of the token's life, call `bus.renew` with an empty `RenewRequest`.
+Send `RenewReply.credential` in `CredentialUpdate` on the same connection and keep it for
+the next `Hello` on reconnect. Each window using the name `web:demo` is still
+`token:web:demo`. Its panes keep that `created_by` value, so `pane.list` with
+`access:own` finds them again.
 
 ## Protocol
 

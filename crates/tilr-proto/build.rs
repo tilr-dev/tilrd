@@ -14,4 +14,15 @@ fn main() {
         ])
         .compile_protos(&["proto/tilr.proto"], &["proto"])
         .expect("failed to compile tilr.proto");
+    if !cfg!(feature = "internal") {
+        return;
+    }
+    println!("cargo:rerun-if-changed=../tilrd/proto/internal.proto");
+    prost_build::Config::new()
+        .extern_path(".tilr.v1", "crate")
+        .compile_protos(
+            &["../tilrd/proto/internal.proto"],
+            &["../tilrd/proto", "proto"],
+        )
+        .expect("failed to compile internal.proto");
 }

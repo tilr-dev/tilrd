@@ -8,11 +8,55 @@ use std::path::{Path, PathBuf};
 use tilr_bus::proto::tilr::bus::v1 as wire;
 use tilr_bus::{Bus, BusError, CallOptions, ConnectOptions, Credential, Transport};
 
+use super::bus_instances::{instance_socket, instance_with, token_module, wait_tokens};
 use super::bus_panes::call;
 use super::bus_streams::bounded;
 
 use super::Server;
 use super::bus::{BusOptions, BusServer, TestRuntime};
+
+/// A scratch file for what a socket instance hands out, removed when dropped.
+pub fn token_file(name: &str) -> (PathBuf, Scratch) {
+    let dir = Scratch(Server::scratch_dir());
+    std::fs::create_dir_all(&dir.0).unwrap();
+    (dir.0.join(name), dir)
+}
+
+/// A socket instance `name` of its own module (which writes its socket token to
+/// `file`) with `rights`.
+pub fn socket_instance(name: &str, file: &Path, rights: &[(&str, &[&str])]) -> String {
+    let module = format!("m-{name}");
+    format!(
+        "{}{}",
+        token_module(&module, file),
+        instance_with(name, &module, "connect = \"socket\"\n", rights, &[])
+    )
+}
+
+/// The test's connection as the socket instance `name` (once its process wrote its
+/// socket token to `file`); it holds the token the server minted for it.
+pub async fn as_instance_with(
+    server: &BusServer,
+    name: &str,
+    file: &Path,
+    options: ConnectOptions,
+) -> Bus {
+    let token = wait_tokens(server, name, file, 1).await.remove(0);
+    let bus = bounded(
+        name,
+        Bus::connect(
+            Transport::Socket {
+                path: instance_socket(server, name),
+                token,
+            },
+            options,
+        ),
+    )
+    .await
+    .unwrap_or_else(|err| panic!("{name}'s own connection: {err}"));
+    assert_eq!(bus.identity(), format!("instance:{name}"));
+    bus
+}
 
 /// The rights of a token, as `bus.token` takes them.
 #[derive(Clone, Debug, Default)]
@@ -92,6 +136,20 @@ pub async fn try_mint(
     )
     .await?;
     Ok((Credential::from_bytes(reply.credential.clone()), reply))
+}
+
+/// Revoke a token family by the id returned by `bus.token`.
+pub async fn revoke_id(bus: &Bus, revocation_id: &str) -> Result<wire::RevokeReply, BusError> {
+    bus.call_typed::<_, wire::RevokeReply>(
+        "bus.revoke",
+        &wire::RevokeRequest {
+            what: Some(wire::revoke_request::What::RevocationId(
+                revocation_id.to_owned(),
+            )),
+        },
+        CallOptions::default(),
+    )
+    .await
 }
 
 /// An outside participant on the Unix socket with `credential`.
@@ -201,7 +259,12 @@ pub fn restart(server: BusServer, options: BusOptions) -> (BusServer, Scratch) {
 }
 
 fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(to)
+        .unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
         if entry.file_type().unwrap().is_file() {

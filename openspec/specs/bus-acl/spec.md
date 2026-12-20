@@ -13,13 +13,17 @@ and are bound to this server; denied and control calls are audited.
 
 ### Requirement: The root key is made once and kept for the user only
 **ID**: bus-acl-the-root-key-is-made-once-and-kept-for-the-user-only
-The server SHALL, on its first start, make an Ed25519 key and keep it in `<state dir>/bus-root.key` with mode 0600, reuse it on every later start and reload, and MUST NOT replace an existing key file except on `bus.rotate_key`.
+The server SHALL, on its first start, make an Ed25519 key and keep it in `<state dir>/bus-root.key` with mode 0600, reuse it on every later start and reload, and MUST NOT replace an existing key file except on `bus.rotate_key`. A key file that is a link, not the user's or open to others MUST be refused (path, mode, `chmod 600 <path>`), not replaced, and make every token `denied`.
 
-**Verified by**: `bus_acl::the_root_key_is_made_once`.
+**Verified by**: `bus_acl::the_root_key_is_made_once`, `supervisor::bus::acl::tests::a_root_key_open_to_others_is_refused`.
 
 #### Scenario: First and second start
 - **WHEN** the server starts with an empty state directory, stops and starts again
 - **THEN** `bus-root.key` exists with mode 0600 and has the same content after the second start
+
+#### Scenario: Key open to others
+- **WHEN** `bus-root.key` has mode 0644 and the server starts
+- **THEN** every token is refused, the log names the path and `chmod 600 <path>`, and the file is unchanged
 
 ### Requirement: The owner holds every right and nobody else does without a token
 **ID**: bus-acl-the-owner-holds-every-right-and-nobody-else-does-without-a-token
@@ -287,13 +291,17 @@ Revoking a token without appended blocks, or the revocation id `bus.token` answe
 
 ### Requirement: The revocation file keeps every revocation and fails closed
 **ID**: bus-acl-the-revocation-file-keeps-every-revocation-and-fails-closed
-Concurrent revocations SHALL all be kept in `bus-revoked`. A revocation file that does not read MUST make every token `denied` and MUST NOT be written (by a revocation or a rotation) until the operator fixes or removes it, so a restart refuses them still.
+Concurrent revocations SHALL all be kept in `bus-revoked`. A revocation file that does not read, is a link, is not the user's or is open to others MUST make every token `denied` and MUST NOT be written (by a revocation or a rotation) until the operator fixes or removes it, so a restart refuses them still.
 
-**Verified by**: `supervisor::bus::acl::tests::concurrent_revocations_all_survive_a_restart`, `supervisor::bus::acl::tests::a_broken_revocation_file_is_never_overwritten`.
+**Verified by**: `supervisor::bus::acl::tests::concurrent_revocations_all_survive_a_restart`, `supervisor::bus::acl::tests::a_broken_revocation_file_is_never_overwritten`, `supervisor::bus::acl::tests::a_revocation_file_open_to_others_is_refused_and_refuses_every_token`.
 
 #### Scenario: Broken file
 - **WHEN** `bus-revoked` does not read at start, a token is revoked and the server restarts
 - **THEN** the file is as it was and every token is still `denied`
+
+#### Scenario: File open to others
+- **WHEN** `bus-revoked` has mode 0644 and a token is checked
+- **THEN** the token is `denied`, the reason says `chmod 600 <path>`, and the file is unchanged
 
 ### Requirement: Rotating the root key ends every token at once
 **ID**: bus-acl-rotating-the-root-key-ends-every-token-at-once
@@ -405,3 +413,17 @@ Beyond the `pane.create` call right, a token SHALL have `profile:<name>` or `pro
 - **WHEN** a permitted subscription matches an event with scope `pane:<id>`
 - **THEN** the event is delivered only if the subscriber may access the pane, using the event's `scope_owner` as its creator
 - **AND** `clipboard.get` of a copy in another creator's pane yields `not_found` to a caller that cannot access it
+
+### Requirement: The owner mints tokens
+**ID**: bus-acl-the-owner-mints-tokens
+`tilr bus token --name NAME [--call P…] [--provide P…] [--emit P…] [--subscribe P…] [--control A[:INSTANCE]…] [--pane R…] [--origin ORIGIN] [--ttl DURATION]` SHALL call `bus.token` and print one token (base64url) on stdout; the token's participant SHALL be `token:NAME`; it SHALL fail for a ttl over 24 h.
+
+**Verified by**: `client::tilr_bus_token_mints_a_token_that_works`.
+
+#### Scenario: Mint and use
+- **WHEN** the user runs `tilr bus token --name s --call test.echo --ttl 1h` and a call carries the printed token
+- **THEN** `test.echo` is answered and `test.whoami` is `denied`
+
+#### Scenario: Too long
+- **WHEN** the user runs `tilr bus token --name s --call test.echo --ttl 48h`
+- **THEN** it exits 1 and says the ttl is at most 24h

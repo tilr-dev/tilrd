@@ -157,14 +157,68 @@ unsafe fn move_strings(
     }
 }
 
-/// The foreground leader as the title shows it: its command line, else its
-/// process name (another user's process, a zombie), else `?` (already reaped).
-pub fn foreground_command(pid: libc::pid_t) -> Vec<u8> {
-    let mut command = command_line(pid)
-        .or_else(|| process_name(pid))
+/// Keep the common case to one argv lookup. Only search the group after
+/// the leader has exited: a live leader may simply have private arguments.
+pub fn foreground_command(pgid: libc::pid_t) -> Vec<u8> {
+    let mut command = command_line(pgid)
+        .or_else(|| fallback_command(pgid))
         .unwrap_or_else(|| b"?".to_vec());
     command.truncate(80);
     command
+}
+
+struct ProcessInfo {
+    pgid: libc::pid_t,
+    zombie: bool,
+    name: Vec<u8>,
+}
+
+fn fallback_command(pgid: libc::pid_t) -> Option<Vec<u8>> {
+    let leader = process_info(pgid).filter(|info| !info.name.is_empty());
+    let zombie_name = match leader {
+        Some(info) if !info.zombie => return Some(info.name),
+        other => other.map(|info| info.name),
+    };
+
+    let mut name = None;
+    for pid in candidate_pids(pgid).filter(|&pid| pid != pgid) {
+        let Some(info) = process_info(pid) else {
+            continue;
+        };
+        if info.pgid != pgid || info.zombie {
+            continue;
+        }
+        if let Some(command) = command_line(pid) {
+            return Some(command);
+        }
+        if name.is_none() && !info.name.is_empty() {
+            name = Some(info.name);
+        }
+    }
+    name.or(zombie_name)
+}
+
+#[cfg(target_os = "linux")]
+fn candidate_pids(_pgid: libc::pid_t) -> impl Iterator<Item = libc::pid_t> {
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+}
+
+#[cfg(target_os = "macos")]
+fn candidate_pids(pgid: libc::pid_t) -> impl Iterator<Item = libc::pid_t> {
+    // The buffer size is in bytes, but both calls return a count of pids.
+    // SAFETY: a null buffer with size zero requests the capacity estimate.
+    let count = unsafe { libc::proc_listpgrppids(pgid, std::ptr::null_mut(), 0) };
+    let mut pids: Vec<libc::pid_t> = vec![0; count.max(0) as usize];
+    if !pids.is_empty() {
+        let bytes = std::mem::size_of_val(pids.as_slice()) as libc::c_int;
+        // SAFETY: pids has exactly bytes writable bytes.
+        let filled = unsafe { libc::proc_listpgrppids(pgid, pids.as_mut_ptr().cast(), bytes) };
+        pids.truncate(filled.max(0) as usize);
+    }
+    pids.into_iter()
 }
 
 fn command_line(pid: libc::pid_t) -> Option<Vec<u8>> {
@@ -178,14 +232,25 @@ fn command_line(pid: libc::pid_t) -> Option<Vec<u8>> {
 }
 
 #[cfg(target_os = "linux")]
-fn process_name(pid: libc::pid_t) -> Option<Vec<u8>> {
-    let mut name = std::fs::read(format!("/proc/{pid}/comm")).ok()?;
-    name.pop_if(|b| *b == b'\n');
-    (!name.is_empty()).then_some(name)
+fn process_info(pid: libc::pid_t) -> Option<ProcessInfo> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    // The parenthesized comm may contain spaces, ')' and non-UTF-8 bytes.
+    let start = stat.iter().position(|&b| b == b'(')? + 1;
+    let end = stat.iter().rposition(|&b| b == b')')?;
+    let mut fields = std::str::from_utf8(&stat[end + 1..])
+        .ok()?
+        .split_ascii_whitespace();
+    let zombie = matches!(fields.next()?, "Z" | "X" | "x");
+    let pgid = fields.nth(1)?.parse().ok()?; // skip ppid
+    Some(ProcessInfo {
+        pgid,
+        zombie,
+        name: stat.get(start..end)?.to_vec(),
+    })
 }
 
 #[cfg(target_os = "macos")]
-fn process_name(pid: libc::pid_t) -> Option<Vec<u8>> {
+fn process_info(pid: libc::pid_t) -> Option<ProcessInfo> {
     // KERN_PROCARGS2 refuses another user's process; the short BSD info does not.
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdshortinfo>::zeroed();
     let size = std::mem::size_of::<libc::proc_bsdshortinfo>() as libc::c_int;
@@ -203,13 +268,18 @@ fn process_name(pid: libc::pid_t) -> Option<Vec<u8>> {
         return None;
     }
     // SAFETY: proc_pidinfo filled the whole struct.
-    let comm = unsafe { info.assume_init() }.pbsi_comm;
-    let name = comm
+    let info = unsafe { info.assume_init() };
+    let name = info
+        .pbsi_comm
         .iter()
         .take_while(|c| **c != 0)
         .map(|c| *c as u8)
         .collect::<Vec<_>>();
-    (!name.is_empty()).then_some(name)
+    Some(ProcessInfo {
+        pgid: info.pbsi_pgid as libc::pid_t,
+        zombie: info.pbsi_status == libc::SZOMB,
+        name,
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -288,13 +358,9 @@ mod tests {
     fn a_leader_that_is_gone_is_shown_as_a_placeholder() {
         assert_eq!(foreground_command(libc::pid_t::MAX), b"?");
     }
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_zombie_leader_is_named_by_its_process() {
-        let mut child = std::process::Command::new("true").spawn().unwrap();
-        let pid = child.id() as libc::pid_t;
+    fn wait_for_zombie(pid: libc::pid_t) {
         // SAFETY: waitid with WNOWAIT only waits for the exit; the child stays a
-        // zombie with an empty cmdline until wait() below reaps it.
+        // zombie, with no readable arguments, until wait() below reaps it.
         let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
         assert_eq!(
             unsafe {
@@ -307,8 +373,55 @@ mod tests {
             },
             0
         );
+    }
+
+    #[test]
+    fn a_surviving_group_member_supplies_the_command() {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        // Each cat blocks on its own pipe until its stdin is closed.
+        let mut leader = Command::new("cat")
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pgid = leader.id() as libc::pid_t;
+        let mut member = Command::new("cat")
+            .arg("-")
+            .process_group(pgid)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert_eq!(foreground_command(pgid), b"cat");
+        drop(leader.stdin.take());
+        wait_for_zombie(pgid);
+        assert_eq!(foreground_command(pgid), b"cat -");
+        assert!(leader.wait().unwrap().success());
+        assert_eq!(foreground_command(pgid), b"cat -");
+        assert!(member.wait().unwrap().success());
+        assert_eq!(foreground_command(pgid), b"?");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_zombie_leader_is_named_by_its_process() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        wait_for_zombie(pid);
         assert_eq!(command_line(pid), None);
         assert_eq!(foreground_command(pid), b"true");
+        child.wait().unwrap();
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_lone_zombie_leader_is_shown_as_a_placeholder() {
+        // proc_pidinfo refuses a zombie, so its name cannot be read either.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        wait_for_zombie(pid);
+        assert_eq!(command_line(pid), None);
+        assert_eq!(foreground_command(pid), b"?");
         child.wait().unwrap();
     }
     #[cfg(target_os = "macos")]

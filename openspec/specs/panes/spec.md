@@ -306,7 +306,7 @@ The pane process SHALL run in a session of its own, own the pty and the screen m
 
 ### Requirement: tilrd ps lists the panes of a running server
 **ID**: panes-tilrd-ps-lists-the-panes-of-a-running-server
-`tilrd ps` (hidden; users run `tilr ps`, see `tilr-cli`) SHALL ask the server on its Unix socket, or at `--url ws://HOST:PORT` with the token from the state directory, and print the header `PANE PID SIZE VIEWERS CWD  COMMAND` and one line per pane, oldest first: id, pane process pid, `<cols>x<rows>`, viewers, cwd, the command joined by spaces or `(shell)`; it SHALL exit 0.
+`tilrd ps` (hidden) SHALL call `pane.list` over the bus on its Unix socket, or at `--url ws://HOST:PORT` with the token from the state directory, and print the header `PANE PID SIZE VIEWERS CWD  COMMAND` and one line per pane, oldest first: id, pane process pid, `<cols>x<rows>`, viewers, cwd, the command joined by spaces or `(shell)`; it SHALL exit 0.
 
 **Verified by**: `panes::ps_lists_the_panes_of_a_running_server`.
 
@@ -316,7 +316,7 @@ The pane process SHALL run in a session of its own, own the pty and the screen m
 
 ### Requirement: tilrd ps can tell the server's version
 **ID**: panes-tilrd-ps-can-tell-the-server-s-version
-`tilrd ps --server-version` SHALL print the server's `HelloAck.server_version` instead of the table. A server that does not answer within 5 s, or answers with an `Error`, SHALL make `tilrd ps` fail.
+`tilrd ps --server-version` SHALL print the `server_version` from `server.info` instead of the table. A server that does not answer within 5 s, or returns a bus error, SHALL make `tilrd ps` fail.
 
 **Verified by**: `panes::ps_lists_the_panes_of_a_running_server`.
 
@@ -372,9 +372,9 @@ The wrappers in `<runtime dir>/shell/` are shared by all servers of the user. A 
 
 ### Requirement: The pane process title follows the pane
 **ID**: panes-the-pane-process-title-follows-the-pane
-After its start arguments, a pane process SHALL show ` [shell <shell pid> in <cwd>]`, or ` [shell <shell pid> in <cwd>: <command>]` while another process group is in the foreground of its pty (`<cwd>` is `PaneInfo.cwd`, `<command>` the group leader's command line, its process name when the command line cannot be read, or `?` when the leader is gone; at most 80 bytes). It SHALL update the title within a second of either changing and SHALL set it again after a reload.
+After its start arguments, a pane process SHALL show ` [shell <shell pid> in <cwd>]`, adding `: <command>` before `]` while another process group is in the foreground of its pty. `<cwd>` is `PaneInfo.cwd`. The command (up to 80 bytes) comes from the leader's command line or a live group member's after the leader exits. It falls back to a process name or `?` for an empty group. The pane SHALL update the title within a second of either value changing and set it again after reload.
 
-**Verified by**: `panes::the_pane_process_title_follows_the_directory_and_the_command`, `panes::the_pane_process_title_follows_exec_in_the_same_foreground_group` and `reload::the_pane_process_title_is_set_again_after_a_reload`; unit tests `title::tests::a_leader_that_is_gone_is_shown_as_a_placeholder` (Linux and macOS), `title::tests::a_zombie_leader_is_named_by_its_process` (Linux), and `title::tests::another_users_leader_is_named_by_its_process` (macOS), all in crates/tilr-panes/src/title.rs.
+**Verified by**: `panes::the_pane_process_title_follows_the_directory_and_the_command`, `panes::the_pane_process_title_follows_exec_in_the_same_foreground_group`, `panes::the_pane_process_title_follows_a_surviving_pipeline_member` and `reload::the_pane_process_title_is_set_again_after_a_reload`; unit tests `title::tests::a_surviving_group_member_supplies_the_command` and `title::tests::a_leader_that_is_gone_is_shown_as_a_placeholder` (Linux and macOS), `title::tests::a_zombie_leader_is_named_by_its_process` (Linux), and `title::tests::another_users_leader_is_named_by_its_process` and `title::tests::a_lone_zombie_leader_is_shown_as_a_placeholder` (macOS), all in crates/tilr-panes/src/title.rs.
 
 #### Scenario: cd in a pane
 - **WHEN** the shell in a pane runs `cd /tmp`
@@ -392,6 +392,20 @@ After its start arguments, a pane process SHALL show ` [shell <shell pid> in <cw
 #### Scenario: The foreground leader execs another command
 - **WHEN** a foreground wrapper waits on a test-controlled FIFO and then execs `sleep 30` without changing its pid or process group
 - **THEN** the title first shows the wrapper's command line and within a second of exec shows `sleep 30`, even without pty output
+
+#### Scenario: The pipeline outlives its leader
+- **WHEN** `cat` leads the foreground group of `cat big.log | less` and exits while `less` is still running
+- **THEN** within a second the title shows `less` whether `cat` is a zombie or has been reaped
+
+#### Scenario: The live leader's arguments are unreadable
+- **WHEN** the foreground leader is alive but its command line cannot be read
+- **THEN** the title shows the leader's process name
+
+#### Scenario: No live member remains
+- **WHEN** only the zombie leader remains in the foreground group
+- **THEN** on Linux the title shows its process name
+- **AND** on macOS, where `proc_pidinfo` does not report a zombie, the command is `?`
+- **AND** if the group is empty when queried, the command is `?`
 
 ### Requirement: A title that does not fit is cut
 **ID**: panes-a-title-that-does-not-fit-is-cut

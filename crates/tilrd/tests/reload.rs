@@ -429,6 +429,44 @@ async fn a_broken_executable_is_not_reloaded_into() {
 }
 
 #[tokio::test]
+async fn a_reload_into_a_loose_state_or_runtime_directory_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Server::scratch_dir();
+    let exe = dir.join("tilrd");
+    link_executable(&exe);
+    let mut server = Server::start_in(dir.clone(), &exe, &[]);
+    let mut client = Client::connect(&server).await;
+    let pane_id = client.open_pane().await;
+
+    // The runtime directory is already refused where the state to check is
+    // written; the state directory by the check of the new executable.
+    for (name, said) in [
+        (
+            "state",
+            "the new executable could not resume: the state directory",
+        ),
+        (
+            "runtime",
+            "the new executable could not resume: write the state to check: the directory",
+        ),
+    ] {
+        let loose = dir.join(name);
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).unwrap();
+        server.signal("-USR1");
+        server
+            .wait_logged(&format!(
+                "not reloading: {said} {} is open to other users (mode 0755)",
+                loose.display()
+            ))
+            .await;
+        // The server carries on, as it was, in the same process.
+        assert!(server.is_running());
+        assert_eq!(client.run(pane_id, "true").await, 0);
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn an_executable_that_reads_another_state_format_is_not_reloaded_into() {
     let dir = Server::scratch_dir();
     let exe = dir.join("tilrd");
@@ -448,32 +486,38 @@ async fn an_executable_that_reads_another_state_format_is_not_reloaded_into() {
         .unwrap();
     assert_eq!(
         String::from_utf8(formats.stdout).unwrap(),
-        "supervisor-state 3\npane-state 3\npanes-state 1\nunix-socket 1\nreload-check 1\n"
+        "supervisor-state 3\npane-state 3\npanes-state 1\nbus-state 1\nunix-socket 1\nreload-check 1\n"
     );
 
-    // A version that runs fine but keeps the panes' state differently.
-    // Taking over, it would misread what it is left and lose the shells.
-    // Every other way a successor can disagree on formats is in the unit
-    // test `reload::tests::check_formats_rejects_every_format_mismatch`.
-    let staged = dir.join("tilrd.new");
-    std::fs::write(
-        &staged,
-        format!("#!/bin/sh\n{STATE_FORMATS_STARTUP}echo 'supervisor-state 3\npane-state 2'\n"),
-    )
-    .unwrap();
-    let mut mode = std::fs::metadata(&staged).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
-    std::fs::set_permissions(&staged, mode).unwrap();
-    let startup = server.log_position();
-    std::fs::rename(&staged, &exe).unwrap();
-    server.signal("-USR1");
-    server.wait_formats_started(startup).await;
-    server
-        .wait_logged("reads pane-state format 2, this server writes 3")
-        .await;
-    // Same server, same connection, same shell.
-    assert!(server.is_running());
-    assert_eq!(client.run(pane_id, "true").await, 0);
+    // A successor with incompatible panes, or one that would silently
+    // discard the broker's state, must leave this connection and shell alone.
+    for (advertised, reason) in [
+        (
+            "supervisor-state 3\npane-state 2",
+            "reads pane-state format 2, this server writes 3",
+        ),
+        (
+            "supervisor-state 3\npane-state 3\npanes-state 1\nunix-socket 1\nreload-check 1",
+            "it does not say which bus-state format it reads",
+        ),
+    ] {
+        let staged = dir.join("tilrd.new");
+        std::fs::write(
+            &staged,
+            format!("#!/bin/sh\n{STATE_FORMATS_STARTUP}echo '{advertised}'\n"),
+        )
+        .unwrap();
+        let mut mode = std::fs::metadata(&staged).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
+        std::fs::set_permissions(&staged, mode).unwrap();
+        let startup = server.log_position();
+        std::fs::rename(&staged, &exe).unwrap();
+        server.signal("-USR1");
+        server.wait_formats_started(startup).await;
+        server.wait_logged(reason).await;
+        assert!(server.is_running());
+        assert_eq!(client.run(pane_id, "true").await, 0);
+    }
 
     // A version that reads this server's state is then reloaded into.
     // Differ from the running original, not just the rejected script on disk.
@@ -889,24 +933,40 @@ fn clocked_server(failpoints: &str) -> (Server, PathBuf, PathBuf) {
     (server, exe, clock)
 }
 
+/// A rejected successor leaves the same connection, shell and server in place.
 #[cfg(feature = "failpoints")]
-#[tokio::test]
-async fn a_reload_that_fails_before_the_handover_leaves_everything_as_it_was() {
-    let (mut server, _) = failing_server("reload-before-exec=error");
+async fn assert_reload_refused(failpoint: &str, reason: &str) {
+    let (mut server, exe) = failing_server(failpoint);
     let mut client = Client::connect(&server).await;
     let pane_id = pane_with_marks(&server, &mut client).await;
     let pid = shell_pid(&server, &mut client, pane_id).await;
 
+    replace(&exe);
     server.signal("-USR1");
-    server.wait_logged("reload failed").await;
+    server.wait_logged(reason).await;
 
-    // Not even the connection was dropped: the same client carries on.
     assert!(server.is_running());
     assert_eq!(client.run(pane_id, "test \"$KEPT\" = yes").await, 0);
     assert_eq!(shell_pid(&server, &mut client, pane_id).await, pid);
-    // And a new pane opens as before.
     let other = client.open_pane().await;
     assert_eq!(client.run(other, "true").await, 0);
+}
+
+/// Exercise the predecessor's version check against the actual bus executable.
+#[cfg(feature = "failpoints")]
+#[tokio::test]
+async fn a_pre_bus_server_refuses_the_bus_build_and_keeps_its_clients_and_panes() {
+    assert_reload_refused(
+        "reload-pre-bus=error",
+        "reads supervisor-state format 3, this server writes 2",
+    )
+    .await;
+}
+
+#[cfg(feature = "failpoints")]
+#[tokio::test]
+async fn a_reload_that_fails_before_the_handover_leaves_everything_as_it_was() {
+    assert_reload_refused("reload-before-exec=error", "reload failed").await;
 }
 
 /// The pane provider reloads on its own when the server's reload fails before
@@ -1275,17 +1335,9 @@ async fn a_successor_that_rejects_the_command_line_is_not_reloaded_into() {
     let real = dir.join("tilrd-real");
     link_executable(&exe);
     link_executable(&real);
-    // A short path: a socket's is limited to about a hundred bytes.
-    let socket = PathBuf::from(format!(
-        "/tmp/tilr-rc-{}-{}.sock",
-        std::process::id(),
-        dir.file_name()
-            .unwrap()
-            .to_string_lossy()
-            .rsplit('-')
-            .next()
-            .unwrap()
-    ));
+    // In the scratch directory, the user's alone: not in /tmp, which is shared
+    // and where the server serves a socket in a directory of its own.
+    let socket = dir.join("rc.sock");
     let socket_arg = socket.display().to_string();
     let mut server = Server::start_awaiting_formats(dir.clone(), &exe, &["--socket", &socket_arg]);
     let mut client = Client::connect(&server).await;
@@ -1962,7 +2014,9 @@ fn age(path: &Path) {
 async fn stale_state_files_are_swept_at_start() {
     let dir = Server::scratch_dir();
     let runtime = dir.join("runtime");
-    std::fs::create_dir_all(runtime.join("panes")).unwrap();
+    std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
+        .create(runtime.join("panes"))
+        .unwrap();
     let old = [
         "server-1234.state",
         ".server-1234.state.tmp",
@@ -2009,6 +2063,85 @@ async fn stale_state_files_are_swept_at_start() {
 }
 
 // ---------------------------------------------------------------------------
+// bus-reload
+// ---------------------------------------------------------------------------
+
+/// The restart file is deliberately absent during the handover. Only the
+/// running broker knows the two deadlines that the successor must keep.
+#[cfg(feature = "failpoints")]
+#[tokio::test]
+async fn a_reload_keeps_revocations_and_renewal_deadlines() {
+    use common::bus::{BusOptions, BusServer};
+    use common::bus_rights::{
+        HOUR_US, Rights, TestClock, connect, mint, participant, revoke_id, state_dir,
+    };
+    use tilr_bus::proto::tilr::bus::v1 as wire;
+    use tilr_bus::{CallOptions, ConnectOptions, Credential, codes};
+
+    const START: u64 = 1_795_392_000_000_000;
+    let clock = TestClock::new(START);
+    let server = BusServer::start(BusOptions {
+        env: vec![clock.env()],
+        // No instance may rewrite the restart file behind the test's back.
+        bus_toml: Some(
+            "[namespaces]\npane = \"panes\"\n[instances.panes]\nautostart = false\n".into(),
+        ),
+        ..BusOptions::default()
+    });
+    let owner = server.owner().await;
+    let (revoked, victim) = mint(&owner, "victim", Rights::default()).await;
+    revoke_id(&owner, &victim.revocation_id).await.unwrap();
+    let (first, original) = mint(&owner, "web", Rights::default()).await;
+    let web = participant(&server, &first, "web").await;
+    clock.set(START + 20 * HOUR_US);
+    let renewed: wire::RenewReply = web
+        .call_typed(
+            "bus.renew",
+            &wire::RenewRequest::default(),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap();
+    let file = state_dir(&server).join("bus-revoked");
+    let before = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        before
+            .lines()
+            .any(|line| line.starts_with(&victim.revocation_id))
+    );
+    let superseded = format!(
+        "{} {} renewed",
+        original.revocation_id,
+        original.expires_at_ms + 1000
+    );
+    assert!(before.lines().any(|line| line == superseded));
+    std::fs::remove_file(&file).unwrap();
+    server.reload().await;
+
+    for (token, reason) in [
+        (&revoked, "revoked: the token was revoked"),
+        (&first, "revoked: the token was renewed"),
+    ] {
+        let error = connect(&server, token, ConnectOptions::new("again"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, codes::DENIED, "{error}");
+        assert!(error.message.contains(reason), "{error}");
+    }
+    let renewed = Credential::from_bytes(renewed.credential);
+    let _web = participant(&server, &renewed, "web").await;
+
+    // Force a write from the restored maps, checking the precise deadlines.
+    let owner = server.owner().await;
+    let (_, another) = mint(&owner, "another", Rights::default()).await;
+    revoke_id(&owner, &another.revocation_id).await.unwrap();
+    let after = std::fs::read_to_string(file).unwrap();
+    for entry in before.lines() {
+        assert!(after.lines().any(|line| line == entry), "lost {entry}");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // bus-core-services
 // ---------------------------------------------------------------------------
 
@@ -2029,8 +2162,7 @@ async fn a_reload_asked_on_the_bus_keeps_the_panes() {
     assert!(!resumed(&server.log_lines()));
 
     // Answered, or the connection ends with the exec before the answer goes
-    // out (nothing flushes the bus before a reload yet: `bus-reload`); either
-    // way the connection ends and the server reloads.
+    // out. Either way the connection ends and the server reloads.
     let reply: Result<ReloadReply, _> =
         common::bus_services::call(&owner, "server.reload", &ReloadRequest {}).await;
     if let Err(error) = &reply {
@@ -2291,7 +2423,10 @@ async fn a_pane_keeps_its_creator_and_profile_across_a_reload() {
     .await;
     // Its creator, connected again with its token, still has it as its own.
     let web = participant(&server, &token, "web").await;
-    assert_eq!(list(&web).await.len(), 1);
+    let own = list(&web).await;
+    assert_eq!(own.len(), 1);
+    assert_eq!(own[0].pane_id, info.pane_id);
+    assert_eq!(own[0].pid, info.pid);
     raw(&web, &info.pane_id, "echo by-its-creator\n")
         .await
         .unwrap();

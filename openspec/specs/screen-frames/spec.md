@@ -484,6 +484,25 @@ After a reload, cells that had a hyperlink before it SHALL be sent as plain text
 - **WHEN** a client sends `ClearPane` for a nonexistent pane
 - **THEN** it receives `Error{message: "no such pane: <pane_id>"}` and remains connected
 
+### Requirement: Direct terminal screen erase
+**ID**: screen-frames-direct-terminal-screen-erase
+
+The screen backend SHALL expose an erase operation that clears the active screen, moves the cursor to absolute cell (0,0), and optionally removes its scrollback. It SHALL call the native terminal API without feeding bytes through the program parser or writing to the PTY. It SHALL preserve terminal modes, scrolling margins, current rendition and incomplete program sequences.
+
+#### Scenario: Erase between program sequence chunks
+- **WHEN** erase is called between fixed chunks of CSI, OSC or DCS output
+- **THEN** the remaining chunk completes the original command and the next printable character has the intended rendition without literal command fragments
+- **AND** no PTY bytes are emitted by erase
+
+#### Scenario: Origin mode and scrolling region
+- **WHEN** erase is called with origin mode and nondefault scrolling margins
+- **THEN** the next printable character starts at absolute (0,0)
+- **AND** subsequent program cursor addressing and scrolling still use the original mode and margins
+
+#### Scenario: History policy
+- **WHEN** erase is called with history deletion disabled or enabled
+- **THEN** existing scrollback is respectively preserved or removed, and all active screen cells are erased
+
 ## Notes
 
 - Requirements without a test: none at requirement level. Parts without a test: the 8 ms coalescing, the 320 MiB image limit, the dropping of a key that cannot be encoded, the cursor shapes and blinking.

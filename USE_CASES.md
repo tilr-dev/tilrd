@@ -79,10 +79,12 @@ real Linux containers with the same FIFO barrier.
 | Asking for a pane that does not exist gets an error; so does a name that is not a UUID | `asking_for_a_pane_that_does_not_exist_gets_an_error` |
 | A pane has its own UUID: the shell sees it in `$TILR_PANE`, the pane process on its command line (`pane --id <uuid>`), where the size is given only if it is not 80×24 | `a_pane_is_told_apart_by_its_id_in_its_shell_and_in_ps` |
 | A pane's process title follows its shell pid, OSC 7 directory and foreground command, then returns to the shell after Ctrl+C | `the_pane_process_title_follows_the_directory_and_the_command` (`failpoints`) |
+| The pane title follows a pipeline member that keeps reading the terminal after its leader exits | `the_pane_process_title_follows_a_surviving_pipeline_member` (`failpoints`) |
 | A silent exec in the foreground group updates the process title without changing the leader pid | `the_pane_process_title_follows_exec_in_the_same_foreground_group` (`failpoints`) |
 | Reload preserves start arguments and restores the pane process title with the same shell and directory | `the_pane_process_title_is_set_again_after_a_reload` (`failpoints`) |
 | Titles are cut to the available area and moving the environment preserves its values | `title::tests::a_title_is_cut_to_the_area`, `title::tests::the_environment_is_unchanged_after_the_move`, `title::tests::a_moved_environment_entry_keeps_the_contiguous_prefix` |
-| A foreground leader whose command line cannot be read is shown by its process name, or `?` once it is gone | `title::tests::a_leader_that_is_gone_is_shown_as_a_placeholder`, `title::tests::a_zombie_leader_is_named_by_its_process` (Linux), `title::tests::another_users_leader_is_named_by_its_process` (macOS) |
+| A live member supplies the foreground command after the group leader exits | `title::tests::a_surviving_group_member_supplies_the_command` |
+| An unreadable command line falls back to a process name, including a lone zombie leader's name on Linux (`?` on macOS), and an empty group shows `?` | `title::tests::a_leader_that_is_gone_is_shown_as_a_placeholder`, `title::tests::a_zombie_leader_is_named_by_its_process` (Linux), `title::tests::another_users_leader_is_named_by_its_process`, `title::tests::a_lone_zombie_leader_is_shown_as_a_placeholder` (macOS) |
 | `tilrd ps` (for users, `tilr ps`) shows the panes of a running server: id, pid, size, command | `ps_lists_the_panes_of_a_running_server` |
 | The Tilr app's health check `tilrd ps --url <url> --server-version` against a stopped server: exits non-zero within 5 s and prints no version | `ps_server_version_fails_when_nothing_listens` |
 | A server has its own id, the same after a restart; another server has another one | `a_server_keeps_its_id_when_it_restarts` |
@@ -103,6 +105,9 @@ real Linux containers with the same FIFO barrier.
 | Another program listening where the socket goes: a clear error, its socket intact and working | `another_programs_listener_at_the_path_is_left_alone_with_a_clear_error` |
 | The lock file is a symbolic link: the server does not start, the link is not followed and its target is intact | `a_symlinked_lock_file_is_refused` |
 | A path longer than `sun_path`: a clear error and an exit (`TILR_SOCKET`) | `a_socket_path_too_long_is_a_clear_error` |
+| A socket directory open to others is refused at start, naming it and `chmod 700`, and left as it is (was: a non-default socket's directory kept its mode) | `a_socket_directory_open_to_others_is_refused_and_left_as_it_is` |
+| A socket path in a shared directory (world-writable and sticky, like `/tmp`) is served at `<dir>/tilr-<uid>/<name>`, the directory 0700 | `a_shared_socket_directory_gets_the_server_a_directory_of_its_own` |
+| Unit: the directory check names the mode and the way out, or only warns with `strict_modes` off; the shared-directory rule and its mapping on disk | `local::tests::an_open_directory_is_named_with_its_mode_and_the_way_out_or_only_warned_of`, `local::tests::a_socket_in_a_shared_directory_goes_into_a_directory_of_the_user`, `local::tests::mapped_socket_looks_at_the_directory_on_disk` |
 | Eight servers started at once on one socket: exactly one is left, the others say "another tilrd" | `of_servers_started_at_once_one_serves_the_socket` |
 | With TCP, a socket in use is only a warning, the server works over TCP (as the Tilr app's does); a socket named with `--socket` must work | `with_a_tcp_port_a_socket_in_use_is_only_a_warning` |
 | A reload keeps the socket and the lock (the same pid, the panes in place, a second server does not get the socket) | `a_reload_keeps_the_socket_and_its_lock` |
@@ -150,6 +155,20 @@ real Linux containers with the same FIFO barrier.
 | An old input acknowledgement cannot leave a later unnumbered resize stale | `an_old_input_ack_cannot_leave_a_later_unnumbered_resize_stale` (`failpoints`) |
 | A pending Hello is superseded before the pane answers | `a_pending_hello_is_superseded_before_the_pane_answers` (`failpoints`) |
 
+## Terminal bus commands and profiles — `crates/tilr/tests/client.rs`
+
+| Use case | Test |
+|---|---|
+| With no server, profiles and every bus command report the missing server and start nothing | `profiles_and_bus_commands_require_a_running_server` |
+| Without `bus.toml`, list only `panes` (up) and include connected participants | `tilr_bus_ls_lists_panes_and_participants_by_default` |
+| Call a method with binary stdin, a file or a literal, select a provider and report a missing method | `tilr_bus_call_prints_the_reply` |
+| Watch pane creation, changes and titles as JSON and custom payloads as base64 | `tilr_bus_sub_prints_events` |
+| Start, list, reload and stop an instance and reload configuration | `tilr_bus_manages_instances` |
+| Mint a restricted token, enforce its rights, revoke it, rotate the key and reject excessive lifetimes | `tilr_bus_token_mints_a_token_that_works` |
+| List empty, invalid and valid launch profiles | `tilr_profiles_lists_the_profiles_of_the_server` |
+| Use a profile's working directory and command, override them and report an unknown name | `tilr_new_with_a_profile_starts_in_the_profiles_directory` |
+| Reconnect after losing an input reply and skip the key already applied | `attach_skips_a_key_already_applied_before_the_reply_was_lost` |
+
 ## The client `tilr` — `crates/tilr/tests/client.rs`
 
 | Use case | Test |
@@ -167,15 +186,17 @@ real Linux containers with the same FIFO barrier.
 | A file where the socket goes: a clear error, the file intact | `a_file_in_the_way_is_left_alone_with_a_clear_error` |
 | A socket path that is too long: a clear error | `a_socket_path_too_long_is_a_clear_error` |
 | A runtime directory open to group or others (0755, 0770) or a symbolic link to a private one: `new`, `ls`, `kill-server` refuse naming it and what is wrong, no server is started, nothing is made there; private again, it works (another user's directory: itests UC-03A) | `a_runtime_directory_open_to_others_or_a_link_is_refused_and_nothing_started` |
+| `--socket` or `$TILR_SOCKET` in a shared directory (`/tmp` style) reaches the server at `<dir>/tilr-<uid>/<name>`, the same one the server serves; nothing is made at the path asked for | `a_socket_in_a_shared_directory_is_served_in_a_directory_of_the_users_own` |
 | The lock file or `tilrd.log` is a symbolic link: `tilr new` refuses, the link is not followed and its target is intact | `a_symlinked_lock_file_is_refused` |
 | `tilr token`, `tilr cloud status` run in the server; through `--connect` they are refused | `server_commands_run_in_the_server` |
+| Deploy looks for a local tilrd to fetch the release and reports all three search locations if it is missing | `deploy_finds_tilrd_on_path_or_in_the_environment`, `deploy_reports_missing_local_tilrd_for_release_fetch` |
 | Deploy validates a release, installs both programs over SSH and prints connection commands and the remote token; unsupported platforms and damaged archives change nothing | `deploy_through_a_stub_ssh_installs_both_and_prints_how_to_connect`, `deploy_names_a_platform_without_a_release`, `deploy_refuses_a_damaged_archive_before_sending_it` |
 | Deploy requests reload even without a default-socket server; a request that fails after installation keeps both new programs and exits non-zero | `deploy_requests_reload_without_a_default_server_and_keeps_a_refused_installation`, `deploy_reloads_a_server_on_a_custom_socket` |
 | Deploy obtains the persistent token before replacing an installed client whose protocol differs from the new release; a failed service install restores its previous configuration | `deploy_gets_the_token_before_replacing_an_old_protocol_client`, `deploy_restores_service_configuration_when_the_manager_refuses_it`, `deploy_restores_the_crontab_after_a_service_failure`, `deploy_does_not_start_a_daemon_before_a_failing_service_install` |
 | Deploy stops a newly started service when token retrieval fails, preserves other files in shared directories, and clears abandoned staging directories | `deploy_rolls_back_service_start_when_token_fails`, `deploy_rollback_preserves_other_files_in_created_directories`, `deploy_removes_staging_left_by_an_interrupted_install` |
 | Fetch-release checks a foreign-platform archive and rejects a bad checksum without executing its programs | `fetch_release_writes_a_checked_archive`, `fetch_release_refuses_a_bad_checksum` |
 | Copying a private installation keeps destination writers out of unrelated forked children (FIFO-controlled Linux regression) | `copying_a_program_does_not_leak_its_writer_into_an_unrelated_fork` |
-| `tilr update --cdn` runs in the local server against a loopback release feed, updates an isolated installation, and waits for a connection after reload | `tilr_update_runs_the_update_in_the_local_server_and_waits_for_the_reload` |
+| `tilr update --cdn` runs in the local server against a loopback release feed, updates an isolated installation, and waits for the server version after reload, even after a lost reply | `conn::update_wait_tests::update_waits_for_the_version_even_if_the_first_bus_closes_after_hello`, `tilr_update_runs_the_update_in_the_local_server_and_waits_for_the_reload` |
 | The release request wait begins when the server logs the update client, even with its launch held by a FIFO | `a_held_launch_of_tilr_update_does_not_use_up_the_wait_for_the_release_request` |
 | The client requests no update execution timeout and keeps waiting through a day of virtual time until the command exits successfully | `conn::update_wait_tests::update_waits_for_command_exit_after_a_long_launch_delay` |
 | `tilr edit` in a pane sends the request to `$TILR_SOCK` with an absolute path | `tilr_edit_in_a_pane_asks_the_server_of_the_pane` |
@@ -198,7 +219,11 @@ real Linux containers with the same FIFO barrier.
 |---|---|
 | A client without the access token, or with someone else's, gets an error and is disconnected; with the token it gets in | `a_client_needs_the_access_token` |
 | The token is kept in a file readable by the user only (the state directory is 0700) and survives a restart; `tilrd token` prints the same one | `the_token_is_kept_for_the_user_only_and_across_restarts` |
-| A state directory left 0755 with an id and a token in it is set to 0700 at start; the server keeps that id and token | `an_existing_state_directory_is_made_private` |
+| A state directory left 0755 with an id and a token in it is refused at start naming the directory, its mode and `chmod 700 <dir>`, and is left 0755 (was: set to 0700); private again, the server keeps that id and token | `a_loose_state_directory_is_refused` |
+| A runtime directory open to others is refused at start as the state directory is (and left as it is); a state directory that is a symbolic link is refused | `a_loose_runtime_directory_is_refused`, `a_state_directory_of_a_link_is_refused` |
+| A token file open to group or others stops the server and `tilrd token`, naming the path, the mode, 0600 and `chmod 600 <path>`; a token file that is a symbolic link is refused | `a_loose_token_file_stops_the_server_and_tilrd_token`, `a_linked_token_file_is_refused` |
+| `strict_modes = false` in `server.toml`: a state or runtime directory open to others starts with a warning in the log; a foreign owner, a link and the secret files' modes are still refused | `strict_modes_off_lets_a_loose_directory_start_with_a_warning`, `strict_modes_off_lets_go_of_the_directory_mode_only`, `config::tests::strict_modes_is_on_unless_the_file_turns_it_off` |
+| A secret file is judged by the descriptor opened without following a link: a private file is read, a missing one is none, one open to others, a link (even to a private file) and what is not a regular file are refused | `private::tests::a_private_file_is_read_and_a_missing_one_is_none`, `private::tests::a_file_open_to_others_is_refused_with_its_mode_and_the_way_out`, `private::tests::a_link_is_refused_even_when_it_points_at_a_private_file`, `private::tests::what_is_not_a_regular_file_is_refused`, `private::tests::the_descriptor_that_was_opened_is_what_is_judged` |
 | A server with `--no-auth` asks for no token and warns about it in the log | `a_server_started_without_authentication_asks_for_no_token` |
 | A connection that opens its WebSocket and never says `Hello` is closed with 4002 `timeout` about 10 s later, even with `--client-timeout 0`, and the log says so; one that says `Hello` after a second stays; only `tilrd_client_drops_total{reason="no_hello"}` goes up | `a_connection_that_never_says_hello_is_closed_with_4002_and_counted_as_no_hello` |
 
@@ -248,6 +273,7 @@ Cloud repository.
 | A `cloudflared` that ignores SIGTERM is killed 3 s into a reload, which then completes; only the successor's runs | `a_cloudflared_ignoring_sigterm_does_not_hold_back_a_reload` |
 | † Starting `cloudflared` panics (failpoint `spawn-unblocked`): the next reload is not held up by it and goes through; the successor starts its own | `a_panic_starting_cloudflared_does_not_hold_up_the_next_reload` |
 | Unit: only a process running this runtime directory's `config.yml` is taken for a leftover `cloudflared` (`src/cloud.rs`) | `cloud::tests::only_a_process_running_this_configuration_is_taken_for_a_leftover` |
+| A `cloud.json` open to others is not used: the error is logged once and `tilrd cloud status` names the path, the mode and `chmod 600` | `a_cloud_link_open_to_others_is_logged_and_status_says_so` |
 
 ## Client liveness with controlled time — `src/supervisor.rs`
 
@@ -322,7 +348,6 @@ Cloud repository.
 | A push to `release/X.Y` without a release tags the next candidate `vX.Y.Z-rc.N` (patch after a stable release, rc after the highest one, the same tag on a re-run) and refuses a branch not named `release/X.Y` | `release::releases_run_only_on_release_branches` |
 | A release candidate is built, checked and attached like a release, with the tag's version in the binaries, and publishes only to the CDN beta channel | `a_release_candidate_is_built_like_a_release_and_publishes_to_beta` |
 | `release.sh` builds the version `TILR_BUILD_VERSION` names, when set, instead of the one in `Cargo.toml` | `a_release_is_named_after_the_build_version_when_given` |
-| The spec-change check compares `main` with GitHub's test merge through `spec_merge.py`, both shared scripts fetched from a fixed gitpm commit and checked against their digests | `the_spec_change_check_compares_main_with_the_test_merge` |
 | The CDN job runs after assets and uploads only built platforms | `the_cdn_job_runs_after_the_assets_and_uploads_only_what_was_built` |
 | The pinned macOS SDK is selected in clean worktrees and release workflows; the Zig installer checks it before downloading | `the_pinned_zig_selects_a_compatible_macos_sdk`, `the_macos_zig_installer_checks_its_sdk_before_download` |
 
@@ -395,8 +420,10 @@ state format; platforms other than `linux-aarch64`.
 | Explicit reload with no server starts nothing, including on Linux without ps | `an_explicit_request_with_no_server_starts_nothing` |
 | The obsolete auto-reload option is rejected | `the_obsolete_auto_reload_option_is_rejected` |
 | A broken new executable: no reload, the server carries on with the old code | `a_broken_executable_is_not_reloaded_into` |
-| `state-formats` prints this build's formats; a new executable that reads another pane state format is not reloaded into, shells intact; a suitable executable is picked up after that | `an_executable_that_reads_another_state_format_is_not_reloaded_into` |
-| Unit: a successor that reads another supervisor or pane state format, cannot show it can resume (no `reload-check 1`), names no format or an unparseable one is refused with that reason; one with the same formats is accepted (`crates/tilrd-common/src/reload.rs`) | `reload::tests::check_formats_rejects_every_format_mismatch`, `reload::tests::an_executable_reading_the_same_formats_can_take_over` |
+| `state-formats` prints this build's formats; a new executable that reads another pane state format or omits the bus state format is refused, shells intact; a suitable executable is picked up after that | `an_executable_that_reads_another_state_format_is_not_reloaded_into` |
+| † A pre-bus server (simulated by `reload-pre-bus`) writing supervisor state 2 refuses the bus build reading 3, logs the mismatch and keeps the same client and shell | `a_pre_bus_server_refuses_the_bus_build_and_keeps_its_clients_and_panes` |
+| † A reload without `bus-revoked` preserves revocations and the deadlines of tokens replaced by renewal. The renewed token still works and its predecessor is refused | `a_reload_keeps_revocations_and_renewal_deadlines` |
+| Unit: a successor that reads another supervisor, pane, pane provider or bus state format, cannot show it can resume (no `reload-check 1`), names no format or an unparseable one is refused with that reason; one with the same formats is accepted (`crates/tilrd-common/src/reload.rs`) | `reload::tests::check_formats_rejects_every_format_mismatch`, `reload::tests::an_executable_reading_the_same_formats_can_take_over` |
 | After a reload the server and pane processes look the same in `ps` as before; the files with the handed-over state are read and removed | `a_reload_shows_in_no_command_line_and_leaves_no_file_behind` |
 | A reload with no panes | `a_reload_with_no_panes_open_works` |
 | A second server of the same user (on `<server_id>-<pid>.sock`) keeps its host socket across a reload: `tilr edit` in a pane from before reaches its clients | `a_second_server_keeps_its_host_socket_across_a_reload` |
@@ -433,7 +460,8 @@ state format; platforms other than `linux-aarch64`.
 | † The supervisor's exec fails in `execvp` (failpoint `reload-exec-missing`), then its stderr reader goes away: the next log line does not end it (SIGPIPE ignored again), the same connection, pane and shell | `a_broken_pipe_after_a_failed_exec_does_not_kill_the_server` |
 | † SIGUSR1 every 20 ms for 3 seconds across reloads, followed by an exec-fenced sentinel: keep the same pid and shell | `a_storm_of_reload_signals_costs_no_shell` |
 | † 150 acknowledged SIGUSR1 signals during paused successor restoration: wait for the queued reload, keeping the same pid and shell | `signals_during_restoration_wait_for_the_queued_reload` |
-| The pane provider reloads after the server: same process, the pane's shell and screen kept, its creator and profile too, and its creator, connected again, still has it | `reload::a_pane_keeps_its_creator_and_profile_across_a_reload` |
+| A reload into a state or runtime directory open to others is refused by the check of the successor: the old server keeps running, the directories are not changed | `a_reload_into_a_loose_state_or_runtime_directory_is_refused` |
+| The pane provider reloads after the server: same process, the pane's shell and screen kept, its creator and profile too, and the outside participant reconnects with the same identity and finds its pane | `reload::a_pane_keeps_its_creator_and_profile_across_a_reload` |
 | New code in the pane provider: the executable on disk replaced, the server reloads; the pane provider reloads after it into the new executable (its inode) with the same pid, the pane's shell and its variables kept | `reload::the_pane_provider_reloads_after_the_server` |
 | A pane provider started afresh with the pid of one that died before its exec removes the stale `panes-<pid>.state` instead of taking it; one exec'd by its predecessor (`TILR_PANES_RESUME`, its pid) takes it once (unit tests, `crates/tilr-panes/src/provider/reload.rs`) | `provider::reload::tests::a_provider_started_afresh_removes_a_stale_state_file_of_its_pid`, `provider::reload::tests::a_provider_execd_by_its_predecessor_takes_its_state` |
 | Stuck pane processes hold up the pane provider's reload for one 5 s deadline together (and the reap of the killed ones for one more), not 10 s each (unit test, `crates/tilr-panes/src/provider/reload.rs`) | `provider::reload::tests::stuck_panes_are_waited_for_within_one_deadline_together` |
@@ -449,16 +477,18 @@ state format; platforms other than `linux-aarch64`.
 
 | Use case | Test |
 |---|---|
-| A pasted image reaches a program through Claude Code's commands, byte for byte | `a_pasted_image_reaches_a_program_that_reads_the_clipboard` |
+| The default clipboard limit is 64 MiB. A pasted image reaches a program through Claude Code's commands, byte for byte | `a_pasted_image_reaches_a_program_that_reads_the_clipboard` |
 | The clipboard is shared by all panes, the next paste replaces it | `the_clipboard_is_shared_by_all_panes_and_replaced_by_the_next_paste` |
-| An upload that is too large is refused, and no old image comes back | `an_upload_over_the_limit_is_refused_and_leaves_no_stale_content` |
+| `--clipboard-max` overrides the configured limit. An upload that is too large is refused, and no old image comes back | `an_upload_over_the_limit_is_refused_and_leaves_no_stale_content` |
 | A flag turns the clipboard off | `the_clipboard_can_be_turned_off` |
 | Clipboard content expires | `pasted_content_expires` |
 | OSC 52 printed in a pane reaches the client watching it that takes copies (`"clipboard-write"`) with the pane, `text/plain;charset=utf-8` and the text, and becomes the clipboard another pane pastes; a watcher without `"clipboard-write"` and a client watching another pane get nothing | `osc_52_in_a_pane_reaches_the_watching_client` |
 | `xclip -selection clipboard -t image/png -i` in a pane: the client gets the image byte for byte, `wl-paste -t image/png` in another pane prints it; `wl-copy TEXT` and `wl-copy` from stdin copy | `xclip_in_a_pane_reaches_the_watching_client` |
 | A 1 MiB copy comes in 4 chunks of one transfer; an 8 MiB copy to a client that reads nothing is cut short by the next copy and never gets its last chunk (a 9 MiB read taking turns with it in the bulk lane ends first) | `a_large_copy_comes_in_chunks_and_a_newer_one_replaces_it` |
 | `--no-clipboard`: OSC 52 in a pane is not sent to a client that takes copies | `nothing_is_copied_to_clients_with_the_clipboard_turned_off` |
-| `--clipboard-max 1K`: `TILR_CLIPBOARD_MAX` is 1024 in the pane; `xclip -i` of 2 KiB exits 1 with `too large: 2 KB, the clipboard takes at most 1 KB` and the clipboard keeps what it held; an OSC 52 copy of 2 KiB is dropped with a log line and not sent | `a_copy_over_the_limit_is_refused` |
+| Reusing an inode for different bytes or a different MIME type cannot forward the replacement under the old pane. A request without SHA-256 fails explicitly and sends nothing | `stale_and_legacy_shim_requests_never_forward_the_current_copy` |
+| Unit: `[clipboard] max_bytes` accepts integer bytes and rejects invalid sizes (`src/config.rs`) | `config::tests::clipboard_limit_accepts_bytes_and_reports_invalid_sizes` |
+| A 1 KiB limit in `[clipboard] max_bytes`: `TILR_CLIPBOARD_MAX` is 1024 in the pane; `xclip -i` of 2 KiB exits 1 with `too large: 2 KB, the clipboard takes at most 1 KB` and the clipboard keeps what it held; an OSC 52 copy of 2 KiB is dropped with a log line and not sent | `a_copy_over_the_limit_is_refused` |
 | A copy no client takes: `xclip -i` exits 0 without running a real `xclip` later on `PATH`, the copy is the clipboard until `--clipboard-ttl`, and a client that subscribes later is not sent it; the next copy starts only after that client's subscription is ready (registration held with a pause hook) | `a_copy_nobody_takes_stays_in_the_shared_buffer` |
 | Unit: `xclip` copy requests (`-i` or no `-o`, `-t`, files, `-rmlastnl`; the primary selection is not ours) (`src/clipboard.rs`) | `clipboard::tests::xclip_copy_requests` |
 | Unit: `wl-copy` requests (`-t`, `--type=`, `-n`, text arguments, `--`; `--primary` and `--clear` are not ours) (`src/clipboard.rs`) | `clipboard::tests::wl_copy_requests` |
@@ -1094,6 +1124,8 @@ server minted for it.
 | An appended block narrows a credential and keeps its signature; a fact in it grants nothing | `credential::tests::an_attenuated_credential_keeps_the_signature_and_only_narrows` |
 | Attenuating refuses what is not a token or a block of Datalog | `credential::tests::attenuating_refuses_what_is_not_a_token_or_a_block` |
 | The root key file is 0600 and reused; one open to others is refused, not replaced | `supervisor::bus::acl::tests::the_root_key_file_is_private_and_kept` |
+| A root key open to others is refused whether it is read or made, naming the path and `chmod 600`; the key is not replaced | `supervisor::bus::acl::tests::a_root_key_open_to_others_is_refused` |
+| A revocation file open to others is refused with the same message and makes the server refuse every token | `supervisor::bus::acl::tests::a_revocation_file_open_to_others_is_refused_and_refuses_every_token` |
 | Each right allows its requests only; the reason names the missing right | `supervisor::bus::acl::tests::each_right_allows_its_requests_only` |
 | `<action>:*` is the unscoped `<action>` (`list:*` lists, `*:*` is `*`); a prefix stays some instances | `supervisor::bus::acl::tests::an_action_over_every_instance_is_the_unscoped_right` |
 | The root key's hex reads into wiped memory and gives the key the server holds | `supervisor::bus::acl::tests::the_root_key_reads_from_its_hex` |
@@ -1133,6 +1165,17 @@ server minted for it.
 | The sweeper closes an outside participant, and renews an instance, whose token is of an earlier key | `supervisor::bus::acl::tests::the_sweeper_ends_tokens_of_an_earlier_key` |
 | A request from an instance's own connection marks its seat open | `supervisor::bus::acl::tests::an_instance_acting_on_its_connection_is_seen` |
 | `mint` never makes a token `verify` refuses (over 16 KiB, too many rights) | `supervisor::bus::acl::tests::mint_never_makes_a_token_verify_refuses` |
+
+## Tilr Web on the bus — `tests/bus_web.rs`
+
+| Use case | Test |
+|---|---|
+| A page uses its token to call a method, open a stream, subscribe to events and provide a method to another participant | `bus_web::a_page_calls_subscribes_and_provides` |
+| The WebSocket handshake accepts an allowed origin or no origin and rejects a disallowed origin with HTTP 403 | `bus_web::only_allowed_origins_connect` |
+| An origin-bound token works from the matching page and is denied from another allowed origin or with no origin | `bus_web::a_token_bound_to_an_origin_works_only_there` |
+| Closing the providing window makes an in-flight call and subsequent calls to its method return `unavailable` | `bus_web::a_closed_window_makes_its_methods_unavailable` |
+| Two windows receive the same event, while `LAST_ACTIVE` routes a call to one window and falls back to the other when it closes | `bus_web::two_windows_one_provider` |
+| A page renews with `bus.renew`, sends `CredentialUpdate` on the open connection and finds its own pane after reconnecting with the renewed token | `bus_web::a_page_keeps_its_identity_and_renews_its_token` (failpoints) |
 
 ## Launch profiles (`pane-profiles`) - `tests/profiles.rs`, `crates/tilr-panes/src/profile.rs`, `crates/tilr-panes/src/provider/serve.rs`
 

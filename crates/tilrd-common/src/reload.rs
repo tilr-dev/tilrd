@@ -71,18 +71,21 @@ pub const PANE_STATE_FORMAT: u32 = 3;
 /// successor (`PanesState`). Raise it with any change an older or newer pane
 /// provider would misread.
 pub const PANES_STATE_FORMAT: u32 = 1;
+/// Version of the broker snapshot nested in supervisor-state 3.
+pub const BUS_STATE_FORMAT: u32 = 1;
 
 /// What `tilrd state-formats` prints: the versions of the state files
 /// this executable reads, one `name version` per line.
 pub fn formats() -> String {
     format!(
-        "{SUPERVISOR_STATE} {STATE_FORMAT}\n{PANE_STATE} {}\n{PANES_STATE} {}\n{UNIX_SOCKET} 1\n{RELOAD_CHECK} 1\n",
+        "{SUPERVISOR_STATE} {STATE_FORMAT}\n{PANE_STATE} {}\n{PANES_STATE} {}\n{BUS_STATE} {BUS_STATE_FORMAT}\n{UNIX_SOCKET} 1\n{RELOAD_CHECK} 1\n",
         PANE_STATE_FORMAT, PANES_STATE_FORMAT
     )
 }
 
 const SUPERVISOR_STATE: &str = "supervisor-state";
 const PANE_STATE: &str = "pane-state";
+const BUS_STATE: &str = "bus-state";
 const PANES_STATE: &str = "panes-state";
 /// Said by an executable that takes over the Unix socket for local clients
 /// (`SupervisorState.local_*`). One that does not say it would ignore those
@@ -104,10 +107,19 @@ pub fn format_matches(written: u32, read: u32) -> bool {
 /// Check what another executable printed for `state-formats` against the
 /// state this one writes. `Ok(true)` if it also takes over the Unix socket.
 fn check_formats(printed: &str) -> Result<bool> {
+    let supervisor_format = STATE_FORMAT;
+    // Exercise the refusal by the old writer before any client is drained.
+    #[cfg(feature = "failpoints")]
+    let supervisor_format = if crate::fail::armed("reload-pre-bus") {
+        2
+    } else {
+        supervisor_format
+    };
     for (name, written) in [
-        (SUPERVISOR_STATE, STATE_FORMAT),
+        (SUPERVISOR_STATE, supervisor_format),
         (PANE_STATE, PANE_STATE_FORMAT),
         (PANES_STATE, PANES_STATE_FORMAT),
+        (BUS_STATE, BUS_STATE_FORMAT),
     ] {
         let read: u32 = printed
             .lines()
@@ -899,6 +911,15 @@ pub fn decode_state(bytes: &[u8]) -> Result<SupervisorState> {
             state.format
         );
     }
+    // Earlier format-3 writers had no broker snapshot and relied on bus-revoked.
+    if let Some(bus) = &state.bus
+        && bus.format != BUS_STATE_FORMAT
+    {
+        bail!(
+            "bus-state is in format {}, this server reads {BUS_STATE_FORMAT}",
+            bus.format
+        );
+    }
     Ok(state)
 }
 
@@ -1204,6 +1225,16 @@ mod tests {
                 "does not say which panes-state format it reads".to_string(),
             ),
             (
+                "no bus state",
+                with(&format!("{BUS_STATE} {BUS_STATE_FORMAT}\n"), ""),
+                "does not say which bus-state format it reads".to_string(),
+            ),
+            (
+                "another bus state",
+                with(&format!("{BUS_STATE} {BUS_STATE_FORMAT}"), "bus-state 2"),
+                format!("reads bus-state format 2, this server writes {BUS_STATE_FORMAT}"),
+            ),
+            (
                 "a format that is not a number",
                 with(&supervisor, &format!("{SUPERVISOR_STATE} one")),
                 "supervisor-state format: invalid digit".to_string(),
@@ -1249,6 +1280,20 @@ mod tests {
         assert!(err.ends_with("without answering"), "{err}");
     }
 
+    #[test]
+    fn only_a_known_bus_format_or_an_earlier_format_three_writer_can_resume() {
+        let mut state = decode_state(&state(STATE_FORMAT)).unwrap();
+        assert!(state.bus.is_none());
+        for format in [0, BUS_STATE_FORMAT + 1] {
+            state.bus = Some(tilr_proto::BusState {
+                format,
+                ..Default::default()
+            });
+            let err = decode_state(&state.encode_to_vec()).unwrap_err();
+            assert!(err.to_string().contains("bus-state"), "{err}");
+        }
+    }
+
     fn state(format: u32) -> Vec<u8> {
         SupervisorState {
             listener: 7,
@@ -1263,7 +1308,9 @@ mod tests {
             "tilr-reload-{name}-{}",
             uuid::Uuid::new_v4().simple()
         ));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
+            .create(&dir)
+            .unwrap();
         dir
     }
 

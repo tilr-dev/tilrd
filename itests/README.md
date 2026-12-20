@@ -144,9 +144,9 @@ before the delayed close arrives, then resumes and verifies recovery.
    `/target/debug/tilrd` and `tilr` next to it (`crates/tilr/tests` run that `tilr`,
    which starts that `tilrd`): the paths the tests baked in at compile time. They run as
    root, so `crates/tilrd/tests/local.rs` also acts as another user (uid 65534).
-   The filtered source snapshot also includes `scripts/`, the CI, release,
-   upstream-release and spec-change workflows (`ci.yml`, `release.yml`,
-   `release-upstream.yml` and `spec-change.yml`), release version helper,
+   The filtered source snapshot also includes `scripts/`, the CI, release and
+   upstream-release workflows (`ci.yml`, `release.yml` and
+   `release-upstream.yml`), release version helper,
    `.config/nextest.toml`, `.cargo/config.toml`, `.gitignore`,
    `AGENTS.md`, `README.md` and `USE_CASES.md`
    for the release and Linux script regression fixtures, and `vendor/`, the patched

@@ -259,6 +259,10 @@ fn start(socket: &Path, lock: &File) -> Result<PathBuf> {
 /// The tilrd to start: next to this executable, else on PATH, else
 /// `$TILRD`.
 pub fn find_tilrd() -> Result<PathBuf> {
+    find_tilrd_with_context("no tilrd to start")
+}
+
+pub fn find_tilrd_with_context(missing: &str) -> Result<PathBuf> {
     let own = std::env::current_exe().ok();
     let beside = own
         .as_deref()
@@ -281,7 +285,7 @@ pub fn find_tilrd() -> Result<PathBuf> {
         .find(|path| is_executable(path))
         .with_context(|| {
             format!(
-                "no tilrd to start: none next to {}, none on PATH, and ${TILRD_ENV} is not set",
+                "{missing}: none next to {}, none on PATH, and ${TILRD_ENV} is not set",
                 own.as_deref().unwrap_or(Path::new("tilr")).display()
             )
         })
