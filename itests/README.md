@@ -46,6 +46,36 @@ The module lives in `itests/` of the tilrd repository; its context is the reposi
 root. Dagger 0.21 parses any `.env` above the module as dotenv: keep shell scripts out of
 `.env` files there.
 
+## Unit tests
+
+From the repository root in an isolated Linux runner with Git, Cargo, uv and
+loopback available, run the harness tests without Dagger:
+
+```sh
+cargo build -p tilrd -p tilr-driver --locked
+PATH="${CARGO_TARGET_DIR:-$PWD/target}/debug:$PATH" uv run --no-project python3 -m unittest discover -s itests/tests -v
+```
+
+The Linux SDK job runs this on every CI event and requires Docker for the
+documented port stand command. The wf-green container runs the same suite
+without nested Docker, so the Docker documentation test reports a skip there.
+The five port stand tests themselves run in both environments.
+
+On a shared worker that cannot create a network namespace, leave
+`test_port_stand.py` to those isolated checks. After building both binaries,
+run all other modules and propagate any failure:
+
+```sh
+export PATH="${CARGO_TARGET_DIR:-$PWD/target}/debug:$PATH"
+for module in itests/tests/test*.py; do
+    if [ "$module" = itests/tests/test_port_stand.py ]; then
+        echo "Port stand runs in wf-green and Linux CI (requires isolated loopback)"
+        continue
+    fi
+    uv run --no-project python3 -m unittest discover -s itests/tests -p "${module##*/}" -v || exit 1
+done
+```
+
 ## Local server shutdown regression
 
 On Linux, build the test binaries and run the test from the repository root.

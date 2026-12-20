@@ -39,4 +39,26 @@ RUST
         fi
         echo "Linux clippy warning rejected ($feature)"
     done
+
+    # A test outside test_dt.py must also block promotion.
+    echo 'pub fn clean() {}' > src/lib.rs
+    mkdir -p driver/src itests/tests
+    printf '\n[workspace]\nmembers = ["driver"]\n' >> Cargo.toml
+    printf '[package]\nname = "tilr-driver"\nversion = "0.1.0"\n' > driver/Cargo.toml
+    echo 'fn main() {}' > driver/src/main.rs
+    cargo generate-lockfile
+    cat > itests/tests/test_gate.py <<'PYTHON'
+import unittest
+
+class GateTest(unittest.TestCase):
+    def test_failure(self):
+        self.fail("discovered gate failure")
+PYTHON
+    if "$gate" >gate.log 2>&1 || ! grep -q '^AssertionError: discovered gate failure' gate.log ||
+        ! grep -q '^Ran 1 test ' gate.log || [ "$(tail -n 1 gate.log)" != "FAILED (failures=1)" ]; then
+        cat gate.log >&2
+        echo "expected a fatal harness unit test failure" >&2
+        exit 1
+    fi
+    echo "Harness unit test failure rejected"
 )

@@ -94,10 +94,20 @@ class CoverageRunTest(unittest.TestCase):
         self.assertTrue(self.output()["capabilities"])
         self.assertTrue((self.out / "coverage.md").read_text().startswith("# Spec coverage"))
         paths = ["openspec/coverage/coverage.json", "openspec/coverage/coverage.md"]
-        tracked = subprocess.run(["git", "ls-files", "openspec/coverage"],
-                                 cwd=SCRIPT.parents[2], check=True, capture_output=True, text=True)
-        self.assertEqual(tracked.stdout, "")
-        ignored = subprocess.run(["git", "check-ignore", *paths], cwd=SCRIPT.parents[2],
+        repo = SCRIPT.parents[2]
+        git = ["git"]
+        if (repo / ".git").exists():
+            tracked = subprocess.run(["git", "ls-files", "openspec/coverage"], cwd=repo,
+                                     check=True, capture_output=True, text=True)
+            self.assertEqual(tracked.stdout, "")
+        else:
+            # wf-green exports only tracked files. Check the export itself and
+            # use a disposable Git directory to evaluate its real ignore rules.
+            self.assertFalse((repo / "openspec/coverage").exists())
+            metadata = self.root / "git"
+            subprocess.run(["git", "init", "--bare", "-q", metadata], check=True)
+            git.extend([f"--git-dir={metadata}", f"--work-tree={repo}"])
+        ignored = subprocess.run([*git, "check-ignore", *paths], cwd=repo,
                                  capture_output=True, text=True)
         self.assertEqual(ignored.returncode, 0, ignored.stderr)
         self.assertEqual(ignored.stdout.splitlines(), paths)

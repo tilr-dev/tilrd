@@ -21,8 +21,16 @@ the line.
   cargo nextest run --workspace --features tilrd/failpoints --locked
   cargo deny --locked check
   gitleaks git --redact --no-banner --exit-code 1 --log-opts=HEAD .
-  cargo build -p tilrd --locked && scripts/sdk-check.sh   # the bus SDKs in sdk/
+  cargo build -p tilrd -p tilr-driver --locked
+  PATH="${CARGO_TARGET_DIR:-$PWD/target}/debug:$PATH" uv run --no-project python3 -m unittest discover -s itests/tests -v
+  TILRD="${CARGO_TARGET_DIR:-$PWD/target}/debug/tilrd" scripts/sdk-check.sh
   ```
+
+  Run discovery in an isolated Linux network namespace with loopback up. The
+  port stand needs 127.0.0.1:7890 exclusively. On a shared worker without
+  namespace support, use the [split check](itests/README.md#unit-tests)
+  in place of discovery. The isolated wf-green container and Linux CI runner
+  must run the full command. Verbose output identifies any missing prerequisites.
 
   Before promoting `dev` to `main`, wf-green runs the Linux gates listed in
   [`.wf-green.yaml`](.wf-green.yaml) through the repository's Dagger module on
@@ -30,8 +38,9 @@ the line.
   scan the history of `HEAD` with `gitleaks git` as above. The promotion check
   receives a Git archive without `.git`, so it runs `gitleaks dir` on the exported
   tree before building. Commit fingerprints do not suppress tree findings.
-  Run `scripts/test-wf-green.sh` on Linux with Cargo, rustfmt, clippy and gitleaks
-  to verify that both clippy passes reject Linux-only warnings.
+  Run `scripts/test-wf-green.sh` on Linux with Cargo, rustfmt, clippy,
+  gitleaks and uv to verify that Linux-only warnings and a failing Python
+  unit test each stop promotion.
 
   `scripts/sdk-check.sh` (CI's job `sdk`, two tiers as `test`) checks that the generated
   schema code under `sdk/` is what `crates/tilr-bus/proto/` generates
