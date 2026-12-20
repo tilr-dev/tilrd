@@ -29,9 +29,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail, ensure};
-use sha2::{Digest, Sha256};
 
-use crate::{PLATFORM, VERSION};
+use crate::{PLATFORM, VERSION, sha256};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -388,13 +387,6 @@ fn unpack(archive: &[u8], dir: &Path) -> Result<()> {
         ensure!(found, "the archive has no {program}");
     }
     Ok(())
-}
-
-fn sha256(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
 
 /// Remove what updates left that were killed before their renames. Called

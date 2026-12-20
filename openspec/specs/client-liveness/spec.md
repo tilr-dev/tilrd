@@ -111,7 +111,7 @@ A `Hello` whose token differs from the older connection's SHALL NOT supersede it
 
 ### Requirement: A new connection starts afresh
 **ID**: client-liveness-a-new-connection-starts-afresh
-A new connection SHALL subscribe again and receive a full first pane frame. Stable clients SHALL retain admitted numbered input, reconcile HelloAck counters and replay in order, exactly once while history survives. History ends at finalization, one hour without reconnect after disconnect, or pane exec; later replay MAY duplicate input. A connection closed with 4000 `superseded` MUST NOT reconnect.
+A new connection SHALL subscribe again and receive a full first pane frame. Stable clients SHALL retain admitted numbered input, reconcile counters via `pane.applied` on the bus or `HelloAck` on the legacy protocol and replay in order, exactly once while history survives. History ends at finalization, one hour without reconnect after disconnect, or pane exec; later replay MAY duplicate input. A connection closed with 4000 `superseded` MUST NOT reconnect.
 
 **Verified by**: `reconnect::a_client_that_reconnects_finds_its_pane_as_it_left_it`, `reconnect::subscribing_again_sends_the_whole_screen_again`, `input_delivery::disconnect_before_application_replays_one_copy`, `input_delivery::applied_input_with_a_lost_ack_is_not_applied_twice` and itests UC-048 (`uc_048.py`) and UC-052 (`uc_052.py::a_superseded_connection_is_closed_with_reason_superseded_and_not_reconnected`); for `tilr`, `client::an_attach_superseded_by_its_own_client_id_ends`.
 

@@ -986,7 +986,7 @@ enum Incoming {
 }
 
 impl FrameReader {
-    async fn recv(&mut self) -> Incoming {
+    async fn recv(&mut self, heard: Option<&Mutex<tokio::time::Instant>>) -> Incoming {
         match self {
             Self::Stream { read, buf } => loop {
                 match codec::decode_stream(buf) {
@@ -1017,7 +1017,11 @@ impl FrameReader {
                 }
             },
             Self::Ws(source) => loop {
-                match source.next().await {
+                let message = source.next().await;
+                if let Some(heard) = heard {
+                    *lock(heard) = tokio::time::Instant::now();
+                }
+                match message {
                     Some(Ok(WsMessage::Binary(message))) => {
                         return match codec::decode_ws(&message) {
                             Ok(envelope) => Incoming::Envelope(Box::new(envelope)),
@@ -1058,7 +1062,8 @@ struct HelloAuth {
     instance_token: String,
 }
 
-fn ws_config() -> WebSocketConfig {
+/// Message limits for a WebSocket upgraded by the caller.
+pub fn ws_config() -> WebSocketConfig {
     // A message is a flag byte and an envelope of up to 16 MiB, compressed or not
     // (zstd's worst case adds a little); the codec enforces the exact limit.
     let max = codec::MAX_FRAME + (1 << 20);
@@ -1077,7 +1082,8 @@ fn handshake_error(target: &str, err: tungstenite::Error) -> BusError {
     BusError::unavailable(format!("{target}: {err}"))
 }
 
-fn ws_request(
+/// Build the upgrade request with the bus subprotocol.
+pub fn ws_request(
     url: &str,
     origin: Option<&str>,
 ) -> Result<tungstenite::handshake::client::Request, BusError> {
@@ -1118,9 +1124,9 @@ fn split_stream(stream: tokio::net::UnixStream) -> (FrameReader, FrameWriter) {
     )
 }
 
-async fn open(
-    transport: Transport,
-) -> Result<(FrameReader, FrameWriter, Framing, HelloAuth), BusError> {
+type Opened = (FrameReader, FrameWriter, Framing, HelloAuth);
+
+async fn open(transport: Transport) -> Result<Opened, BusError> {
     match transport {
         Transport::Fd(fd) => {
             let stream = std::os::unix::net::UnixStream::from(fd);
@@ -1314,6 +1320,7 @@ impl Drop for Handle {
 
 enum Outgoing {
     Frame(Bytes, Option<OwnedSemaphorePermit>),
+    Ping,
     /// Answered once everything queued before it is written.
     Flush(oneshot::Sender<()>),
     Close,
@@ -1366,6 +1373,7 @@ struct Inner {
     state: Mutex<State>,
     credential: Mutex<Option<Credential>>,
     closed: watch::Sender<Option<CloseInfo>>,
+    heard: Mutex<tokio::time::Instant>,
     /// The `Hello` said again after `reloading` (`ConnectOptions::resume_on_reload`).
     resume: Option<wire::Hello>,
     on_reloading: Option<ReloadingHook>,
@@ -1536,6 +1544,36 @@ impl Bus {
     /// error the broker sent (`expected_hello`, `unsupported_version`, `denied`,
     /// `reserved`).
     pub async fn connect(transport: Transport, options: ConnectOptions) -> Result<Bus, BusError> {
+        Self::connect_over(open(transport), options).await
+    }
+
+    /// Say Hello on a WebSocket upgraded with [`ws_request`] by the caller.
+    /// This lets local clients verify the peer before sending the upgrade
+    /// request and keep the peer pid from that exact socket.
+    pub async fn connect_websocket<S>(
+        ws: tokio_tungstenite::WebSocketStream<S>,
+        access_token: String,
+        options: ConnectOptions,
+    ) -> Result<Bus, BusError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (reader, writer) = split_ws(ws);
+        let auth = HelloAuth {
+            access_token,
+            ..HelloAuth::default()
+        };
+        Self::connect_over(
+            async move { Ok((reader, writer, Framing::WebSocket, auth)) },
+            options,
+        )
+        .await
+    }
+
+    async fn connect_over(
+        opening: impl Future<Output = Result<Opened, BusError>>,
+        options: ConnectOptions,
+    ) -> Result<Bus, BusError> {
         for (spec, _) in &options.provides {
             if !names::valid_method(&spec.method) {
                 return Err(BusError::bad_request(format!(
@@ -1544,7 +1582,7 @@ impl Bus {
                 )));
             }
         }
-        let handshake = handshake(transport, &options);
+        let handshake = handshake(opening, &options);
         let (reader, writer, framing, auth, ack, hello) =
             match tokio::time::timeout(options.handshake_timeout, handshake).await {
                 Ok(result) => result?,
@@ -1587,6 +1625,7 @@ impl Bus {
             state: Mutex::new(State::default()),
             credential: Mutex::new(credential),
             closed: watch::channel(None).0,
+            heard: Mutex::new(tokio::time::Instant::now()),
             resume: options.resume_on_reload.then_some(hello),
             on_reloading: options.on_reloading,
         });
@@ -1615,7 +1654,7 @@ impl Bus {
 
 /// Open the transport, say `Hello` and read `HelloAck`.
 async fn handshake(
-    transport: Transport,
+    opening: impl Future<Output = Result<Opened, BusError>>,
     options: &ConnectOptions,
 ) -> Result<
     (
@@ -1628,7 +1667,7 @@ async fn handshake(
     ),
     BusError,
 > {
-    let (mut reader, mut writer, framing, auth) = open(transport).await?;
+    let (mut reader, mut writer, framing, auth) = opening.await?;
     let hello = wire::Hello {
         protocol_version: PROTOCOL_VERSION,
         client_name: options.client_name.clone(),
@@ -1653,7 +1692,7 @@ async fn handshake(
         .write(frame)
         .await
         .map_err(|err| BusError::unavailable(format!("send Hello: {err}")))?;
-    let ack = match reader.recv().await {
+    let ack = match reader.recv(None).await {
         Incoming::Envelope(envelope) => match envelope.msg {
             Some(Msg::HelloAck(ack)) => ack,
             Some(Msg::ConnectionError(error)) => {
@@ -1678,10 +1717,17 @@ async fn handshake(
     if ack.protocol_version != PROTOCOL_VERSION {
         return Err(BusError::new(
             codes::UNSUPPORTED_VERSION,
-            format!(
-                "unsupported protocol version {}: this client speaks {PROTOCOL_VERSION}",
-                ack.protocol_version
-            ),
+            if options.client_name.is_empty() {
+                format!(
+                    "unsupported protocol version {}: this client speaks {PROTOCOL_VERSION}",
+                    ack.protocol_version
+                )
+            } else {
+                format!(
+                    "the server speaks protocol {}, {} {PROTOCOL_VERSION}",
+                    ack.protocol_version, options.client_name
+                )
+            },
         ));
     }
     Ok((reader, writer, framing, auth, ack, hello))
@@ -2037,6 +2083,34 @@ impl Bus {
         }
     }
 
+    /// Like [`Self::closed`], pinging a WebSocket while this future runs.
+    /// Any incoming message, pongs included, resets the silence deadline.
+    pub async fn watch_websocket(&self, ping: Duration, silence: Duration) -> CloseInfo {
+        let inner = self.inner();
+        if inner.framing != Framing::WebSocket || ping.is_zero() {
+            return self.closed().await;
+        }
+        let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + ping, ping);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let deadline = *lock(&inner.heard) + silence;
+            tokio::select! {
+                info = self.closed() => return info,
+                _ = tokio::time::sleep_until(deadline) => {
+                    if lock(&inner.heard).elapsed() >= silence {
+                        self.0.reader.abort();
+                        inner.shutdown(CloseInfo {
+                            error: Some(BusError::unavailable("the server did not answer")),
+                            ..CloseInfo::default()
+                        });
+                        return self.closed().await;
+                    }
+                }
+                _ = ticks.tick() => { let _ = inner.out.send(Outgoing::Ping); }
+            }
+        }
+    }
+
     /// End the connection: pending calls fail `unavailable`, the socket is closed.
     pub fn close(&self) {
         self.0.reader.abort();
@@ -2237,24 +2311,34 @@ async fn write_loop(
     inner: Weak<Inner>,
 ) {
     while let Some(item) = rx.recv().await {
-        match item {
+        let result = match item {
             Outgoing::Frame(frame, permit) => {
                 let result = writer.write(frame).await;
                 drop(permit);
-                if let Err(err) = result {
-                    if let Some(inner) = inner.upgrade() {
-                        inner.shutdown(CloseInfo {
-                            error: Some(BusError::unavailable(format!("write: {err}"))),
-                            ..CloseInfo::default()
-                        });
-                    }
-                    return;
-                }
+                result
+            }
+            Outgoing::Ping => {
+                let FrameWriter::Ws(sink) = &mut writer else {
+                    continue;
+                };
+                sink.send(WsMessage::Ping(Bytes::new()))
+                    .await
+                    .map_err(|err| err.to_string())
             }
             Outgoing::Flush(done) => {
                 let _ = done.send(());
+                continue;
             }
             Outgoing::Close => break,
+        };
+        if let Err(err) = result {
+            if let Some(inner) = inner.upgrade() {
+                inner.shutdown(CloseInfo {
+                    error: Some(BusError::unavailable(format!("write: {err}"))),
+                    ..CloseInfo::default()
+                });
+            }
+            return;
         }
     }
     writer.close().await;
@@ -2262,7 +2346,7 @@ async fn write_loop(
 
 async fn read_loop(mut reader: FrameReader, inner: Arc<Inner>, handle: Weak<Handle>) {
     loop {
-        match reader.recv().await {
+        match reader.recv(Some(&inner.heard)).await {
             Incoming::Envelope(envelope) => dispatch(&inner, &handle, *envelope),
             // The broker's packets keep their boundaries on a WebSocket: skip it.
             Incoming::Bad(_) => {}

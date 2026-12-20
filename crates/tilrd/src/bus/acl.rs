@@ -1,6 +1,6 @@
 //! Biscuit tokens (R1-R8): the root key, minting, verification with its caches,
 //! revocation, and `bus.token`, `bus.renew`, `bus.revoke`, `bus.rotate_key`;
-//! `bus-web` adds the origin rules (W2).
+//! Origin bindings apply at Hello, credential updates and authorization (W2).
 //!
 //! Owner: `bus-rights`.
 //!
@@ -77,6 +77,7 @@ use super::authz::{Authorizer, AuthzConfig, AuthzRequest, Denied, ForCall, Hello
 use super::broker::{BrokerHandle, ConnId};
 use super::core::{Core, Registry};
 use super::identity::{CallCtx, Identity, Principal, Rights, Transport};
+use super::state::Revoked;
 use super::streams::NativeMethod;
 
 /// The root key's file in the state directory.
@@ -282,6 +283,8 @@ struct Parsed {
     /// SHA-256 of its bytes.
     hash: [u8; 32],
     meta: Meta,
+    /// Literal origin checks in signed attenuation blocks.
+    appended_origins: Vec<String>,
     identity: Identity,
     /// The revocation ids of each block, hex, the authority block's first ([`block_rids`]).
     rids: Vec<Vec<String>>,
@@ -568,11 +571,11 @@ pub const REQUEST_FACTS: &[&str] = &[
     "pane_creator",
 ];
 
-/// Whether every appended block of `biscuit` is one a decision stays cheap with
+/// Collect literal origin bindings while checking that decisions stay cheap
 /// (R7), read from the block's signed bytes as the authorizer reads them, never
 /// from printed source: Biscuit prints symbols unescaped, so a name can carry
 /// source text that reads as something else.
-fn check_appended_blocks(biscuit: &Biscuit) -> Result<(), String> {
+fn check_appended_blocks(biscuit: &Biscuit) -> Result<Vec<String>, String> {
     use biscuit_auth::datalog::SymbolTable;
     // The token's symbol table as Biscuit makes it (third-party blocks are refused
     // before): the default symbols, then each block's, in order. Each appended block
@@ -583,10 +586,11 @@ fn check_appended_blocks(biscuit: &Biscuit) -> Result<(), String> {
         Some((symbols, container))
     };
     let (mut symbols, container) = read().ok_or_else(|| UNREADABLE.to_owned())?;
+    let mut origins = Vec::new();
     for signed in &container.blocks {
-        check_appended_block(&signed.block, &mut symbols)?;
+        check_appended_block(&signed.block, &mut symbols, &mut origins)?;
     }
-    Ok(())
+    Ok(origins)
 }
 
 const UNREADABLE: &str = "an appended block does not read";
@@ -605,6 +609,7 @@ const UNREADABLE: &str = "an appended block does not read";
 fn check_appended_block(
     data: &[u8],
     symbols: &mut biscuit_auth::datalog::SymbolTable,
+    origins: &mut Vec<String>,
 ) -> Result<(), String> {
     use biscuit_auth::builder::{Binary, Check, CheckKind, Convert as _, Op, Unary};
     use biscuit_auth::format::{convert, schema};
@@ -654,7 +659,19 @@ fn check_appended_block(
         .map_err(|_| unreadable())?;
     for check in &checks {
         match check.kind {
-            CheckKind::One | CheckKind::All | CheckKind::Reject => {}
+            // Only a standalone `check if origin("...")` binds the connection.
+            // Alternatives and request-dependent checks stay with the authorizer.
+            CheckKind::One => {
+                if let [query] = check.queries.as_slice()
+                    && query.expressions.is_empty()
+                    && let [predicate] = query.body.as_slice()
+                    && predicate.name == "origin"
+                    && let [biscuit_auth::builder::Term::Str(origin)] = predicate.terms.as_slice()
+                {
+                    origins.push(origin.clone());
+                }
+            }
+            CheckKind::All | CheckKind::Reject => {}
             // A kind biscuit-auth adds later (the enum is non-exhaustive).
             _ => return Err(unreadable()),
         }
@@ -915,19 +932,19 @@ struct InstanceSeat {
     family: String,
 }
 
-#[derive(Default)]
-struct Revoked {
-    /// Revocation id → Unix ms until which it is kept: it ends every token it is
-    /// one of the [`Parsed::ending_ids`] of.
-    ids: HashMap<String, u64>,
-    /// The authority revocation ids of renewed tokens → Unix ms until which each is
-    /// kept: it ends that token (and those attenuated from it) only, not its family
-    /// or the tokens its holder minted.
-    renewed: HashMap<String, u64>,
-    /// The file could not be read: every token is refused, and the file is never
-    /// written (so it stays broken, and refused, after a restart) until the
-    /// operator fixes or removes it.
-    broken: Option<String>,
+/// Exclude concurrent renewals and revocations through the final exec.
+pub(crate) fn with_snapshot<T>(
+    broker: &BrokerHandle,
+    hand_over: impl FnOnce(tilr_proto::BusState) -> T,
+) -> T {
+    let acl = acl_of(broker).expect("the supervisor uses the bus ACL");
+    acl.store.with_snapshot(hand_over)
+}
+
+/// Called before the broker accepts connections or starts its sweeper.
+pub(crate) fn restore(broker: &BrokerHandle, snapshot: tilr_proto::BusState) {
+    let acl = acl_of(broker).expect("the supervisor uses the bus ACL");
+    lock(&acl.store.revoked).restore(snapshot, acl.now_ms());
 }
 
 /// The revocation set and `<state dir>/bus-revoked`.
@@ -941,6 +958,11 @@ struct Store {
 }
 
 impl Store {
+    fn with_snapshot<T>(&self, hand_over: impl FnOnce(tilr_proto::BusState) -> T) -> T {
+        let revoked = lock(&self.revoked);
+        hand_over(revoked.snapshot())
+    }
+
     /// Write the set as it is now. Never while the file is broken.
     fn persist(&self) -> Result<(), String> {
         let Some(dir) = &self.dir else {
@@ -1429,6 +1451,7 @@ impl Acl {
             hash: Sha256::digest(&bytes).into(),
             rids: block_rids(&biscuit).map_err(|err| format!("cannot mint: {err}"))?,
             identity: participant.clone(),
+            appended_origins: Vec::new(),
             meta,
             biscuit,
             epoch: keys.epoch,
@@ -1508,7 +1531,7 @@ impl Acl {
         let biscuit = unverified
             .verify(key.public())
             .map_err(|_| Denied::new("not a token of this server"))?;
-        check_appended_blocks(&biscuit).map_err(Denied::new)?;
+        let appended_origins = check_appended_blocks(&biscuit).map_err(Denied::new)?;
         let meta: Meta = biscuit
             .context()
             .first()
@@ -1523,6 +1546,7 @@ impl Acl {
             hash,
             rids: block_rids(&biscuit).map_err(Denied::new)?,
             identity,
+            appended_origins,
             meta,
             biscuit,
             epoch: keys.epoch,
@@ -1593,7 +1617,9 @@ impl Acl {
         if now > parsed.meta.expires_ms {
             return Err(Denied::new("expired: the token expired"));
         }
-        if !parsed.meta.origin.is_empty() && parsed.meta.origin != origin {
+        if (!parsed.meta.origin.is_empty() && parsed.meta.origin != origin)
+            || parsed.appended_origins.iter().any(|bound| bound != origin)
+        {
             return Err(Denied::new("origin: the token is bound to another origin"));
         }
         Ok(())
@@ -2563,22 +2589,9 @@ fn key_text(key: &PrivateKey) -> Zeroizing<String> {
 
 fn read_key(path: &Path) -> anyhow::Result<PrivateKey> {
     use anyhow::Context;
-    use std::os::unix::fs::MetadataExt;
-    let meta =
-        std::fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
-    // SAFETY: geteuid has no preconditions.
-    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } {
-        anyhow::bail!("{} is not a file of this user", path.display());
-    }
-    if meta.mode() & 0o077 != 0 {
-        anyhow::bail!(
-            "{} is open to others (mode {:o}); it must be 0600",
-            path.display(),
-            meta.mode() & 0o777
-        );
-    }
     let text = Zeroizing::new(
-        std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?,
+        crate::private::read_secret(path)?
+            .with_context(|| format!("{} does not exist", path.display()))?,
     );
     text.trim()
         .strip_prefix("ed25519/")
@@ -2669,11 +2682,8 @@ fn sync_dir(dir: &Path) -> anyhow::Result<()> {
 /// ` renewed` after a renewed token's ([`Revoked::renewed`]). A missing file is
 /// none; one that does not read is an error.
 fn load_revoked(path: &Path, now: u64) -> anyhow::Result<Revoked> {
-    use anyhow::Context;
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Revoked::default()),
-        Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
+    let Some(text) = crate::private::read_secret(path)? else {
+        return Ok(Revoked::default());
     };
     let mut revoked = Revoked::default();
     for (n, line) in text.lines().enumerate() {
@@ -2809,6 +2819,19 @@ mod tests {
         NOW.load(Ordering::SeqCst)
     }
 
+    #[test]
+    fn reload_excludes_changes_until_a_failed_handover_returns() {
+        let fixture = fixture("reload");
+        let store = &fixture.acl.store;
+        store.with_snapshot(|_| {
+            assert!(matches!(
+                store.revoked.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+        });
+        assert!(store.revoked.try_lock().is_ok());
+    }
+
     struct Fixture {
         dir: PathBuf,
         acl: Arc<Acl>,
@@ -2924,6 +2947,65 @@ mod tests {
         let read = read_key(&f.dir.join(ROOT_KEY_FILE)).unwrap();
         let key = f.acl.keys().key.as_ref().unwrap().public();
         assert_eq!(read.public(), key);
+    }
+
+    /// A secret of the bus that others could read is refused, with where it
+    /// is, its mode and what to run.
+    fn assert_refused_as_open(error: &anyhow::Error, path: &Path) {
+        let text = format!("{error:#}");
+        assert!(text.contains(&path.display().to_string()), "{text}");
+        assert!(text.contains("0644"), "{text}");
+        assert!(
+            text.contains(&format!("chmod 600 {}", path.display())),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_root_key_open_to_others_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture("s");
+        let path = f.dir.join(ROOT_KEY_FILE);
+        read_key(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_refused_as_open(&read_key(&path).unwrap_err(), &path);
+        assert_refused_as_open(&load_or_make_key(&f.dir).unwrap_err(), &path);
+    }
+
+    #[test]
+    fn a_revocation_file_open_to_others_is_refused_and_refuses_every_token() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture("s");
+        let path = f.dir.join(REVOKED_FILE);
+        write_revoked(&path, &[("ab".into(), now() + 5, false)]).unwrap();
+        load_revoked(&path, now()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_refused_as_open(&load_revoked(&path, now()).err().unwrap(), &path);
+        let broken = Acl::new(
+            &AuthzConfig {
+                state_dir: Some(f.dir.clone()),
+                ..AuthzConfig::default()
+            },
+            now,
+        );
+        let token = broken
+            .mint(
+                &Identity::Token("x".into()),
+                &RightsText::default(),
+                "",
+                MAX_TTL,
+                &Lineage::default(),
+                "",
+            )
+            .unwrap();
+        let owner = Principal {
+            identity: Identity::Owner,
+            ..Principal::tilrd()
+        };
+        let refused = broken
+            .authorize(&owner, Some(&token.bytes), &call("a.b", ""))
+            .unwrap_err();
+        assert!(refused.reason.contains("chmod 600"), "{refused}");
     }
 
     #[test]
@@ -3655,7 +3737,10 @@ mod tests {
             ..schema::Block::default()
         };
         let data = block.encode_to_vec();
-        assert_eq!(check_appended_block(&data, &mut symbols.clone()), Ok(()));
+        assert_eq!(
+            check_appended_block(&data, &mut symbols.clone(), &mut Vec::new()),
+            Ok(())
+        );
         // The head's required `name` (field 1, `08 00`) left out, an unknown field 15
         // of the same size (`78 00`) in its place: it decodes to the same block, and
         // its re-encoding has the same length but other bytes.
@@ -3675,7 +3760,7 @@ mod tests {
         assert_eq!(decoded, block);
         assert_eq!(decoded.encoded_len(), crafted.len());
         assert_eq!(
-            check_appended_block(&crafted, &mut symbols),
+            check_appended_block(&crafted, &mut symbols, &mut Vec::new()),
             Err(UNREADABLE.to_owned())
         );
     }
@@ -4095,6 +4180,15 @@ mod tests {
                 &hello(&bound.bytes, ""),
                 &conn(Transport::Tcp, "http://localhost:7891"),
             )
+            .unwrap_err();
+        assert!(refused.message.starts_with("origin"), "{}", refused.message);
+        // An update cannot add an origin binding that this connection fails.
+        let narrowed = tilr_bus::Credential::from_bytes(token.bytes.clone())
+            .attenuate(r#"check if origin("tilr://app");"#)
+            .unwrap();
+        let refused = f
+            .acl
+            .credential_update(&principal, narrowed.as_bytes())
             .unwrap_err();
         assert!(refused.message.starts_with("origin"), "{}", refused.message);
         // A credential update must name the same participant.

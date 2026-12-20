@@ -103,14 +103,14 @@ and `itests/tests/test_build.py` via `./itests/dt --only rust --filter build_scr
 
 ### Requirement: Complete release regression runtime dependencies
 **ID**: itest-port-stand-complete-release-regression-runtime-dependencies
-The dt stand SHALL include `.github/workflows/release-upstream.yml`,
-`.github/workflows/spec-change.yml` and `.config/nextest.toml` in its filtered
+The dt stand SHALL include `.github/workflows/release-upstream.yml`
+and `.config/nextest.toml` in its filtered
 source snapshot. Rust test runtimes SHALL provide the compiler from the pinned
 Rust build image and a native linker so release-key validation runs in dt.
 
 #### Scenario: Release configuration is available in the snapshot
 - **WHEN** dt runs the Rust release regression tests
-- **THEN** they can read the upstream-release and spec-change workflows and nextest configuration at their compile-time repository paths
+- **THEN** they can read the upstream-release workflow and nextest configuration at their compile-time repository paths
 
 #### Scenario: Release-key validation compiles its build script
 - **WHEN** dt runs the release-key build-script regression
@@ -118,7 +118,6 @@ Rust build image and a native linker so release-key validation runs in dt.
 - **AND** the test checks release and debug key acceptance without skipping validation
 
 **Verified by:** `tilrd/release::release_upstream_workflow_is_trusted`,
-`tilrd/release::the_spec_change_check_compares_main_with_the_test_merge`,
 `tilrd/release::the_quick_profile_skips_only_existing_tests` and
 `tilrd/build_script::release_builds_cannot_trust_the_debug_fixture_key` via dt.
 

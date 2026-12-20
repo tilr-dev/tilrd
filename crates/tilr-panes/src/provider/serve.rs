@@ -56,7 +56,7 @@ use tilr_bus::bus::{
 use tilr_bus::pane::{self, CreateRequest, ProfileInfo, ProfilesReply, ProfilesRequest};
 use tilr_bus::{Bus, BusError, CONTENT_TYPE_JSON, CallOptions, Reply, codes, methods};
 use tilr_bus::{ConnectOptions, Handler, Request, StreamWriter};
-use tilr_proto::{ClientMessage, ServerMessage, client_message::Msg, server_message};
+use tilr_proto::{PaneCommand, ServerMessage, pane_command::Msg, server_message};
 use tilrd_common::json::{self, Json};
 use tilrd_common::time::now_ms;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -66,8 +66,6 @@ use super::host::{Host, HostHandle, PaneId, ask_full_frame, gone};
 use crate::link::{self, FrameHead};
 use crate::profile::{self, Error, Snapshot};
 
-/// `pane.title {pane_id, title}`; the payload is the pane's `PaneInfo`.
-pub const PANE_TITLE: &str = "pane.title";
 /// The method that gives the pane families of `/metrics` (D8).
 pub const METRICS_TEXT: &str = "metrics.text";
 
@@ -883,7 +881,7 @@ pub fn panes_changed(h: &mut Host) {
                 let title = old.title != key.title;
                 told.push((methods::events::PANE_CHANGED, id, info.clone()));
                 if title {
-                    told.push((PANE_TITLE, id, info));
+                    told.push((methods::events::PANE_TITLE, id, info));
                 }
             }
             Some(_) => {}
@@ -1417,11 +1415,9 @@ fn close(
 
 /// The pane process hangs up its shell and exits with it.
 fn send_close(h: &Host, pane_id: PaneId) {
-    let packet = tilr_proto::encode(&ClientMessage::from(Msg::ClosePane(
-        tilr_proto::ClosePane {
-            pane_id: pane_id.to_string(),
-        },
-    )));
+    let packet = tilr_proto::encode(&PaneCommand::from(Msg::ClosePane(tilr_proto::ClosePane {
+        pane_id: pane_id.to_string(),
+    })));
     if let Some(p) = h.panes.get(&pane_id) {
         let _ = p.to_pane.send((packet, None));
     }
@@ -1491,7 +1487,7 @@ fn deliver(
         session.next_plain += 1;
         (session.plain.clone(), session.next_plain)
     };
-    let packet = tilr_proto::encode(&ClientMessage {
+    let packet = tilr_proto::encode(&PaneCommand {
         msg: Some(msg),
         seq,
         input_seq: delivery_seq,
@@ -1685,7 +1681,7 @@ fn applied(
     h.st.next_probe += 1;
     let probe = PROBE_BASE + h.st.next_probe;
     let (tx, rx) = oneshot::channel();
-    let ask = tilr_proto::encode(&ClientMessage {
+    let ask = tilr_proto::encode(&PaneCommand {
         input_identity: identity.clone(),
         input_probe: probe,
         ..Default::default()
@@ -1849,7 +1845,7 @@ fn start_watching(
     };
     p.used_at_ms = now_ms();
     if request.cell_width_px > 0 && request.cell_height_px > 0 {
-        let resize = ClientMessage::from(Msg::Resize(tilr_proto::Resize {
+        let resize = PaneCommand::from(Msg::Resize(tilr_proto::Resize {
             pane_id: pane_id.to_string(),
             cols: u32::from(p.cols),
             rows: u32::from(p.rows),
@@ -1859,7 +1855,7 @@ fn start_watching(
         let _ = p.to_pane.send((tilr_proto::encode(&resize), None));
     }
     // A subscribe is what makes a pane send a full frame.
-    let ask = ClientMessage::from(Msg::Subscribe(tilr_proto::Subscribe {
+    let ask = PaneCommand::from(Msg::Subscribe(tilr_proto::Subscribe {
         pane_id: pane_id.to_string(),
     }));
     let _ = p.to_pane.send((tilr_proto::encode(&ask), None));

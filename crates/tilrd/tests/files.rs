@@ -11,18 +11,6 @@ use tilr_proto::{
     FsUnwatch, FsWatch, FsWrite, HostEvent,
 };
 
-fn start_with_config(config: &str, args: &[&str]) -> Server {
-    start_in_with_config(Server::scratch_dir(), config, args)
-}
-
-/// Like `start_with_config`, in `dir`: the server looks its roots up as it
-/// starts, so they must exist by then.
-fn start_in_with_config(dir: PathBuf, config: &str, args: &[&str]) -> Server {
-    std::fs::create_dir_all(dir.join("config")).unwrap();
-    std::fs::write(dir.join("config/server.toml"), config).unwrap();
-    Server::start_in(dir, Path::new(env!("CARGO_BIN_EXE_tilrd")), args)
-}
-
 /// The server's home directory as it names it: without links (on macOS the
 /// temporary directory is behind one).
 fn home(server: &Server) -> PathBuf {

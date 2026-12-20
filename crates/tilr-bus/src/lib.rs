@@ -10,8 +10,6 @@
 //! - [`client`]: the async client ([`Bus`]).
 //! - [`codes`], [`close`]: error codes and WebSocket close codes.
 //!
-//! No server serves the bus yet; nothing in `tilrd` or `tilr` uses this crate.
-//!
 //! Framing: a WebSocket message is a flag byte (`0` plain; `1` zstd, for an
 //! envelope of 256 bytes or more that compresses, never for a chunk whose payload
 //! its producer compressed) and one envelope; a stream socket carries a u32

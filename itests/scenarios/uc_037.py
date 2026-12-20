@@ -15,7 +15,8 @@ def a_socket_path_longer_than_sun_path_is_a_clear_error(t: T):
     """UC-037: XDG_RUNTIME_DIR so deep the socket path is over 107 bytes: tilr and tilrd say so."""
     t.need("procfs")
     env = t.user_env()
-    deep = Path(env["XDG_RUNTIME_DIR"]) / ("d" * 60) / ("e" * 60)
+    own = Path(env["XDG_RUNTIME_DIR"])
+    deep = own / ("d" * 60) / ("e" * 60)
     deep.mkdir(parents=True, mode=0o700)
     env["XDG_RUNTIME_DIR"] = str(deep)
     path = deep / "tilr" / "tilrd.sock"
@@ -35,7 +36,8 @@ def a_socket_path_longer_than_sun_path_is_a_clear_error(t: T):
     bare.kill()
     bare.wait()
 
-    short = t.scratch("s") / "t.sock"
+    # In the user's own runtime directory: a socket directory must be 0700 and the user's.
+    short = own / "t.sock"
     out = t.tilr("new", "-d", env={**env, "TILR_SOCKET": str(short)}, check=True).out
     t.ok(out.strip(), "served at TILR_SOCKET")
     t.tilr("kill-server", env={**env, "TILR_SOCKET": str(short)}, check=True)

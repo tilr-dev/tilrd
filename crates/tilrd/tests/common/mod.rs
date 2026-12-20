@@ -23,7 +23,6 @@ pub mod bus;
 pub mod bus_instances;
 pub mod bus_panes;
 pub mod bus_profiles;
-pub mod bus_reload;
 pub mod bus_rights;
 pub mod bus_sandbox;
 pub mod bus_services;
@@ -338,6 +337,18 @@ pub fn link_replacement(current: &Path, staged: &Path) {
         &sources[0]
     };
     std::fs::hard_link(source, staged).unwrap();
+}
+
+pub fn start_with_config(config: &str, args: &[&str]) -> Server {
+    start_in_with_config(Server::scratch_dir(), config, args)
+}
+
+/// Like `start_with_config`, in `dir`: the server looks its roots up as it
+/// starts, so they must exist by then.
+pub fn start_in_with_config(dir: PathBuf, config: &str, args: &[&str]) -> Server {
+    std::fs::create_dir_all(dir.join("config")).unwrap();
+    std::fs::write(dir.join("config/server.toml"), config).unwrap();
+    Server::start_in(dir, Path::new(env!("CARGO_BIN_EXE_tilrd")), args)
 }
 
 impl Server {

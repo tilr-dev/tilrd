@@ -937,7 +937,7 @@ async fn internal_fields_cannot_be_forged() {
         .await;
     numbered(&victim, &pane.pane_id, 1, "v\n").await.unwrap();
 
-    // `pane.input` with the fields `tilr.v1`'s ClientMessage uses towards pane
+    // `pane.input` with the fields PaneCommand uses towards pane
     // processes (102 input_identity, 103 input_probe, 104 input_forget): not
     // fields of InputRequest, so read as unknown and dropped.
     let mut forged = InputRequest {

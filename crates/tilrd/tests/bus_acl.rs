@@ -13,14 +13,14 @@ use common::PauseController;
 use common::TIMEOUT;
 use common::bus::{BusOptions, BusServer, text};
 use common::bus_instances::{
-    bounded, info, instance, instance_socket, instance_with, listing, method_list, reload,
-    reload_config, stop, test_module, token_module, wait_tokens, wait_up,
+    bounded, info, instance, listing, method_list, reload, reload_config, stop, test_module,
+    wait_up,
 };
 #[cfg(feature = "failpoints")]
 use common::bus_rights::{HOUR_US, TestClock};
 use common::bus_rights::{
-    Rights, Scratch, audit_lines, calls, connect, mint, participant, restart, runtime, state_dir,
-    try_mint, wait_logged,
+    Rights, as_instance_with, audit_lines, calls, connect, mint, participant, restart, revoke_id,
+    runtime, socket_instance, state_dir, token_file, try_mint, wait_logged,
 };
 use tilr_bus::bus::MethodSpec;
 use tilr_bus::bus::reload_request::What;
@@ -118,42 +118,14 @@ fn start_with_instances(more: &str) -> BusServer {
     start_instances(more, Vec::new())
 }
 
-/// A scratch file for what a socket instance hands out, removed when dropped.
-fn token_file(name: &str) -> (std::path::PathBuf, Scratch) {
-    let dir = Scratch(common::Server::scratch_dir());
-    std::fs::create_dir_all(&dir.0).unwrap();
-    (dir.0.join(name), dir)
-}
-
-/// A socket instance `name` of its own module (which writes its socket token to
-/// `file`) with `rights`.
-fn socket_instance(name: &str, file: &std::path::Path, rights: &[(&str, &[&str])]) -> String {
-    let module = format!("m-{name}");
-    format!(
-        "{}{}",
-        token_module(&module, file),
-        instance_with(name, &module, "connect = \"socket\"\n", rights, &[])
-    )
-}
-
-/// The test's connection as the socket instance `name` (once its process wrote its
-/// socket token to `file`); it holds the token the server minted for it.
 async fn as_instance(server: &BusServer, name: &str, file: &std::path::Path) -> Bus {
-    let token = wait_tokens(server, name, file, 1).await.remove(0);
-    let bus = bounded(
+    as_instance_with(
+        server,
         name,
-        Bus::connect(
-            Transport::Socket {
-                path: instance_socket(server, name),
-                token,
-            },
-            ConnectOptions::new(format!("{name}-driver")),
-        ),
+        file,
+        ConnectOptions::new(format!("{name}-driver")),
     )
     .await
-    .unwrap_or_else(|err| panic!("{name}'s own connection: {err}"));
-    assert_eq!(bus.identity(), format!("instance:{name}"));
-    bus
 }
 
 #[tokio::test]
@@ -425,19 +397,6 @@ fn allowed_but_absent(result: Result<String, BusError>) {
         }
         other => panic!("expected the call to pass authorization, got {other:?}"),
     }
-}
-
-async fn revoke_id(bus: &Bus, revocation_id: &str) -> Result<wire::RevokeReply, BusError> {
-    bus.call_typed::<_, wire::RevokeReply>(
-        "bus.revoke",
-        &wire::RevokeRequest {
-            what: Some(wire::revoke_request::What::RevocationId(
-                revocation_id.to_owned(),
-            )),
-        },
-        CallOptions::default(),
-    )
-    .await
 }
 
 #[tokio::test]

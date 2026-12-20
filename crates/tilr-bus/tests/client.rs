@@ -1224,3 +1224,43 @@ async fn a_full_subscription_counts_the_events_it_dropped() {
     })
     .await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn websocket_pongs_postpone_the_silence_deadline() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{
+        WebSocketStream,
+        tungstenite::{Message as WsMessage, protocol::Role},
+    };
+
+    let (client, server) = tokio::io::duplex(8192);
+    let ws = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+    let mut peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+    let (bus, ()) = tokio::join!(
+        Bus::connect_websocket(ws, "local".into(), ConnectOptions::new("tester")),
+        async {
+            let frame = peer.next().await.unwrap().unwrap().into_data();
+            let hello = tilr_bus::codec::decode_ws(&frame).unwrap();
+            assert!(matches!(hello.msg, Some(Msg::Hello(h)) if h.access_token == "local"));
+            let reply = common::env(Msg::HelloAck(ack("owner")));
+            peer.send(WsMessage::Binary(
+                tilr_bus::codec::encode_ws(&reply).unwrap(),
+            ))
+            .await
+            .unwrap();
+        }
+    );
+    let bus = bus.unwrap();
+    let start = tokio::time::Instant::now();
+    let (closed, ()) = tokio::join!(
+        bus.watch_websocket(Duration::from_secs(5), Duration::from_secs(15)),
+        async {
+            assert!(matches!(peer.next().await, Some(Ok(WsMessage::Ping(_)))));
+            assert_eq!(start.elapsed(), Duration::from_secs(5));
+            // Flush the one automatic pong and stop reading further pings.
+            peer.flush().await.unwrap();
+        }
+    );
+    assert_eq!(start.elapsed(), Duration::from_secs(20));
+    assert_eq!(closed.error.unwrap().code, codes::UNAVAILABLE);
+}

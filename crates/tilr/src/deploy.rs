@@ -103,7 +103,7 @@ pub fn run(args: &Args) -> Result<()> {
             uname.trim()
         );
     };
-    let tilrd = crate::daemon::find_tilrd()?;
+    let tilrd = crate::daemon::find_tilrd_with_context("no local tilrd to fetch the release with")?;
     let out = connection.dir.join("release");
     let mut fetch = Command::new(tilrd);
     fetch

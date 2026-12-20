@@ -4,7 +4,6 @@
 
 #![allow(dead_code, reason = "each test binary uses some of the helpers")]
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -16,6 +15,10 @@ use tilr_bus::{Bus, BusError};
 use super::bus::{BusOptions, BusServer};
 pub use super::bus_panes::Sink;
 use super::bus_panes::call;
+
+#[path = "../../../../tests/support/profile_files.rs"]
+mod profile_files;
+pub use profile_files::{make_dir, write_in};
 
 /// A new directory for profile files, in a tree that passes the server's check of the
 /// directories above a profile (owned by the user or root, not writable by group or
@@ -82,21 +85,6 @@ pub fn start_full(server_toml: &str, failpoints: &str, env: &[(&str, &str)]) -> 
 /// `profiles/` in the configuration directory of the server, where it looks by default.
 pub fn default_profiles_dir(server: &ProfileServer) -> PathBuf {
     server.config.join("profiles")
-}
-
-/// Make `dir` as a profiles directory is expected to be (owned, mode 0700).
-pub fn make_dir(dir: &Path) {
-    std::fs::create_dir_all(dir).unwrap();
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-}
-
-/// Write the profile `<name>.toml` in `dir` with mode `mode`.
-pub fn write_in(dir: &Path, name: &str, text: &str, mode: u32) -> PathBuf {
-    make_dir(dir);
-    let file = dir.join(format!("{name}.toml"));
-    std::fs::write(&file, text).unwrap();
-    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
-    file
 }
 
 /// Write a valid-mode profile in the default directory of `server`; it is read on the

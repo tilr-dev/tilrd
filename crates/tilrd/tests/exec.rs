@@ -10,13 +10,6 @@ use std::collections::HashMap;
 use common::*;
 use tilr_proto::{ExecCancel, ExecExit, ExecInput, ExecSignal, ExecStart, ExecStarted};
 
-fn start_with_config(config: &str, args: &[&str]) -> Server {
-    let dir = Server::scratch_dir();
-    std::fs::create_dir_all(dir.join("config")).unwrap();
-    std::fs::write(dir.join("config/server.toml"), config).unwrap();
-    Server::start_in(dir, Path::new(env!("CARGO_BIN_EXE_tilrd")), args)
-}
-
 fn argv(args: &[&str]) -> ExecStart {
     ExecStart {
         request_id: 1,
