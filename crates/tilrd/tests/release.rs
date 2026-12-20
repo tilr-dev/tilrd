@@ -1583,6 +1583,8 @@ fn the_macos_zig_installer_checks_its_sdk_before_download() {
     let output = Command::new("sh")
         .current_dir(root())
         .arg("scripts/test-macos-sdk.sh")
+        .env("DEVELOPER_DIR", "/fixture/Xcode.app/Contents/Developer")
+        .env("SDKROOT", "/fixture/MacOSX.sdk")
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");

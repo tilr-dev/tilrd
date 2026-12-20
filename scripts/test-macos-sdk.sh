@@ -35,6 +35,8 @@ chmod +x "$fixture/bin/uname" "$fixture/bin/xcrun" "$fixture/bin/curl"
 
 export PATH="$fixture/bin:$PATH"
 export MOCK_CURL_MARKER="$fixture/curl-called"
+# Exercise the local defaults even when CI has selected an Xcode SDK.
+unset DEVELOPER_DIR SDKROOT
 
 if MOCK_SDK_MISSING=1 "$repo/scripts/install-tools.sh" "$fixture/tools" zig > "$fixture/missing.log" 2>&1; then
     echo 'expected missing macOS 26.5 SDK to fail' >&2
