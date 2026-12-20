@@ -221,8 +221,13 @@ jobs:
         run: echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         if: env.SKIP != 'true'
-      - run: cargo build -p tilrd --locked
+      - run: cargo build -p tilrd -p tilr-driver --locked
         if: env.SKIP != 'true'
+      - name: Run integration harness unit tests
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          docker info > /dev/null  # test_readme runs the documented container
+          PATH="${CARGO_TARGET_DIR:-$PWD/target}/debug:$PATH" uv run --no-project python3 -m unittest discover -s itests/tests -v
       - run: scripts/sdk-check.sh
         if: env.SKIP != 'true'
 
@@ -329,10 +334,8 @@ jobs:
           # Keep in sync with engineVersion in itests/dagger.json.
           DAGGER_VERSION: 0.21.10
           DAGGER_SHA256: f9ee083767dd12cdac583f9db3fedbebbbb3064f69152998be1f121d1a6cc103
-      - name: Verify integration report transport and diagnostics
-        run: |
-          python3 -m unittest discover -s itests/tests -p test_dt.py
-          python3 itests/tests/report_transport.py
+      - name: Verify integration report transport
+        run: python3 itests/tests/report_transport.py
       # A 4-CPU runner: as many tests at once as CPUs, not the pb engine's 16.
       - run: itests/dt --jobs 4
         env:
